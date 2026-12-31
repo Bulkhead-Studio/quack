@@ -5,11 +5,12 @@
 // Project Quack full-bleed Sounds overlay, Grid Apps Launcher, Sounds Library, and Character Library.
 
 import { Theme, Grid, Motion } from "tokens.slint";
-import { QuackBentoCard, QuackPhotoCard, QuackSegmentedTrack, QuackSegmentOption } from "quack-primitives.slint";
+import { QuackBentoCard, QuackPhotoCard } from "quack-primitives.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
-import { QuackCornerButton, QuackPageHeader, GlassActionButton } from "quack-components.slint";
+import { JobCardRow } from "quack-jobs-home.slint";
+import { GlassActionButton } from "quack-components.slint";
 
 // The same one-touch voice action on app headers and on full-bleed photos.
 export component QuackTalkKey inherits QuackBentoCard {
@@ -103,13 +104,14 @@ export component AppPhotoCorners inherits Rectangle {
     }
 }
 
-// Pure photo + bottom scrim face used inside QuackCardFlipStage during horizontal card flips
-// (keeps text/controls outside the squashing geometry so letters never distort or mirror).
+// One crop for the active photo and the two turning card faces.
 export component QuackSoundPhotoFace inherits Rectangle {
     in property <image> image;
     in property <float> focal-x: 0.5;
     in property <float> focal-y: 0.25;
+    in property <string> portrait-mode: "cover";
     in property <bool> still: false;
+    out property <bool> matte: root.height > root.width && root.portrait-mode == "matte";
 
     background: #000000;
     clip: true;
@@ -121,8 +123,16 @@ export component QuackSoundPhotoFace inherits Rectangle {
         source: root.image;
         focal-x: root.focal-x;
         focal-y: root.focal-y;
+        image-opacity: root.matte ? 0.18 : Theme.is-night ? 0.42 : 1.0;
         show-scrim: false;
         still: root.still || Theme.is-night;
+    }
+
+    // Wide subjects such as trains need the complete frame over a dimmed, focal-cropped matte.
+    if root.matte: Image {
+        width: parent.width; height: parent.height;
+        source: root.image; image-fit: contain;
+        opacity: Theme.is-night ? 0.42 : 1.0;
     }
 
     Rectangle {
@@ -130,7 +140,100 @@ export component QuackSoundPhotoFace inherits Rectangle {
         y: 0px;
         width: parent.width;
         height: parent.height;
-        background: @linear-gradient(180deg, Theme.photo-scrim-clear 38%, Theme.photo-scrim-92 100%);
+        background: root.height > root.width
+            ? @linear-gradient(180deg, #0f0a0540 0%, Theme.photo-scrim-clear 19%,
+                Theme.photo-scrim-clear 65%, #0a08058c 84%, #080603de 100%)
+            : @linear-gradient(180deg, #0f0a052e 0%, Theme.photo-scrim-clear 23%,
+                Theme.photo-scrim-clear 60%, #0e0a0775 85%, #0a0806d9 100%);
+    }
+}
+
+// Use the same text layout on both faces of a flip and on the resting photo.
+export component QuackSoundCaption inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> rtl;
+    in property <float> reveal;
+    out property <bool> stacked: root.width < root.height;
+    out property <length> inset: root.stacked ? 36px : 42px;
+    out property <length> bottom: root.stacked ? 36px : 38px;
+    out property <length> action-height: root.stacked ? 108px : 98px;
+    out property <length> action-width: root.stacked ? root.width - 2 * root.inset : 689px;
+    private property <bool> has-subtitle: root.subtitle != ""
+        && root.subtitle != "take-1" && root.subtitle != "take-2" && root.subtitle != "take-3";
+
+    // Keep line breaks stable through a reveal. In portrait the actions slide in below the title.
+    Rectangle {
+        x: root.rtl ? parent.width - self.width - root.inset : root.inset;
+        width: parent.width - 2 * root.inset - (root.stacked ? 0px : root.action-width + 24px);
+        height: name.height + (root.has-subtitle ? translations.height + 6px : 0px);
+        y: parent.height - root.bottom - self.height
+            - (root.stacked ? (root.action-height + 30px) * root.reveal : max(0px, (root.action-height - self.height) / 2));
+        name := Text {
+            x: 0px; y: 0px; width: parent.width;
+            height: min(self.preferred-height, 2.7 * self.font-size);
+            text: root.title;
+            font-size: root.title.character-count > 13 ? (root.stacked ? 50px : 47px) : (root.stacked ? 64px : 59px);
+            font-weight: 700; letter-spacing: -2px; color: white;
+            horizontal-alignment: root.rtl ? right : left;
+            wrap: word-wrap; overflow: elide;
+        }
+        translations := Text {
+            visible: root.has-subtitle;
+            x: 0px; y: name.height + 6px; width: parent.width;
+            height: min(self.preferred-height, 76px);
+            text: root.subtitle; font-size: 28px; color: #f9f6ef;
+            horizontal-alignment: root.rtl ? right : left;
+            wrap: word-wrap; overflow: elide;
+        }
+    }
+}
+
+component SoundPlayerButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> rtl;
+    in property <bool> enabled-touch;
+    in property <bool> primary;
+    in property <bool> return-key;
+    in property <bool> still;
+    private property <color> ink: root.primary ? Theme.butter-ink : white;
+    private property <length> icon-size: root.return-key ? 33px : 40px;
+    private property <length> content-width: root.icon-size + 13px + label-text.width;
+    callback clicked();
+    accessible-role: button;
+    accessible-action-default => { if root.enabled-touch { root.clicked(); } }
+
+    Rectangle {
+        width: parent.width; height: parent.height;
+        border-radius: self.height / 2;
+        background: root.primary ? Theme.butter : root.return-key ? #151310a6 : #24211edd;
+        border-width: root.primary ? 0px : 2px;
+        border-color: #ffffff30;
+        transform-scale: touch.pressed ? 0.96 : 1.0;
+        animate transform-scale { duration: root.still ? 0ms : Motion.press-ms; easing: ease-out; }
+        Icon {
+            x: (parent.width - root.content-width) / 2 + (root.rtl ? label-text.width + 13px : 0px);
+            y: (parent.height - self.height) / 2;
+            width: root.icon-size; height: root.icon-size;
+            source: root.icon; color: root.ink;
+            transform-rotation: root.rtl && root.return-key ? 180deg : 0deg;
+        }
+        label-text := Text {
+            x: (parent.width - root.content-width) / 2 + (root.rtl ? 0px : root.icon-size + 13px);
+            y: 0px; height: parent.height; width: min(self.preferred-width, parent.width - root.icon-size - 45px);
+            text: root.label; color: root.ink;
+            font-size: root.return-key ? 28px : 30px;
+            font-weight: 700; letter-spacing: -0.55px;
+            vertical-alignment: center; overflow: elide;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled-touch;
+        clicked => {
+            if root.return-key { Feedback.back(); } else { Feedback.tap(); }
+            root.clicked();
+        }
     }
 }
 
@@ -143,7 +246,8 @@ export component QuackSoundsOverlay inherits Rectangle {
     in property <string> toast;
     in property <float> focal-x: 0.5;
     in property <float> focal-y: 0.25;
-    private property <image> no-icon;
+    in property <string> language: "en";
+    in property <bool> back-to-library: true;
     in property <bool> rtl: root.title.starts-with("\u{2067}");
     in property <string> portrait-mode: "cover";
     in property <bool> presence-near: false;
@@ -167,10 +271,10 @@ export component QuackSoundsOverlay inherits Rectangle {
         duration: (root.still || Theme.is-night) ? 0ms : 220ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
-    property <bool> show-subtitle: root.subtitle != ""
-        && root.subtitle != "take-1"
-        && root.subtitle != "take-2"
-        && root.subtitle != "take-3";
+    private property <bool> controls-enabled: root.actions-shown && root.interactive-enabled;
+    pure function tri(en: string, he: string, ru: string) -> string {
+        return root.rtl ? he : root.language == "ru" ? ru : en;
+    }
 
     changed presence-near => {
         if (!root.presence-near) {
@@ -193,6 +297,7 @@ export component QuackSoundsOverlay inherits Rectangle {
     private property <bool> motion-off: root.still || Theme.is-night;
     private property <bool> bloom: false;
     private property <bool> replay-wave: false;
+    private property <duration> replay-start;
     private property <bool> pin-bounce: false;
     private property <float> replay-scale: root.motion-off || !root.bloom ? 0.0 : 1.0;
     animate replay-scale {
@@ -205,7 +310,7 @@ export component QuackSoundsOverlay inherits Rectangle {
         triggered => { root.bloom = false; }
     }
     wave-timer := Timer {
-        interval: 1500ms;
+        interval: 930ms;
         running: root.replay-wave && !root.motion-off;
         triggered => { root.replay-wave = false; }
     }
@@ -229,6 +334,7 @@ export component QuackSoundsOverlay inherits Rectangle {
         root.again();
         if (!root.motion-off) {
             root.bloom = true;
+            root.replay-start = animation-tick();
             root.replay-wave = true;
             bloom-timer.restart();
             wave-timer.restart();
@@ -238,39 +344,12 @@ export component QuackSoundsOverlay inherits Rectangle {
         }
     }
 
-    Rectangle {
-        y: 0px;
-        width: root.width;
-        height: root.height;
-        transform-scale: 1.0 + 0.035 * root.replay-scale;
-        QuackPhotoCard {
-            width: parent.width;
-            height: parent.height;
-            radius: 0px;
-            source: root.image;
-            focal-x: root.focal-x;
-            focal-y: root.focal-y;
-            show-scrim: false;
-            still: root.motion-off;
-        }
-    }
-
-    // Subtle top vignette only when top-corner affordances or sparkle badge are visible.
-    if root.actions-shown || root.generated: Rectangle {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: 168px;
-        background: @linear-gradient(180deg, #00000066 0%, #00000000 100%);
-    }
-
-    // Darken the lower edge for the title and secondary languages.
-    Rectangle {
-        x: 0;
-        y: 0px;
-        width: parent.width;
-        height: parent.height;
-        background: @linear-gradient(180deg, Theme.photo-scrim-clear 38%, Theme.photo-scrim-92 100%);
+    QuackSoundPhotoFace {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        image: root.image; focal-x: root.focal-x; focal-y: root.focal-y;
+        portrait-mode: root.portrait-mode;
+        still: root.motion-off;
+        transform-scale: self.matte ? 1.0 : 1.0 + 0.035 * root.replay-scale;
     }
 
     // A photo tap replays the active pack and reveals its controls.
@@ -289,213 +368,118 @@ export component QuackSoundsOverlay inherits Rectangle {
         }
     }
 
-    // Logical leading edge for Back, trailing edge for Pin.
-    back-wrap := Rectangle {
-        x: root.rtl ? parent.width - self.width - 22px : 22px;
-        y: 18px;
-        width: 64px;
-        height: 64px;
-        opacity: root.chrome-opacity;
+    SoundPlayerButton {
+        x: root.rtl ? parent.width - self.width - 32px : 32px;
+        y: 30px + 12px * (1.0 - root.controls-reveal);
+        width: root.back-to-library ? 190px : 174px; height: 76px;
+        opacity: root.controls-reveal * root.chrome-opacity;
         visible: self.opacity > 0.01;
-
-        QuackCornerButton {
-            x: 0;
-            y: 0;
-            circle-size: 52px;
-            icon-size: 24px;
-            icon: root.rtl ? root.no-icon : QuackIcons.arrow-left;
-            if root.rtl: Path {
-                x: 20px; y: 20px; width: 24px; height: 24px; viewbox-width: 24; viewbox-height: 24;
-                commands: "M4 12h15m-7-7 7 7-7 7"; stroke: white; stroke-width: 2px; fill: transparent;
-            }
-            glass: true;
-            still: root.motion-off;
-            enabled-touch: root.interactive-enabled;
-            clicked => {
-                Feedback.back();
-                root.back();
-            }
-        }
-    }
-
-    GlassActionButton {
-        x: root.rtl ? 28px : parent.width - self.width - 28px;
-        y: 24px;
-        opacity: root.chrome-opacity;
-        visible: self.opacity > 0.01;
-        enabled-touch: root.interactive-enabled;
-        accessible-role: button;
-        accessible-label: root.pinned ? "Unpin" : "Pin";
-        diameter: 52px;
-        icon-size: 24px;
-        icon: root.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
-        fill-color: root.pinned ? Theme.butter : #0e0d0cd1;
-        ring-color: #ffffff40;
-        icon-color: root.pinned ? Theme.butter-ink : white;
-        still: root.motion-off;
-        transform-scale: root.pin-bounce ? 1.18 : 1.0;
-        animate transform-scale {
-            duration: root.motion-off ? 0ms : root.pin-bounce ? 85ms : 145ms;
-            easing: ease-out;
-        }
-        clicked => {
-            if (!root.presence-near) { controls-hide-timer.restart(); }
-            root.pin-toggled();
-        }
+        rtl: root.rtl; still: root.motion-off; enabled-touch: root.controls-enabled;
+        accessible-label: "Back";
+        return-key: true; icon: QuackIcons.arrow-left;
+        label: root.back-to-library ? root.tri("Sounds", "צלילים", "Звуки") : root.tri("Back", "חזרה", "Назад");
+        clicked => { root.back(); }
     }
 
     if root.generated: Rectangle {
-        x: root.rtl ? 100px : parent.width - 144px;
-        y: 28px;
-        width: 44px;
-        height: 44px;
+        x: root.rtl ? 32px : parent.width - self.width - 32px;
+        y: 46px;
+        width: 44px; height: 44px;
         border-radius: Grid.stamp-radius;
         background: Theme.sky;
         opacity: root.chrome-opacity;
         Icon {
-            x: 11px; y: 11px;
-            width: 22px; height: 22px;
-            source: QuackIcons.sparkle;
-            color: Theme.sky-ink;
+            x: 11px; y: 11px; width: 22px; height: 22px;
+            source: QuackIcons.sparkle; color: Theme.sky-ink;
         }
     }
 
-    // The title follows the leading edge for the active language.
-    Rectangle {
-        x: root.rtl ? parent.width - self.width - 44px : 44px;
-        y: parent.height - 36px - 204px + root.chrome-lift;
-        width: min(820px, parent.width - (root.actions-shown ? 352px : 88px));
-        height: 204px;
+    caption := QuackSoundCaption {
+        x: 0px; y: root.chrome-lift;
+        width: parent.width; height: parent.height;
+        rtl: root.rtl; reveal: root.controls-reveal;
+        title: root.title; subtitle: root.subtitle;
         opacity: root.chrome-opacity;
+    }
 
-        VerticalLayout {
-            width: parent.width;
-            height: parent.height;
-            spacing: 8px;
-            alignment: end;
-
-            Text {
-                width: parent.width;
-                text: root.title;
-                font-size: 42px;
-                font-weight: 700;
-                letter-spacing: -1px;
-                color: #ffffff;
-                horizontal-alignment: root.rtl ? right : left;
-                overflow: elide;
-            }
-
-            if root.show-subtitle: Text {
-                width: parent.width;
-                text: root.subtitle;
-                font-size: 26px;
-                font-weight: 500;
-                color: #f4efe6e8;
-                horizontal-alignment: root.rtl ? right : left;
-                overflow: elide;
-            }
-
-            if root.toast != "": Rectangle {
-                width: toast-row.preferred-width;
-                height: 40px;
-                border-radius: Grid.control-radius;
-                background: #03050dc4;
-                border-width: 1.5px;
-                border-color: Theme.accent.with-alpha(0.6);
-
-                toast-row := HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 16px;
-                    spacing: 8px;
-                    alignment: center;
-
-                    Rectangle {
-                        width: 16px;
-                        height: 40px;
-                        Icon {
-                            x: 0;
-                            y: 12px;
-                            width: 16px;
-                            height: 16px;
-                            source: QuackIcons.sparkle;
-                            color: Theme.accent;
-                        }
-                    }
-
-                    Text {
-                        text: root.toast;
-                        font-size: 20px;
-                        font-weight: 500;
-                        color: Theme.accent;
-                        vertical-alignment: center;
-                    }
-                }
-            }
+    if root.toast != "": Rectangle {
+        x: (parent.width - self.width) / 2; y: 32px;
+        width: min(parent.width - 460px, notice.preferred-width + 36px);
+        height: 64px; border-radius: Grid.control-radius;
+        background: #03050dc4; opacity: root.chrome-opacity;
+        notice := Text {
+            x: 18px; y: 0px; width: parent.width - 36px; height: parent.height;
+            text: root.toast; color: Theme.accent; font-size: 22px;
+            vertical-alignment: center; horizontal-alignment: center; overflow: elide;
         }
     }
 
-    // Lower-right row of 3 circular glass icon-only buttons: opaque slide-in/out on tap or presence-near.
     controls-row := Rectangle {
-        x: root.rtl ? 36px : parent.width - self.width - 36px;
-        y: parent.height + 24px - (136px * root.controls-reveal) + root.chrome-lift;
-        width: 212px;
-        height: 76px;
-        opacity: root.chrome-opacity;
-        visible: root.controls-reveal > 0.001 && self.opacity > 0.01;
+        x: root.rtl ? caption.inset : parent.width - self.width - caption.inset;
+        y: parent.height - caption.bottom - self.height + root.chrome-lift
+            + (1.0 - root.controls-reveal) * (caption.stacked ? self.height + 30px : 12px);
+        width: caption.action-width; height: caption.action-height;
+        opacity: root.controls-reveal * root.chrome-opacity;
+        visible: self.opacity > 0.01;
 
-        // 1. Dice — Different
-        different-button := GlassActionButton {
-            accessible-role: button;
+        again-key := SoundPlayerButton {
+            x: root.rtl ? parent.width - self.width : 0px; y: 0px;
+            width: caption.stacked ? round((parent.width - parent.height - 28px) / 2.15 / 1px) * 1px : 253px;
+            height: parent.height;
+            rtl: root.rtl; still: root.motion-off; enabled-touch: root.controls-enabled;
+            accessible-label: "Replay";
+            primary: true; icon: QuackIcons.replay;
+            label: root.tri("Play again", "שוב", "Ещё раз");
+            clicked => { root.replay(); }
+        }
+
+        different-button := SoundPlayerButton {
+            x: (root.rtl ? parent.height : again-key.width) + 14px; y: 0px;
+            width: parent.width - again-key.width - parent.height - 28px; height: parent.height;
+            rtl: root.rtl; still: root.motion-off; enabled-touch: root.controls-enabled;
             accessible-label: "Different";
-            x: root.rtl ? 80px : 0px;
-            y: 4px;
-            diameter: 68px;
-            icon-size: 30px;
             icon: QuackIcons.dice;
-            fill-color: #0a0c11b8;
-            ring-color: Theme.text.with-alpha(0.24);
-            icon-color: Theme.text;
-            still: root.still || Theme.is-night;
-            enabled-touch: root.actions-shown;
+            label: root.tri("Another take", "גרסה אחרת", "Другой дубль");
             clicked => {
-                if (root.controls-visible && !root.presence-near) {
-                    controls-hide-timer.running = false;
-                    controls-hide-timer.running = true;
-                }
+                if (root.controls-visible && !root.presence-near) { controls-hide-timer.restart(); }
                 root.different();
             }
         }
 
-        // 2. Replay — Again (solid accent primary glass action)
         GlassActionButton {
-            x: root.rtl ? 0px : 110px;
-            y: 0;
-            diameter: 76px;
-            icon-size: 34px;
-            icon: QuackIcons.replay;
-            fill-color: Theme.butter;
-            ring-color: Theme.butter;
-            ring-width: 0px;
-            icon-color: Theme.butter-ink;
-            still: root.still || Theme.is-night;
-            enabled-touch: root.actions-shown;
+            x: root.rtl ? 0px : parent.width - self.width; y: 0px;
+            enabled-touch: root.controls-enabled;
+            accessible-role: button;
+            accessible-label: root.pinned ? "Unpin" : "Pin";
+            accessible-action-default => { if root.controls-enabled { self.clicked(); } }
+            diameter: parent.height; icon-size: 38px;
+            icon: root.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
+            fill-color: #24211edd; ring-color: #ffffff30; ring-width: 2px;
+            icon-color: root.pinned ? Theme.butter : white;
+            still: root.motion-off;
+            transform-scale: root.pin-bounce ? 1.12 : 1.0;
+            animate transform-scale {
+                duration: root.motion-off ? 0ms : root.pin-bounce ? 85ms : 145ms;
+                easing: ease-out;
+            }
             clicked => {
-                if (root.controls-visible && !root.presence-near) {
-                    controls-hide-timer.running = false;
-                    controls-hide-timer.running = true;
-                }
-                root.replay();
+                if (root.controls-visible && !root.presence-near) { controls-hide-timer.restart(); }
+                root.pin-toggled();
             }
         }
-
     }
 
-    if root.replay-wave && !root.motion-off: HorizontalLayout {
-        x: root.rtl ? 44px : root.width - self.width - 44px;
-        y: root.height - 34px;
-        width: 46px; height: 20px; spacing: 4px;
-        for bar in [7px, 13px, 20px, 12px, 6px]: Rectangle {
-            width: 4px; height: bar; border-radius: 2px; background: white;
+    if root.replay-wave && !root.motion-off: Rectangle {
+        property <float> progress: clamp((animation-tick() - root.replay-start) / wave-timer.interval, 0, 1);
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: 122px; height: 122px; border-radius: 61px; background: #19161192;
+        opacity: min(1.0, self.progress / 0.18, (1.0 - self.progress) / 0.35);
+        transform-scale: 0.94 + 0.06 * min(1.0, self.progress / 0.18);
+        for h[i] in [12px, 25px, 42px, 26px, 12px]: Rectangle {
+            x: 30px + i * 14px;
+            y: (parent.height - self.height) / 2;
+            height: h * (0.78 + 0.3 * sin(parent.progress * 360deg + i * 52deg));
+            width: 7px; border-radius: 3.5px; background: white;
         }
     }
 }
@@ -573,164 +557,203 @@ export struct SoundPackTile {
     just-settled: bool,
 }
 
-component SoundLibraryCard inherits Rectangle {
-    in property <SoundPackTile> pack;
-    in property <bool> still: false;
-    in property <bool> rtl: false;
-    in property <string> stamp;
-    callback opened(string);
-    callback pin-toggled(string);
+component SoundFilterGroup inherits Rectangle {
+    in property <string> title;
+    in property <[string]> labels;
+    in property <[string]> keys;
+    in property <string> selected-key;
+    in property <int> selected;
+    in property <[int]> order;
+    in property <bool> rtl;
+    in property <bool> portrait;
+    callback picked(int);
 
+    private property <int> columns: root.portrait ? 3 : root.labels.length == 5 ? 5 : 4;
+    private property <length> leading: root.portrait ? 0px : 179px;
+    private property <length> top: root.portrait ? 58px : 0px;
+    private property <length> key-h: root.portrait ? 79px : 78px;
+    private property <length> key-w: (root.width - root.leading + 12px) / root.columns - 12px;
+    height: root.top + ceil(root.labels.length * 1.0 / root.columns) * (root.key-h + 12px) - 12px;
 
-    background: Theme.panel;
-    border-radius: Grid.card-radius;
-
-    clip: true;
-
-    Image {
-        visible: root.pack.thumb.width > 0;
-        width: root.width;
-        height: root.height;
-        source: root.pack.thumb;
-        image-fit: cover;
-        opacity: Theme.is-night ? 0.42 : 1.0;
+    Text {
+        x: root.rtl ? parent.width - self.width : 0px; y: 0px;
+        width: root.portrait ? parent.width : 157px; height: root.portrait ? 48px : 78px;
+        text: root.title; font-size: 26px; font-weight: 700; letter-spacing: -0.45px;
+        horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
+        color: Theme.ink-white;
     }
-
-    QuackPhotoCard {
-        background: transparent;
-        radius: 26px;
-        still: root.still;
-        interactive: !root.pack.generating;
-        accessible-name: root.pack.title;
-        clicked => { root.opened(root.pack.id); }
-        animate opacity {
-            duration: (root.still || Theme.is-night) ? 0ms : 320ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
-
-        if root.stamp != "": Rectangle {
-            x: root.rtl ? parent.width - self.width - 12px : 12px;
-            y: 12px;
-            height: 25px;
-            width: stamp-text.preferred-width + 16px;
-            border-radius: Grid.stamp-radius;
-            background: Theme.sky;
-            stamp-text := Text {
-                text: root.stamp;
-                font-size: 18px;
-                font-weight: 800;
-                color: Theme.sky-ink;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-
-        if !root.pack.generating: GlassActionButton {
-            x: root.rtl ? 8px : parent.width - self.width - 8px;
-            y: 8px;
-            diameter: 46px;
-            icon-size: 19px;
-            icon: root.pack.pinned ? QuackIcons.pin-filled : QuackIcons.pin;
-            fill-color: root.pack.pinned ? Theme.butter : #0e0d0cd1;
-            icon-color: root.pack.pinned ? Theme.butter-ink : white;
-            still: root.still;
-            accessible-role: button;
-            accessible-label: root.pack.pinned ? "Unpin " + root.pack.title : "Pin " + root.pack.title;
-            clicked => { root.pin-toggled(root.pack.id); }
-        }
-
+    for i in root.labels.length: QuackBentoCard {
+        property <int> option: root.order.length > 0 ? root.order[i] : i;
+        property <bool> chosen: root.keys.length > 0 ? root.keys[self.option] == root.selected-key
+            : self.option == root.selected;
+        property <length> start: root.leading + mod(i, root.columns) * (root.key-w + 12px);
+        x: root.rtl ? parent.width - self.start - self.width : self.start;
+        y: root.top + floor(i * 1.0 / root.columns) * (root.key-h + 12px);
+        width: root.key-w; height: root.key-h;
+        role: self.chosen ? "butter" : "raised"; bordered: false; radius: 16px;
+        interactive: true; still: Feedback.reduced-motion;
+        accessible-name: root.labels[self.option];
+        clicked => { root.picked(self.option); }
         Text {
-            x: 16px;
-            y: parent.height - 54px - self.height;
-            width: parent.width - 32px;
-            height: min(self.preferred-height,116px);
-            vertical-alignment: top; wrap: word-wrap;
-            text: root.pack.title;
-            font-size: parent.width < 420px ? 30px : 34px;
-            font-weight: 700;
-            color: white;
-            horizontal-alignment: root.rtl ? right : left;
-        }
-        if root.pack.subtitle != "" || root.pack.generating: Text {
-            x: 16px;
-            y: parent.height - 48px;
-            width: parent.width - 32px;
-            text: root.pack.generating ? root.pack.stage + " " + round(root.pack.progress * 100) + "%" : root.pack.subtitle;
-            font-size: 19px;
-            color: white;
-            horizontal-alignment: root.rtl ? right : left;
-            overflow: elide;
+            x: 8px; width: parent.width - 16px; height: parent.height;
+            text: parent.accessible-name; color: parent.surface-ink;
+            font-size: self.text.character-count > 13 ? 22px : 26px;
+            font-weight: parent.chosen ? 700 : 500; letter-spacing: -0.4px;
+            horizontal-alignment: center; vertical-alignment: center;
+            wrap: word-wrap; overflow: elide;
         }
     }
-
-    Rectangle {
-        visible: root.pack.generating;
-        x: 20px; y: parent.height - 14px; width: parent.width - 40px; height: 5px;
-        background: #ffffff45;
-        Rectangle { x: root.rtl ? parent.width - self.width : 0px; width: parent.width * clamp(root.pack.progress,0,1); height: parent.height; background: Theme.butter; }
-    }
-    AppPhotoCorners { radius: 26px; }
 }
 
-// Compact key for the library header and category rail.
-component SoundLibraryKey inherits Rectangle {
-    in property <string> label;
-    in property <bool> selected: false;
-    in property <bool> accent-tint: false;
-    in property <bool> still: false;
-    in property <length> key-height: 40px;
-    in property <length> label-size: 18px;
-    callback clicked();
+component SoundsFilters inherits Rectangle {
+    in property <int> source-index;
+    in property <int> sort-index;
+    in property <string> active-category;
+    in property <string> language;
+    callback apply(int, int, string);
+    callback close();
 
-    min-width: inner.preferred-width;
-    height: root.key-height;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
-
-    Rectangle {
-        width: parent.width;
-        height: parent.height;
-        border-radius: Grid.key-radius;
-        transform-scale: key-touch.pressed ? 0.96 : 1.0;
-        background: root.selected
-            ? (key-touch.pressed ? Theme.cream.darker(0.12) : Theme.cream)
-            : root.accent-tint
-                ? (key-touch.pressed ? Theme.accent.with-alpha(0.26) : Theme.accent.with-alpha(0.16))
-                : (key-touch.pressed ? Theme.raised-bg : Theme.track-bg);
-        border-width: root.selected ? 0px : 1px;
-        border-color: root.accent-tint ? Theme.accent.with-alpha(0.65) : Theme.track-border;
-
-        animate transform-scale {
-            duration: (root.still || Theme.is-night) ? 0ms : 120ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
-        animate background {
-            duration: (root.still || Theme.is-night) ? 0ms : 140ms;
-            easing: ease-out;
-        }
-
-        inner := HorizontalLayout {
-            padding-left: 18px;
-            padding-right: 18px;
-            alignment: center;
-
+    // The conditional sheet owns the draft. Closing it discards every uncommitted change.
+    private property <int> draft-source: root.source-index;
+    private property <int> draft-sort: root.sort-index;
+    private property <string> draft-category: root.active-category;
+    private property <bool> rtl: root.language == "he";
+    private property <bool> portrait: root.width < root.height;
+    private property <length> inset: root.portrait ? 30px : 40px;
+    pure function tri(en: string, he: string, ru: string) -> string {
+        return root.rtl ? he : root.language == "ru" ? ru : en;
+    }
+    width: 100%; height: 100%;
+    background: #0d0c0ab0;
+    TouchArea {
+        x: 0px; y: 0px; width: parent.width; height: max(0px, sheet.y);
+        accessible-role: button;
+        accessible-label: root.tri("Cancel filters", "ביטול סינון", "Отменить фильтры");
+        accessible-action-default => { root.close(); }
+        clicked => { Feedback.back(); root.close(); }
+    }
+    sheet := Rectangle {
+        x: 0px; y: parent.height - self.height;
+        width: parent.width; height: sorting.y + sorting.height + (root.portrait ? 48px : 38px);
+        background: Theme.screen-bg;
+        border-top-left-radius: 34px; border-top-right-radius: 34px;
+        TouchArea { }
+        heading := Rectangle {
+            x: root.inset; y: root.portrait ? 32px : 28px;
+            width: parent.width - 2 * root.inset; height: 72px;
             Text {
-                text: root.label;
-                font-size: root.label-size;
-                font-weight: (root.selected || root.accent-tint) ? 600 : 500;
-                color: root.selected
-                    ? Theme.cream-ink
-                    : root.accent-tint ? Theme.accent : Theme.idle-ink;
+                x: root.rtl ? parent.width - self.width : 0px;
+                width: self.preferred-width; height: parent.height;
+                text: root.tri("Filters", "מסננים", "Фильтры"); color: Theme.ink-white;
+                font-size: 39px; font-weight: 700; letter-spacing: -1.1px;
                 vertical-alignment: center;
             }
+            reset := QuackBentoCard {
+                x: root.rtl ? done.width + 20px : parent.width - self.width - done.width - 20px;
+                width: reset-text.preferred-width + 46px; height: parent.height;
+                radius: 16px; role: "raised"; bordered: false;
+                interactive: true; still: Feedback.reduced-motion;
+                accessible-name: root.tri("Reset", "איפוס", "Сбросить");
+                clicked => {
+                    root.draft-category = "all";
+                    root.draft-source = 0;
+                    root.draft-sort = 0;
+                }
+                reset-text := Text {
+                    width: parent.width; height: parent.height;
+                    text: reset.accessible-name; color: reset.surface-ink;
+                    font-size: 26px; font-weight: 700;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+            done := QuackBentoCard {
+                x: root.rtl ? 0px : parent.width - self.width;
+                width: done-text.preferred-width + 64px; height: parent.height;
+                radius: 16px; role: "butter"; interactive: true; still: Feedback.reduced-motion;
+                accessible-name: root.tri("Done", "סיום", "Готово");
+                clicked => { root.apply(root.draft-source, root.draft-sort, root.draft-category); }
+                done-text := Text {
+                    width: parent.width; height: parent.height;
+                    text: done.accessible-name; color: done.surface-ink;
+                    font-size: 27px; font-weight: 700;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+        }
+        category := SoundFilterGroup {
+            x: root.inset; y: heading.y + heading.height + 28px; width: heading.width;
+            rtl: root.rtl; portrait: root.portrait;
+            title: root.tri("Category", "קטגוריה", "Категория");
+            labels: [
+                root.tri("All", "הכול", "Все"), root.tri("Animals", "חיות", "Животные"),
+                root.tri("Nature", "טבע", "Природа"), root.tri("Vehicles", "כלי רכב", "Транспорт"),
+                root.tri("Instruments", "כלי נגינה", "Инструменты"), root.tri("Everyday", "יום־יום", "Быт"),
+                root.tri("Fantasy", "דמיון", "Фантазия"), root.tri("Scenes", "סצנות", "Сцены"),
+            ];
+            keys: ["all", "animals", "nature", "vehicles", "instruments", "everyday", "fantasy", "scenes"];
+            selected-key: root.draft-category;
+            picked(i) => { root.draft-category = self.keys[i]; }
+        }
+        source := SoundFilterGroup {
+            x: root.inset; y: category.y + category.height + 28px; width: heading.width;
+            rtl: root.rtl; portrait: root.portrait;
+            title: root.tri("Source", "מקור", "Источник");
+            labels: [
+                root.tri("All", "הכול", "Все"), root.tri("Custom", "מותאם", "Свои"),
+                root.tri("Built-in", "מובנה", "Встроенные"), root.tri("Pinned", "נעוצים", "Закреплённые"),
+            ];
+            // Present Pinned next to All while retaining PackSourceFilter's cycle order.
+            order: [0, 3, 1, 2];
+            selected: root.draft-source;
+            picked(i) => { root.draft-source = i; }
+        }
+        sorting := SoundFilterGroup {
+            x: root.inset; y: source.y + source.height + 28px; width: heading.width;
+            rtl: root.rtl; portrait: root.portrait;
+            title: root.tri("Sort by", "מיון לפי", "Сортировка");
+            labels: [
+                root.tri("Recent", "נוגן לאחרונה", "Недавно слушали"), root.tri("A–Z", "א–ת", "А–Я"),
+                root.tri("Most played", "הושמעו הכי הרבה", "Популярные"),
+                root.tri("Newest", "נוצרו לאחרונה", "Новые"),
+                root.tri("Pinned first", "נעוצים תחילה", "Закреплённые первыми"),
+            ];
+            selected: root.draft-sort;
+            picked(i) => { root.draft-sort = i; }
         }
     }
+}
 
-    key-touch := TouchArea {
-        clicked => {
-            Feedback.tap();
-            root.clicked();
+component SoundCreationTile inherits Rectangle {
+    in property <string> title;
+    in property <string> stage;
+    in property <float> progress;
+    in property <bool> rtl;
+    background: Theme.sky;
+    border-radius: 26px;
+    accessible-role: progress-indicator;
+    accessible-label: root.title + (root.stage == "" ? "" : " · " + root.stage);
+    accessible-value: round(clamp(root.progress, 0, 1) * 100) + "%";
+
+    Icon {
+        x: root.rtl ? root.width - self.width - 28px : 28px;
+        y: root.height / 2 - 41px;
+        width: 42px; height: 42px; source: QuackIcons.sparkle; color: Theme.sky-ink;
+    }
+    Text {
+        x: root.rtl ? 22px : 82px;
+        y: root.height / 2 - 20px - self.height / 2;
+        width: root.width - 104px; height: 90px;
+        text: root.title; font-size: 30px; font-weight: 700; color: Theme.sky-ink;
+        horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
+        wrap: word-wrap; overflow: elide;
+    }
+    Rectangle {
+        x: 50px; y: root.height / 2 + 32px; width: root.width - 100px; height: 10px;
+        background: Theme.sky-ink.with-alpha(0.16); border-radius: 5px;
+        Rectangle {
+            x: root.rtl ? parent.width - self.width : 0px;
+            width: parent.width * clamp(root.progress, 0, 1); height: parent.height;
+            background: Theme.sky-ink; border-radius: 5px;
         }
     }
 }
@@ -739,57 +762,142 @@ export struct SoundPackFraming {
     id: string,
     focal-x: float,
     focal-y: float,
+    portrait-mode: string,
     category: string,
 }
 
-struct SoundCategoryChip {
-    id: string,
-    label: string,
+// Home and the full library use the same focal crop and one-line label.
+// Keep translations and take controls in the full-screen player.
+component SoundLibraryCard inherits Rectangle {
+    in property <SoundPackTile> pack;
+    in property <SoundPackFraming> framing;
+    in property <bool> still;
+    in property <bool> rtl;
+    in property <bool> lead;
+    in property <bool> library;
+    in property <string> play-label;
+    in property <string> unpin-label;
+    callback opened(string);
+    callback pin-toggled(string);
+
+    private property <bool> framed: root.framing.id != "" && root.framing.id == root.pack.id;
+    // Keep wide subjects intact when cover would discard over a tenth of the frame.
+    private property <bool> matte: root.framed && root.framing.portrait-mode == "matte"
+        && root.pack.thumb.width * root.height * 0.90 > root.pack.thumb.height * root.width;
+    private property <bool> show-pin: root.library && root.pack.pinned;
+    private property <length> title-start: root.lead ? 143px : 24px;
+    private property <length> title-end: root.show-pin ? 74px : 24px;
+
+    if root.pack.generating: SoundCreationTile {
+        title: root.pack.title; stage: root.pack.stage; progress: root.pack.progress; rtl: root.rtl;
+    }
+    if !root.pack.generating: QuackPhotoCard {
+        source: root.pack.thumb;
+        image-opacity: root.matte ? 0.18 : Theme.is-night ? 0.42 : 1.0;
+        focal-x: root.framed ? root.framing.focal-x : 0.5;
+        focal-y: root.framed ? root.framing.focal-y : 0.5;
+        radius: 26px; still: root.still;
+        show-scrim: false;
+        interactive: true;
+        accessible-name: root.pack.title;
+        clicked => { root.opened(root.pack.id); }
+        if root.matte: Image {
+            width: parent.width; height: parent.height;
+            source: root.pack.thumb; image-fit: contain;
+            opacity: Theme.is-night ? 0.42 : 1.0;
+        }
+        Rectangle {
+            background: @linear-gradient(180deg, #00000000 48%, #00000048 76%, #000000c2 100%);
+        }
+        if root.lead: GlassActionButton {
+            x: root.rtl ? parent.width - self.width - 32px : 32px;
+            y: parent.height - self.height - 30px;
+            diameter: 89px; icon-size: 43px; icon: Icons.play-44;
+            fill-color: Theme.butter; ring-width: 0px; icon-color: Theme.butter-ink;
+            still: root.still; accessible-role: button;
+            accessible-label: root.play-label + " " + root.pack.title;
+            accessible-action-default => { root.opened(root.pack.id); }
+            clicked => { root.opened(root.pack.id); }
+        }
+        Text {
+            x: root.rtl ? root.title-end : root.title-start;
+            y: parent.height - (root.lead ? 119px : 66px);
+            width: parent.width - root.title-start - root.title-end;
+            height: root.lead ? 89px : 44px;
+            text: root.pack.title; font-size: root.lead ? 56px : 34px; font-weight: 700;
+            color: white; letter-spacing: root.lead ? -1.8px : -0.8px;
+            horizontal-alignment: root.rtl ? right : left; vertical-alignment: center; overflow: elide;
+        }
+        if root.show-pin: TouchArea {
+            x: root.rtl ? 0px : parent.width - self.width;
+            y: parent.height - self.height;
+            width: 80px; height: 88px;
+            accessible-role: button; accessible-label: root.unpin-label + " " + root.pack.title;
+            accessible-action-default => { root.pin-toggled(root.pack.id); }
+            clicked => { Feedback.tap(); root.pin-toggled(root.pack.id); }
+            Icon {
+                x: 24px; y: 28px; width: 32px; height: 32px;
+                source: QuackIcons.pin-filled; color: Theme.butter;
+            }
+        }
+        AppPhotoCorners { radius: 26px; }
+    }
 }
 
-component SoundPhotoAction inherits QuackBentoCard {
+component SoundHomeKey inherits QuackBentoCard {
+    in property <image> icon;
+    in property <string> label;
+    radius: 22px; interactive: true; accessible-name: root.label;
+    Icon {
+        x: (parent.width - self.width) / 2; y: parent.height / 2 - 51px;
+        width: 54px; height: 54px; source: root.icon; color: root.surface-ink;
+    }
+    Text {
+        x: 8px; width: parent.width - 16px;
+        y: parent.height / 2 + 15px;
+        text: root.label; color: root.surface-ink;
+        font-size: parent.width < 260px ? 27px : 31px;
+        letter-spacing: -0.7px; font-weight: 700;
+        horizontal-alignment: center; wrap: word-wrap; overflow: elide;
+    }
+}
+
+component SoundLibraryTool inherits QuackBentoCard {
     in property <string> label;
     in property <image> icon;
-    radius: 16px; bordered: false;
-    background: #090b0faa;
-    height: 72px; width: row.preferred-width;
+    in property <bool> compact;
+    in property <bool> rtl;
+    in property <int> count;
+    radius: 16px; bordered: false; role: "raised";
+    height: 72px; width: root.compact ? 74px : caption.preferred-width + 90px;
     interactive: true;
     accessible-name: root.label;
-    row := HorizontalLayout {
-        padding-left: 22px; padding-right: 22px;
-        alignment: center; spacing: 12px;
-        VerticalLayout {
-            alignment: center;
-            Icon { width: 31px; height: 31px; source: root.icon; color: white; }
-        }
-        Text { text: root.label; font-size: 25px; font-weight: 700; color: white; vertical-alignment: center; }
+    Icon {
+        x: root.compact ? (parent.width - self.width) / 2 : root.rtl ? parent.width - self.width - 23px : 23px;
+        y: (parent.height - self.height) / 2;
+        width: 32px; height: 32px; source: root.icon; color: root.surface-ink;
+    }
+    caption := Text {
+        visible: !root.compact;
+        x: root.rtl ? 23px : 67px;
+        height: parent.height;
+        text: root.label + (root.count > 0 ? " · " + root.count : "");
+        font-size: 26px; font-weight: 700; color: root.surface-ink; vertical-alignment: center;
     }
 }
 
 export component QuackSoundsLibrary inherits Rectangle {
     in property <[SoundPackTile]> packs: [];
+    in property <[SoundPackFraming]> pack-framing: [];
     in property <string> active-category: "all";
     in property <string> sort-label: "Sort: Latest";
     in property <string> source-label: "All packs";
     in-out property <length> scroll-y: 0px;
     in property <bool> busy;
-    // A live filter, pending job, or retained scroll position takes precedence over the feature.
-    private property <bool> browsing;
-    changed scroll-y => { if root.scroll-y < -3px { root.browsing = true; } }
-    private property <bool> featured: !root.browsing && !root.busy && root.scroll-y == 0px
-        && root.active-category == "all" && root.source-index == 0 && root.sort-index == 0
-        && root.packs.length > 0 && root.packs[0].thumb.width > 0
-        && !root.pending(0) && !root.pending(1) && !root.pending(2)
-        && !root.pending(3) && !root.pending(4) && !root.pending(5);
-    out property <int> visible-count: root.featured ? 1 : 6;
-    pure function pending(i: int) -> bool {
-        return i < root.packs.length && root.packs[i].generating;
-    }
-    out property <int> first-visible: max(0, floor(-root.scroll-y / (root.card-h + root.card-gap))) * root.grid-cols;
+    in property <JobCardRow> job;
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
     in property <string> language: "en";
-    in property <[SoundPackFraming]> pack-framing: [];
     callback pack-opened(string);
     callback pin-toggled(string);
     callback category-selected(string);
@@ -800,20 +908,24 @@ export component QuackSoundsLibrary inherits Rectangle {
     callback apps-clicked();
 
     private property <bool> rtl: root.language == "he";
-    private property <bool> russian: root.language == "ru";
-    private property <[QuackSegmentOption]> source-options: [
-        { id: "all", label: root.tri("All", "הכול", "Все") },
-        { id: "custom", label: root.tri("Custom", "מותאם", "Свои") },
-        { id: "built_in", label: root.tri("Built-in", "מובנה", "Встроенные") },
-        { id: "pinned", label: root.tri("Pinned", "נעוצים", "Закреплённые") },
-    ];
-    private property <[QuackSegmentOption]> orders: [
-        { id: "latest_heard", label: root.tri("Latest Heard", "נוגן לאחרונה", "Недавно слушали") },
-        { id: "alpha", label: root.tri("A–Z", "א–ת", "А–Я") },
-        { id: "most_played", label: root.tri("Most Played", "הושמעו הכי הרבה", "Популярные") },
-        { id: "newest", label: root.tri("Newest Created", "נוצרו לאחרונה", "Новые") },
-        { id: "pinned_first", label: root.tri("Pinned First", "נעוצים תחילה", "Закреплённые первыми") },
-    ];
+    private property <bool> portrait: root.width < root.height;
+    pure function tri(en: string, he: string, ru: string) -> string {
+        return root.rtl ? he : root.language == "ru" ? ru : en;
+    }
+    private property <string> all-label: root.tri("All sounds", "כל הצלילים", "Все звуки");
+    private property <string> pinned-label: root.tri("Pinned", "נעוצים", "Закреплённые");
+    private property <string> random-label: root.tri("Surprise me", "הפתעה", "Случайный звук");
+    private property <string> grid-title: root.active-category == "animals" ? root.tri("Animals", "חיות", "Животные")
+        : root.active-category == "vehicles" ? root.tri("Vehicles", "כלי רכב", "Транспорт")
+        : root.active-category == "instruments" ? root.tri("Instruments", "כלי נגינה", "Инструменты")
+        : root.active-category == "nature" ? root.tri("Nature", "טבע", "Природа")
+        : root.active-category == "everyday" ? root.tri("Everyday", "יום־יום", "Быт")
+        : root.active-category == "fantasy" ? root.tri("Fantasy", "דמיון", "Фантазия")
+        : root.active-category == "scenes" ? root.tri("Scenes", "סצנות", "Сцены")
+        : root.source-index == 3 ? root.pinned-label
+        : root.source-index == 2 ? root.tri("Built-in", "מובנה", "Встроенные")
+        : root.source-index == 1 ? root.tri("Custom", "מותאם", "Свои")
+        : root.all-label;
     private property <int> source-index: root.source-label == "Custom" ? 1 : root.source-label == "Built-in" ? 2
         : root.source-label == "Pinned" ? 3 : 0;
     private property <int> sort-index: root.sort-label == "Sort: A–Z" ? 1 : root.sort-label == "Sort: Most Played" ? 2
@@ -822,280 +934,210 @@ export component QuackSoundsLibrary inherits Rectangle {
     private property <int> requested-source: root.source-index;
     changed sort-index => { root.requested-sort = root.sort-index; }
     changed source-index => { root.requested-source = root.source-index; }
-    private property <bool> sort-open: false;
-    pure function tri(en: string, he: string, ru: string) -> string {
-        return root.rtl ? he : root.russian ? ru : en;
-    }
-    function cycle-sort-to(index: int) {
-        root.browsing = true;
-        let steps = mod(index - root.requested-sort + 5, 5);
-        root.requested-sort = index;
-        if (steps >= 1) { root.sort-cycled(); }
-        if (steps >= 2) { root.sort-cycled(); }
-        if (steps >= 3) { root.sort-cycled(); }
-        if (steps >= 4) { root.sort-cycled(); }
+    private property <bool> filters-open;
+    private property <bool> browsing;
+    private property <bool> filtered: root.active-category != "all" || root.source-index != 0 || root.sort-index != 0;
+
+    // Change the catalog query only once the sheet is accepted. Source and
+    // sort use the existing PackSourceFilter::next and PackSort::next order.
+    function apply-filters(source: int, sort: int, category: string) {
+        root.filters-open = false;
+        root.scroll-y = 0px;
+        let origins = mod(source - root.requested-source + 4, 4);
+        let orders = mod(sort - root.requested-sort + 5, 5);
+        root.requested-source = source;
+        root.requested-sort = sort;
+        if (origins >= 1) { root.source-cycled(); }
+        if (origins >= 2) { root.source-cycled(); }
+        if (origins >= 3) { root.source-cycled(); }
+        if (orders >= 1) { root.sort-cycled(); }
+        if (orders >= 2) { root.sort-cycled(); }
+        if (orders >= 3) { root.sort-cycled(); }
+        if (orders >= 4) { root.sort-cycled(); }
+        if (category != root.active-category) { root.category-selected(category); }
     }
 
-    property <[SoundCategoryChip]> categories: [
-        { id: "all", label: root.tri("All", "הכול", "Все") },
-        { id: "animals", label: root.tri("Animals", "חיות", "Животные") },
-        { id: "vehicles", label: root.tri("Vehicles", "כלי רכב", "Транспорт") },
-        { id: "instruments", label: root.tri("Instruments", "כלי נגינה", "Инструменты") },
-        { id: "nature", label: root.tri("Nature", "טבע", "Природа") },
-        { id: "everyday", label: root.tri("Everyday", "יום־יום", "Быт") },
-        { id: "fantasy", label: root.tri("Fantasy", "דמיון", "Фантазия") },
-        { id: "scenes", label: root.tri("Scenes", "סצנות", "Сцены") },
-    ];
+    pure function pending(i: int) -> bool {
+        return i < root.packs.length && root.packs[i].generating;
+    }
+    function surprise() {
+        // Pick a different installed pack, never a creation request.
+        if (root.packs.length > 1) {
+            let i = 1 + mod(floor(animation-tick() / 1ms), root.packs.length - 1);
+            if (!root.pending(i)) { root.pack-opened(root.packs[i].id); }
+            else if (!root.pending(1)) { root.pack-opened(root.packs[1].id); }
+            else if (!root.pending(0)) { root.pack-opened(root.packs[0].id); }
+        }
+    }
 
-    property <bool> portrait: root.width < root.height;
-    property <int> grid-cols: root.portrait ? 2 : 3;
-    property <length> rail-inset: 24px;
-    property <length> rail-width: root.width - 2 * root.rail-inset;
-    property <length> card-gap: 16px;
-    property <length> rail-y: root.portrait ? 140px : 80px;
-    property <int> rows: root.portrait ? 3 : 2;
-    property <length> content-y: root.rail-y + 64px;
-    property <length> content-height: max(0px, root.height - root.content-y - 24px);
-    property <length> card-w: max(1px, min(360px, min(
-        (root.rail-width - (root.grid-cols - 1) * root.card-gap) / root.grid-cols,
-        (root.content-height - (root.rows - 1) * root.card-gap) / root.rows * 1.6)));
-    property <length> card-h: root.card-w / 1.6;
-    property <length> grid-w: root.grid-cols * root.card-w + (root.grid-cols - 1) * root.card-gap;
-    property <length> grid-h: root.rows * root.card-h + (root.rows - 1) * root.card-gap;
-    property <length> grid-x: (root.width - root.grid-w) / 2;
-    property <length> grid-y: root.content-y + max(0px, (root.content-height - root.grid-h) / 2);
+    // A live filter, pending job, or scrolled catalog takes precedence over home.
+    private property <bool> ready: root.packs.length > 0 && root.packs[0].thumb.width > 0
+        && !root.busy && !root.pending(0) && !root.pending(1) && !root.pending(2)
+        && !root.pending(3) && !root.pending(4) && !root.pending(5);
+    private property <bool> featured: root.ready && !root.browsing && !root.filters-open
+        && !root.filtered && root.scroll-y == 0px;
+    // Report every photo in the bento. Only the lead image needs a high-res upgrade.
+    out property <int> visible-count: root.featured ? min(3, root.packs.length) : 6;
+    out property <int> first-visible: max(0, floor(-root.scroll-y / (root.card-h + root.gap))
+        * root.grid-cols - root.job-offset);
+    changed scroll-y => { if root.scroll-y < -3px { root.browsing = true; } }
+
+    private property <SoundPackFraming> empty-frame;
+    private property <length> inset: 28px;
+    private property <length> gap: 18px;
+    private property <length> content-y: 108px;
+    private property <length> content-w: root.width - 2 * root.inset;
+    private property <length> content-h: max(1px, root.height - root.content-y - root.inset);
+    private property <int> grid-cols: root.portrait ? 2 : 3;
+    private property <int> grid-rows: root.portrait ? 3 : 2;
+    private property <length> card-w: round((root.content-w + root.gap) / root.grid-cols / 1px) * 1px - root.gap;
+    private property <length> card-h: round((root.content-h + root.gap) / root.grid-rows / 1px) * 1px - root.gap;
+    private property <int> job-offset: root.busy && root.job.label != ""
+        && root.active-category == "all" && root.source-index <= 1 ? 1 : 0;
+
     background: Theme.screen-bg;
-    if root.featured: Rectangle {
-        property <SoundPackTile> pack: root.packs[0];
-        property <bool> framed: root.pack-framing.length > 0 && root.pack-framing[0].id == self.pack.id;
-        QuackSoundPhotoFace {
-            image: parent.pack.thumb;
-            focal-x: parent.framed ? root.pack-framing[0].focal-x : 0.5;
-            focal-y: parent.framed ? root.pack-framing[0].focal-y : 0.25;
-            still: root.still;
+    AppHeader {
+        y: 10px;
+        title: root.featured ? root.tri("Sounds", "צלילים", "Звуки") : root.grid-title;
+        rtl: root.rtl; show-talk: true; talk-label: root.talk-label;
+        talk-clicked => { root.talk-clicked(); }
+        back => {
+            if (root.filtered || (root.browsing && root.ready)) {
+                root.browsing = false;
+                root.apply-filters(0, 0, "all");
+            } else { root.back(); }
         }
-        Rectangle {
-            y: 0px;
-            height: 200px;
-            background: @linear-gradient(180deg, #000000a0 0%, #00000000 100%);
+    }
+
+    if root.featured: home := Rectangle {
+        x: root.inset; y: root.content-y; width: root.content-w; height: root.content-h;
+        property <int> count: min(3, root.packs.length);
+        property <length> dock-h: root.portrait ? 197px : 160px;
+        property <length> photos-h: self.height - self.dock-h - root.gap;
+        property <length> main-w: root.portrait || self.count == 1 ? self.width
+            : round((self.width - root.gap) * 0.6212 / 1px) * 1px;
+        property <length> main-h: !root.portrait || self.count == 1 ? self.photos-h
+            : round((self.photos-h - root.gap) * 0.627 / 1px) * 1px;
+        property <length> side-w: root.portrait
+            ? (self.count == 2 ? self.width : (self.width - root.gap) / 2)
+            : self.width - self.main-w - root.gap;
+        property <length> side-h: root.portrait ? self.photos-h - self.main-h - root.gap
+            : self.count == 2 ? self.photos-h : (self.photos-h - root.gap) / 2;
+
+        for i in home.count: SoundLibraryCard {
+            property <length> start: i == 0 ? 0px
+                : root.portrait ? (i - 1) * (home.side-w + root.gap) : home.main-w + root.gap;
+            x: root.rtl ? home.width - self.start - self.width : self.start;
+            y: i == 0 ? 0px : root.portrait ? home.main-h + root.gap : (i - 1) * (home.side-h + root.gap);
+            width: i == 0 ? home.main-w : home.side-w;
+            height: i == 0 ? home.main-h : home.side-h;
+            lead: i == 0; pack: root.packs[i];
+            framing: i < root.pack-framing.length ? root.pack-framing[i] : root.empty-frame;
+            play-label: root.tri("Play", "ניגון", "Слушать");
+            rtl: root.rtl; still: root.still;
+            opened(id) => { root.pack-opened(id); }
         }
-        // The photograph is a single large play target. Browsing never starts audio.
-        TouchArea {
-            accessible-role: button; accessible-label: parent.pack.title;
-            accessible-action-default => { root.pack-opened(parent.pack.id); }
-            clicked => { Feedback.tap(); root.pack-opened(parent.pack.id); }
-        }
-        AppHeader {
-            title: root.tri("Sounds", "צלילים", "Звуки");
-            rtl: root.rtl; show-talk: true; talk-label: root.talk-label;
-            over-photo: true;
-            talk-clicked => { root.talk-clicked(); }
-            back => { root.back(); }
-        }
-        SoundPhotoAction {
-            x: root.rtl ? 110px : parent.width - self.width - 110px;
-            y: 10px; still: root.still;
-            icon: QuackIcons.view-switch;
-            label: root.tri("All sounds", "כל הצלילים", "Все звуки");
-            clicked => { root.browsing = true; }
-        }
-        if root.packs.length > 1: SoundPhotoAction {
-            x: root.rtl == root.portrait ? parent.width - self.width - 44px : 44px;
-            y: parent.height - self.height - (root.portrait ? 52px : 72px);
-            still: root.still; icon: QuackIcons.dice;
-            label: root.tri("Surprise me", "הפתעה", "Случайный звук");
-            clicked => {
-                // Choose a different installed pack. Never request a generated take.
-                let i = 1 + mod(floor(animation-tick() / 1ms), max(1, root.packs.length - 1));
-                root.pack-opened(root.packs[root.pending(i) ? 1 : i].id);
+
+        dock := Rectangle {
+            x: 0px; y: parent.height - self.height; width: parent.width; height: home.dock-h;
+            property <length> available: self.width - 2 * root.gap;
+            property <length> all-w: home.count == 1 ? (self.width - root.gap) / 2
+                : self.available * (root.portrait ? 0.3333 : 0.3613);
+            property <length> pin-w: home.count == 1 ? self.all-w : self.available * (root.portrait ? 0.3 : 0.2774);
+            SoundHomeKey {
+                x: root.rtl ? dock.width - self.width : 0px;
+                width: dock.all-w; height: dock.height;
+                role: "butter"; icon: QuackIcons.view-switch;
+                label: root.all-label; still: root.still;
+                clicked => { root.browsing = true; }
             }
-        }
-        play-key := GlassActionButton {
-            x: root.rtl ? parent.width - self.width - 44px : 44px;
-            y: parent.height - self.height - (root.portrait && root.packs.length > 1 ? 158px : 56px);
-            diameter: root.portrait ? 98px : 108px;
-            icon-size: 52px; icon: Icons.play-44;
-            fill-color: Theme.butter; ring-width: 0px; icon-color: Theme.butter-ink;
-            still: root.still; accessible-role: button;
-            accessible-label: root.tri("Play", "ניגון", "Слушать") + " " + parent.pack.title;
-            clicked => { root.pack-opened(parent.pack.id); }
-        }
-        VerticalLayout {
-            x: root.rtl ? parent.width - self.width - play-key.width - 68px : play-key.width + 68px;
-            y: play-key.y + (play-key.height - self.height) / 2;
-            width: parent.width - play-key.width - (root.portrait || root.packs.length == 1 ? 112px : 434px);
-            height: self.preferred-height; spacing: 6px;
-            Text {
-                text: root.packs[0].title; color: white; font-size: root.portrait ? 49px : 60px;
-                font-weight: 700; letter-spacing: -1.4px;
-                horizontal-alignment: root.rtl ? right : left; overflow: elide;
+            SoundHomeKey {
+                x: root.rtl ? dock.width - dock.all-w - root.gap - self.width : dock.all-w + root.gap;
+                width: dock.pin-w; height: dock.height;
+                role: "cream"; icon: QuackIcons.pin;
+                label: root.pinned-label; still: root.still;
+                clicked => { root.browsing = true; root.apply-filters(3, 0, "all"); }
             }
-            if root.packs[0].subtitle != "": Text {
-                text: root.packs[0].subtitle; color: #ffffffeb; font-size: 25px;
-                horizontal-alignment: root.rtl ? right : left; overflow: elide;
+            if home.count > 1: SoundHomeKey {
+                x: root.rtl ? 0px : dock.width - self.width;
+                width: dock.available - dock.all-w - dock.pin-w; height: dock.height;
+                role: "sky"; icon: QuackIcons.dice;
+                label: root.random-label; still: root.still;
+                clicked => { root.surprise(); }
             }
         }
     }
+
     if !root.featured: Rectangle {
-        AppHeader { title: root.tri("Sounds", "צלילים", "Звуки"); rtl: root.rtl; back => { root.back(); } }
-        sort-key := SoundLibraryKey {
-            x: root.rtl ? 24px : root.width - self.width - 24px;
-            y: root.portrait ? 75px : 8px; width: self.preferred-width;
-            label: "⇅ " + root.orders[root.requested-sort].label + " ▾";
-            key-height: 48px; label-size: 20px; still: root.still;
-            clicked => { root.sort-open = !root.sort-open; }
-        }
-        source-track := QuackSegmentedTrack {
-            width: min(440px, root.rail-width - sort-key.width - 18px);
-            x: root.portrait ? (root.rtl ? root.width - self.width - 24px : 24px)
-                : (root.rtl ? sort-key.x + sort-key.width + 16px : sort-key.x - self.width - 16px);
-            y: sort-key.y;
-            options: root.rtl ? [root.source-options[3], root.source-options[2], root.source-options[1], root.source-options[0]]
-                : root.source-options;
-            property <int> observed-source: root.requested-source;
-            selected-id: root.source-options[self.observed-source].id;
-            changed observed-source => { self.selected-id = root.source-options[self.observed-source].id; }
-            key-height: 40px;
-            tone: "butter";
-            still: root.still;
-            selected(id) => {
-                let index = id == "custom" ? 1 : id == "built_in" ? 2 : id == "pinned" ? 3 : 0;
-                let steps = mod(index - root.requested-source + 4, 4);
-                root.requested-source = index;
-                root.browsing = true;
-                root.scroll-y = 0px;
-                if (steps >= 1) { root.source-cycled(); }
-                if (steps >= 2) { root.source-cycled(); }
-                if (steps >= 3) { root.source-cycled(); }
-            }
-        }
-
-        // 7-category horizontal chip rail (+ All); fits on one row in Landscape, scrolls in Portrait.
-        Flickable {
-            x: root.rail-inset;
-            y: root.rail-y;
-            width: root.rail-width;
-            height: 44px;
-            content-width: max(self.width, category-row.preferred-width);
-            content-height: 44px;
-            content-x: root.rtl ? self.width - self.content-width : 0px;
-
-            category-row := HorizontalLayout {
-                x: 0px;
-                y: 2px;
-                height: 40px;
-                spacing: 10px;
-                alignment: root.rtl ? end : start;
-
-                for index in root.categories.length: SoundLibraryKey {
-                    property <SoundCategoryChip> cat: root.categories[root.rtl ? root.categories.length - index - 1 : index];
-                    label: cat.label;
-                    selected: root.active-category == cat.id;
-                    key-height: 40px;
-                    label-size: 18px;
-                    still: root.still || Theme.is-night;
-                    clicked => {
-                        root.browsing = true;
-                        root.scroll-y = 0px;
-                        root.category-selected(cat.id);
-                    }
+        HorizontalLayout {
+            x: root.rtl ? 110px : parent.width - self.width - 110px;
+            y: 18px; width: self.preferred-width; height: 72px;
+            spacing: root.portrait ? 14px : root.gap;
+            for i in (root.packs.length > 1 ? 2 : 1): SoundLibraryTool {
+                property <bool> random: root.rtl ? i == 0 && root.packs.length > 1 : i == 1;
+                label: self.random ? root.random-label : root.tri("Filters", "מסננים", "Фильтры");
+                icon: self.random ? QuackIcons.dice : QuackIcons.sliders;
+                count: self.random ? 0 : (root.source-index != 0 && root.active-category != "all" ? 1 : 0)
+                    + (root.sort-index != 0 ? 1 : 0);
+                rtl: root.rtl; still: root.still;
+                compact: self.random && root.portrait;
+                clicked => {
+                    if (self.random) { root.surprise(); }
+                    else { root.filters-open = true; }
                 }
             }
         }
 
-        // Empty state when the active origin/category filter yields zero packs.
-        if root.packs.length == 0: VerticalLayout {
-            x: root.grid-x;
-            y: root.grid-y;
-            width: root.grid-w;
-            height: root.grid-h;
-            alignment: center;
-            spacing: 10px;
-
+        if root.packs.length + root.job-offset == 0: VerticalLayout {
+            x: root.inset; y: root.content-y; width: root.content-w; height: root.content-h;
+            alignment: center; spacing: 22px;
             Text {
-                text: "No sounds in this filter";
-                font-size: 26px;
-                font-weight: 500;
-                color: Theme.text;
+                text: root.tri("No sounds here yet", "עדיין אין צלילים", "Здесь пока нет звуков");
+                font-size: 32px; font-weight: 700; color: Theme.text;
                 horizontal-alignment: center;
             }
-
-            Text {
-                text: "Tap All or switch origin to browse your full library.";
-                font-size: 18px;
-                color: Theme.text-2;
-                horizontal-alignment: center;
+            if root.filtered: HorizontalLayout {
+                alignment: center;
+                SoundLibraryTool {
+                    icon: QuackIcons.view-switch;
+                    label: root.all-label; rtl: root.rtl; still: root.still;
+                    clicked => { root.browsing = true; root.apply-filters(0, 0, "all"); }
+                }
             }
         }
 
-        // Both orientations fit six native-resolution images before scrolling.
-        if root.packs.length > 0: Flickable {
-            x: root.grid-x;
-            y: root.grid-y;
-            width: root.grid-w;
-            height: root.grid-h;
-            content-height: max(self.height, ceil(root.packs.length * 1.0 / root.grid-cols) * (root.card-h + root.card-gap) - root.card-gap);
+        if root.packs.length + root.job-offset > 0: Flickable {
+            x: root.inset; y: root.content-y; width: root.content-w; height: root.content-h;
+            content-height: max(self.height, ceil((root.packs.length + root.job-offset) * 1.0 / root.grid-cols)
+                * (root.card-h + root.gap) - root.gap);
             content-y <=> root.scroll-y;
-
+            if root.job-offset == 1: SoundCreationTile {
+                x: root.rtl ? root.content-w - self.width : 0px; y: 0px;
+                width: root.card-w; height: root.card-h;
+                title: root.job.label; stage: root.job.stage; progress: root.job.progress; rtl: root.rtl;
+            }
             for p[i] in root.packs: SoundLibraryCard {
-                width: root.card-w;
-                height: root.card-h;
-                x: (root.rtl ? root.grid-cols - 1 - mod(i, root.grid-cols) : mod(i, root.grid-cols)) * (root.card-w + root.card-gap);
-                y: floor(i / root.grid-cols) * (root.card-h + root.card-gap);
-                property <bool> has-framing: i < root.pack-framing.length && root.pack-framing[i].id == p.id;
-                rtl: root.rtl;
-                stamp: p.generated ? root.tri("CUSTOM ✦", "מותאם ✦", "СВОИ ✦")
-                    : self.has-framing && root.pack-framing[i].category != "" ? root.pack-framing[i].category
-                    : root.active-category != "all" ? root.active-category : "";
-                pack: p;
-                still: root.still || Theme.is-night;
-                opened(id) => {
-                    root.pack-opened(id);
-                }
-                pin-toggled(id) => {
-                    root.pin-toggled(id);
-                }
+                property <int> slot: i + root.job-offset;
+                property <int> column: mod(self.slot, root.grid-cols);
+                width: root.card-w; height: root.card-h;
+                x: (root.rtl ? root.grid-cols - 1 - self.column : self.column) * (root.card-w + root.gap);
+                y: floor(self.slot / root.grid-cols) * (root.card-h + root.gap);
+                library: true; pack: p;
+                unpin-label: root.tri("Unpin", "ביטול נעיצה", "Открепить");
+                framing: i < root.pack-framing.length ? root.pack-framing[i] : root.empty-frame;
+                rtl: root.rtl; still: root.still;
+                opened(id) => { root.pack-opened(id); }
+                pin-toggled(id) => { root.pin-toggled(id); }
             }
         }
-
-        if root.sort-open: TouchArea {
-            z: 11;
-            clicked => { root.sort-open = false; }
-        }
-        if root.sort-open: Rectangle {
-            z: 12;
-            x: root.rtl ? root.grid-x : root.width - root.grid-x - self.width;
-            y: sort-key.y + sort-key.height + 4px;
-            width: 320px;
-            height: menu.preferred-height;
-            border-radius: Grid.track-radius;
-            border-width: 1px;
-            border-color: Theme.track-border;
-            background: Theme.track-bg;
-            menu := VerticalLayout {
-                padding: 8px;
-                spacing: 4px;
-                Text {
-                    height: 38px;
-                    text: root.tri("Order by", "מיון לפי", "Сортировка");
-                    color: Theme.idle-ink;
-                    font-size: 18px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-                for option[index] in root.orders: SoundLibraryKey {
-                    label: option.label;
-                    selected: index == root.requested-sort;
-                    key-height: 46px;
-                    still: root.still;
-                    clicked => {
-                        root.sort-open = false;
-                        root.scroll-y = 0px;
-                        root.cycle-sort-to(index);
-                    }
-                }
+        if root.filters-open: SoundsFilters {
+            source-index: root.requested-source; sort-index: root.requested-sort;
+            active-category: root.active-category; language: root.language;
+            apply(source, sort, category) => {
+                root.browsing = true;
+                root.apply-filters(source, sort, category);
             }
+            close => { root.filters-open = false; }
         }
     }
 }

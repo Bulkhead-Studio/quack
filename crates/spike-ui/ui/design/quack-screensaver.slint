@@ -57,12 +57,9 @@ component ScreensaverFocalImage inherits Rectangle {
     private property <int> src-w: root.source.width;
     private property <int> src-h: root.source.height;
     private property <bool> has-image: root.src-w > 0 && root.src-h > 0;
-    private property <float> eff-fx: (root.focal-x <= 0.0 && root.focal-y <= 0.0)
-        ? 0.5
-        : clamp(root.focal-x, 0.0, 1.0);
-    private property <float> eff-fy: (root.focal-x <= 0.0 && root.focal-y <= 0.0)
-        ? (root.src-h > root.src-w ? 0.30 : 0.38)
-        : clamp(root.focal-y, 0.0, 1.0);
+    // Rust resolves missing coordinates before publication. (0, 0) is a valid manual focus.
+    private property <float> eff-fx: clamp(root.focal-x, 0.0, 1.0);
+    private property <float> eff-fy: clamp(root.focal-y, 0.0, 1.0);
     private property <float> view-aspect: max(0.05, (root.width / 1px) / max(1.0, root.height / 1px));
     private property <float> img-aspect: root.has-image
         ? ((root.src-w * 1.0) / max(1.0, root.src-h * 1.0))

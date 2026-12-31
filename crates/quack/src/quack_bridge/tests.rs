@@ -155,7 +155,12 @@ mod tests {
             generated: false,
             pinned: false,
             visual_path: artwork.display().to_string(),
-            images: Vec::new(),
+            images: vec![quack_agent::state::SoundImage {
+                focal_x: 0.29,
+                focal_y: 0.52,
+                portrait_mode: "matte".into(),
+                ..quack_agent::state::SoundImage::new("photo", artwork.display().to_string())
+            }],
             takes: Vec::new(),
             ..Default::default()
         };
@@ -181,6 +186,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(row().unwrap().thumb.size().width > 0, "decoded thumbnail was not published");
+        let frame = screen.get_sounds_pack_framing().iter().find(|f| f.id == "fixture-owl").unwrap();
+        assert_eq!((frame.focal_x, frame.focal_y), (0.29, 0.52));
+        assert_eq!(frame.portrait_mode, "matte");
 
         // A sentinel makes an otherwise invisible rebuild of unchanged rows observable.
         let model = screen.get_sounds_library_packs();
@@ -355,10 +363,11 @@ mod tests {
         assert_eq!(screen.get_sounds_sort_label().as_str(), "Sort: Latest");
         assert_eq!(screen.get_sounds_source_label().as_str(), "All packs");
 
-        // Voice references must follow the visible featured photo, then the grid.
-        screen.set_sounds_visible_count(1);
+        // The lead photo and both side cards are visible in the bento.
+        screen.set_sounds_visible_count(3);
         driver.poll(screen, phase);
-        assert_eq!(ctx.live_surface_state().sounds_library_visible_ids, ["fire-dragon"]);
+        assert_eq!(ctx.live_surface_state().sounds_library_visible_ids, ids());
+        assert_eq!(ctx.live_surface_state().sounds_library_query.unwrap().limit, Some(3));
         screen.set_sounds_visible_count(6);
         driver.poll(screen, phase);
         assert_eq!(ctx.live_surface_state().sounds_library_visible_ids, ids());

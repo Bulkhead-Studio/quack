@@ -330,7 +330,7 @@ fn render_all<S: Screen>(w: &S) {
         "Lower-left Mallard Duck title must be bright and legible"
     );
 
-    // 9. 09-sounds-duck-controls.png (Full-bleed Mallard Duck, controls ON: Back + Dice/Replay/Stop + toast)
+    // Full-bleed Mallard Duck with floating playback actions and a creation toast.
     w.set_sounds_fullbleed(
         "Mallard Duck",
         &duck_sub,
@@ -340,10 +340,8 @@ fn render_all<S: Screen>(w: &S) {
     );
     w.set_sounds_controls_visible(true);
     let s9 = render_and_save(w, &out_dir, "09-sounds-duck-controls.png");
-    assert!(
-        count_bright_pixels(&s9, 980, 680, 1250, 770, 140) > 600,
-        "Lower-right icon-only glass controls must be visible when toggled ON"
-    );
+    let (x, y) = accessible_center(w, "Replay", "Button");
+    assert_rgb(&s9, x as usize, y as usize - 32, [255, 218, 135]);
 
     // 10. 10-sounds-alien-generated.png (Full-bleed Tiny Alien Underwater, generated=true sparkle badge)
     let alien_sub = format!(
@@ -353,10 +351,8 @@ fn render_all<S: Screen>(w: &S) {
     w.set_sounds_controls_visible(false);
     w.set_sounds_fullbleed("Tiny Alien Underwater", &alien_sub, alien_img, true, "");
     let s10 = render_and_save(w, &out_dir, "10-sounds-alien-generated.png");
-    assert!(
-        count_bright_pixels(&s10, 1136, 28, 1180, 72, 160) > 40,
-        "AI-generated sparkle badge must be visible at top-right"
-    );
+    // Sample the sky badge just above the generated sparkle.
+    assert_rgb(&s10, 1226, 53, [99, 215, 239]);
 
     w.clear_sounds_fullbleed();
     w.set_ha_configured(true);
@@ -552,13 +548,18 @@ fn render_sounds_portrait_hybrid_framing(w: &impl Screen, out_dir: &Path) {
         right_px
     );
 
-    // Persisted matte-mode packs use the Bento full-bleed photo and lower-edge scrim.
+    // Matte retains both edges of wide subjects over a dimmed full-bleed photo.
     w.set_sounds_framing(0.5, 0.5, "matte");
     w.set_sounds_fullbleed("Grand Piano", "פסנתר · Пианино", wide_img, false, "Creating Tuba…");
     let matte = render_and_save_at_size(w, out_dir, "sounds-portrait-matte-toast.png", (800, 1280));
-    assert_rgb(&matte, 400, 420, [220, 190, 95]);
-    let upper = pixel_at(&matte, 400, 730);
-    let lower = pixel_at(&matte, 400, 1000);
+    assert_rgb(&matte, 8, 640, [235, 95, 70]);
+    assert_rgb(&matte, 400, 640, [220, 190, 95]);
+    assert_rgb(&matte, 792, 640, [60, 195, 225]);
+    let backdrop = pixel_at(&matte, 400, 300);
+    assert!(backdrop.r > 0 && backdrop.r < 80, "dimmed matte background");
+    // Sample inside the gradient (65% down) and above the bottom of the fitted image.
+    let upper = pixel_at(&matte, 400, 842);
+    let lower = pixel_at(&matte, 400, 883);
     assert!(lower.r < upper.r && upper.r < 220, "continuous photo scrim");
     assert!(gold_mark_pixels(&matte) > 300, "creation mark");
     w.clear_sounds_fullbleed();
@@ -594,12 +595,9 @@ fn load_thumb_320x200(path: &Path) -> Image {
     Image::from_rgba8(buf)
 }
 
-fn render_sounds_library_grid<S: Screen>(w: &S) {
-    let root = repo_root();
-    let out_dir = qa_output_dir(&root);
+fn sounds_library_fixture(root: &Path) -> Vec<SoundPackTileView> {
     let thumbs_dir = root.join("crates/spike-ui/fixtures/sounds/thumbs");
-
-    let packs = vec![
+    vec![
         // Row 1: Pinned favorites first (protected from 112 MiB LRU eviction).
         SoundPackTileView {
             id: "mallard-duck".into(),
@@ -656,8 +654,13 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
             generated: true,
             ..Default::default()
         },
-    ];
+    ]
+}
 
+fn render_sounds_library_grid<S: Screen>(w: &S) {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    let packs = sounds_library_fixture(&root);
     w.clear_sounds_fullbleed();
     w.set_still(true);
     w.set_night(false, "", false);
@@ -685,12 +688,14 @@ fn render_sounds_library_grid<S: Screen>(w: &S) {
 fn render_sounds_feature(w: &impl Screen, out_dir: &Path, file: &str, size: (u32, u32)) {
     render_and_save_at_size(w, out_dir, file, size);
     slint::platform::update_timers_and_animations();
-    let (x, y) = accessible_center(w, "All sounds", "Button");
+    let (all_x, all_y) = accessible_center(w, "All sounds", "Button");
+    let (pin_x, pin_y) = accessible_center(w, "Pinned", "Button");
     let (play_x, play_y) = accessible_center(w, "Play Mallard Duck", "Button");
     let (dice_x, dice_y) = accessible_center(w, "Surprise me", "Button");
-    assert!(play_x < size.0 as f32 / 2.0 && play_y > size.1 as f32 / 2.0);
-    assert!(if size.0 > size.1 { dice_x > play_x + 200.0 } else { dice_y > play_y + 64.0 });
-    assert_eq!(w.sounds_visible_count(), 1);
+    assert!(play_x < size.0 as f32 / 2.0 && play_y < all_y);
+    assert!(all_x < pin_x && pin_x < dice_x, "All sounds, Pinned and Surprise me");
+    assert!((pin_y - all_y).abs() < 2.0 && (dice_y - all_y).abs() < 2.0);
+    assert_eq!(w.sounds_visible_count(), 3);
     let (opened, taps) = std::sync::mpsc::channel();
     w.on_sounds_pack_opened(move |id| opened.send(id).unwrap());
     lane_b_dispatch_tap(w.window(), play_x, play_y);
@@ -701,11 +706,63 @@ fn render_sounds_feature(w: &impl Screen, out_dir: &Path, file: &str, size: (u32
         surprise.as_str(),
         "dump-truck" | "hammer" | "alien-underwater" | "fighter-jet" | "duck-in-cave"
     ));
-    lane_b_dispatch_tap(w.window(), x, y);
+    lane_b_dispatch_tap(w.window(), all_x, all_y);
     w.window().take_snapshot().unwrap();
     slint::platform::update_timers_and_animations();
     assert_eq!(w.sounds_visible_count(), 6);
     assert!(taps.try_recv().is_err(), "opening All sounds must stay silent");
+
+    // Exercise the actual arrow and mirrored Talk key under the shell's edge-gesture area.
+    lane_b_dispatch_tap(w.window(), 35.0, 54.0);
+    w.window().take_snapshot().unwrap();
+    slint::platform::update_timers_and_animations();
+    assert_eq!(w.sounds_visible_count(), 3, "Back must return to the Sounds home");
+    w.set_ui_language("he");
+    w.window().take_snapshot().unwrap();
+    let (talk, talks) = std::sync::mpsc::channel();
+    w.on_talk_clicked(move || talk.send(()).unwrap());
+    lane_b_dispatch_tap(w.window(), 56.0, 54.0);
+    assert_eq!(talks.try_iter().count(), 1, "Hebrew Talk must not navigate back");
+    w.set_ui_language("en");
+    w.window().take_snapshot().unwrap();
+    lane_b_dispatch_tap(w.window(), all_x, all_y);
+    w.window().take_snapshot().unwrap();
+
+    let tap = |label| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    tap("Dump Truck");
+    assert_eq!(taps.try_recv().unwrap(), "dump-truck");
+    let (pin, pinned) = std::sync::mpsc::channel();
+    w.on_sounds_pin_toggled(move |id| pin.send(id).unwrap());
+    tap("Unpin Dump Truck");
+    assert_eq!(pinned.try_recv().unwrap(), "dump-truck");
+    assert!(taps.try_recv().is_err(), "the pin must not play the card beneath it");
+
+    // Keep the grid stable until Done and send exactly one change per selected filter.
+    let (changes, events) = std::sync::mpsc::channel();
+    let source = changes.clone();
+    let sort = changes.clone();
+    w.on_sounds_category_selected(move |id| changes.send(id).unwrap());
+    w.on_sounds_source_cycled(move || source.send("source".to_owned()).unwrap());
+    w.on_sounds_sort_cycled(move || sort.send("sort".to_owned()).unwrap());
+    tap("Filters");
+    let sheet = if size.0 > size.1 {
+        "15c-sounds-filters.png"
+    } else {
+        "15c-sounds-filters-portrait.png"
+    };
+    render_and_save_at_size(w, out_dir, sheet, size);
+    tap("Animals");
+    tap("Custom");
+    tap("A–Z");
+    assert!(events.try_recv().is_err(), "filters apply together");
+    tap("Done");
+    let mut applied: Vec<_> = events.try_iter().collect();
+    applied.sort();
+    assert_eq!(applied, ["animals", "sort", "source"]);
+    assert!(taps.try_recv().is_err(), "filtering must stay silent");
 }
 
 #[test]
@@ -722,45 +779,7 @@ fn render_sounds_library_portrait_800x1280() {
 }
 
 fn render_sounds_library_portrait<S: Screen>(w: &S, root: &Path, out_dir: &Path) {
-    let thumbs_dir = root.join("crates/spike-ui/fixtures/sounds/thumbs");
-    let packs = vec![
-        SoundPackTileView {
-            id: "mallard-duck".into(),
-            title: "Mallard Duck".into(),
-            subtitle: format!("{} · Утка", wrap_rtl_isolate("ברווז")),
-            thumb: load_fullbleed_png(&root.join("crates/spike-ui/fixtures/sounds/mallard-duck.png")),
-            pinned: true,
-            generated: false,
-            ..Default::default()
-        },
-        SoundPackTileView {
-            id: "dump-truck".into(),
-            title: "Dump Truck".into(),
-            subtitle: format!("{} · Самосвал", wrap_rtl_isolate("משאית עפר")),
-            thumb: load_thumb_320x200(&thumbs_dir.join("dump-truck.png")),
-            pinned: true,
-            generated: false,
-            ..Default::default()
-        },
-        SoundPackTileView {
-            id: "fighter-jet".into(),
-            title: "Fighter Jet".into(),
-            subtitle: format!("{} · Истребитель", wrap_rtl_isolate("מטוס קרב")),
-            thumb: load_thumb_320x200(&thumbs_dir.join("jet.png")),
-            pinned: false,
-            generated: false,
-            ..Default::default()
-        },
-        SoundPackTileView {
-            id: "alien-underwater".into(),
-            title: "Tiny Alien".into(),
-            subtitle: format!("{} · Пришелец", wrap_rtl_isolate("חייזר קטן")),
-            thumb: load_thumb_320x200(&thumbs_dir.join("alien-underwater.png")),
-            pinned: false,
-            generated: true,
-            ..Default::default()
-        },
-    ];
+    let packs = sounds_library_fixture(root);
     w.clear_sounds_fullbleed();
     w.set_still(true);
     w.set_night(false, "", false);
@@ -776,7 +795,7 @@ fn render_sounds_library_portrait<S: Screen>(w: &S, root: &Path, out_dir: &Path)
     assert_rgb(&img, 2, 2, [36, 33, 30]);
     assert!(
         count_bright_pixels(&img, 64, 146, 736, 620, 120) > 15_000,
-        "Portrait 2-col Sounds Library must render rich visual tiles below filter rail"
+        "Portrait Sounds Library must render two columns of photos below the header"
     );
 }
 
@@ -952,8 +971,15 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
             lane_b_dispatch_tap(w.window(), x, y);
         }
         let idle = w.window().take_snapshot().unwrap();
-        w.set_jobs(&[running_whale.clone(), ready_duck_cave.clone()]);
+        let drawing = JobCardView {
+            id: "drawing".into(), kind: "canvas.create".into(), label: "Drawing".into(),
+            progress: 0.15, ..running_whale.clone()
+        };
+        w.set_jobs(&[drawing, running_whale.clone(), ready_duck_cave.clone()]);
         let busy = render_and_save(w, &out_dir, filename);
+        if page == "sounds-library" {
+            assert_rgb(&busy, 72, 144, [99, 215, 239]);
+        }
         for y in 0..80 {
             assert_eq!(&idle.as_slice()[y*1280+1060..(y+1)*1280], &busy.as_slice()[y*1280+1060..(y+1)*1280],
                 "{page} header changed when jobs arrived, row {y}");
@@ -985,7 +1011,7 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
         generating: true,
         stage: "Generating sound…".into(),
         progress: 0.60,
-        just_settled: false,
+        ..Default::default()
     });
     assert_eq!(sound_gen_idx, initial_sound_count);
     assert_eq!(w.sounds_tile_count(), initial_sound_count + 1);
@@ -1001,9 +1027,9 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
         pinned: false,
         generated: true,
         generating: false,
-        stage: String::new(),
         progress: 1.0,
         just_settled: true,
+        ..Default::default()
     });
     assert_eq!(sound_settled_idx, sound_gen_idx);
     assert_eq!(w.sounds_tile_count(), initial_sound_count + 1);
@@ -3051,7 +3077,7 @@ fn check_sounds_overlay_and_tray(
     let mut near_presence = quack::ui::QuackAutoPresenceView::default();
     near_presence.near = true;
 
-    // Back and Pin remain available at a distance. Proximity reveals the replay actions.
+    // At rest only the photo and caption remain. Proximity reveals all controls.
     w.set_control_open(false);
     w.set_quack_auto_presence(&far_presence);
     w.set_sounds_controls_visible(false);
@@ -3064,8 +3090,9 @@ fn check_sounds_overlay_and_tray(
     );
     let tr_x0 = (width - 96) as usize;
     let tr_x1 = (width - 12) as usize;
-    assert!(count_bright_pixels(&far_snap, tr_x0, 12, tr_x1, 84, 140) > 40, "{label}: Pin");
-    assert!(count_bright_pixels(&far_snap, 16, 12, 88, 84, 140) > 40, "{label}: Back");
+    assert_eq!(count_bright_pixels(&far_snap, tr_x0, 12, tr_x1, 84, 140), 0, "{label}: stray Pin");
+    assert_eq!(count_bright_pixels(&far_snap, 16, 12, 220, 110, 140), 0, "{label}: stray Back");
+    accessible_center(w, "Replay Rooster", "Button");
     // No bottom-right action buttons when far:
     let br_x0 = (width - 290) as usize;
     let br_y0 = (height - 120) as usize;
@@ -3102,8 +3129,13 @@ fn check_sounds_overlay_and_tray(
         &format!("sounds-overlay-near-{label}.png"),
         (width, height),
     );
-    assert!(count_bright_pixels(&near_snap, tr_x0, 12, tr_x1, 84, 140) > 40, "{label}: Pin");
-    // Bottom-right controls ARE revealed on presence-near:
+    let (replay_x, replay_y) = accessible_center(w, "Replay", "Button");
+    let (take_x, take_y) = accessible_center(w, "Different", "Button");
+    let (pin_x, pin_y) = accessible_center(w, "Pin", "Button");
+    let (back_x, back_y) = accessible_center(w, "Back", "Button");
+    assert!(replay_x < take_x && take_x < pin_x && pin_y > height as f32 - 120.0);
+    assert!((take_y - replay_y).abs() < 2.0 && (pin_y - replay_y).abs() < 2.0);
+    assert_rgb(&near_snap, replay_x as usize, replay_y as usize - 32, [255, 218, 135]);
     assert!(
         count_bright_pixels(
             &near_snap,
@@ -3113,13 +3145,26 @@ fn check_sounds_overlay_and_tray(
             (height - 24) as usize,
             140
         ) > 600,
-        "{label}: presence-near must reveal lower-right glass action controls"
+        "{label}: presence-near must reveal lower-right action controls"
     );
     // Top-left Back button IS revealed on presence-near:
     assert!(
-        count_bright_pixels(&near_snap, 16, 12, 88, 84, 140) > 40,
+        count_bright_pixels(&near_snap, 16, 12, 220, 110, 140) > 100,
         "{label}: presence-near must reveal top-left Back affordance"
     );
+
+    let (events, actions) = std::sync::mpsc::channel();
+    let replay = events.clone();
+    let take = events.clone();
+    let pin = events.clone();
+    w.on_sounds_again(move || replay.send("replay").unwrap());
+    w.on_sounds_different(move || take.send("different").unwrap());
+    w.on_sounds_active_pin_toggled(move || pin.send("pin").unwrap());
+    w.on_sounds_back(move || events.send("back").unwrap());
+    for (x, y) in [(replay_x, replay_y), (take_x, take_y), (pin_x, pin_y), (back_x, back_y)] {
+        lane_b_dispatch_tap(w.window(), x, y);
+    }
+    assert_eq!(actions.try_iter().collect::<Vec<_>>(), ["replay", "different", "pin", "back"]);
 
     // 3. Control Tray with Ready background task card (Play + Dismiss buttons)
     w.clear_sounds_fullbleed();

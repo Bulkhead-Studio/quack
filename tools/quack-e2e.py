@@ -3491,10 +3491,10 @@ def run_workflows(
                 dice_bounds = dice_target.get("bounds") if dice_target else None
                 if not (isinstance(dice_bounds, list) and len(dice_bounds) == 4):
                     # The element tree can hit its output limit before the overlay.
-                    # QuackSoundsOverlay anchors a 248px action row 36px from the right
-                    # and bottom edges, with the 68px Dice button first in the row.
+                    # Center of Different in the floating action row.
                     vw, vh = sounds_tree["viewport"]
-                    dice_bounds = [vw - 36 - 248, vh - 36 - 76 + 4, 68, 68]
+                    dx, dy = (316, 90) if vw < vh else (309, 87)
+                    dice_bounds = [vw - dx - 30, vh - dy - 30, 60, 60]
                 take_before = client.call("qa.snapshot").get("sounds_take_id")
 
                 def _trigger_dice():

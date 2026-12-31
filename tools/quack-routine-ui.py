@@ -37,7 +37,8 @@ bento-{}-standby-night-volume-voice bento-{}-standby-volume-voice bento-{}-stand
 bento-{}-tray-2 bento-{}-tray-controls bento-{}-tray-he-night bento-{}-tray-updates
 {}-apps-alabaster {}-apps-night {}-apps {}-cameras-expanded {}-cameras-split {}-climate {}-launcher
 {}-music-cover {}-music-hud {}-music-lyrics {}-smart-home-scene {}-smart-home {}-sound-stage-he
-{}-sound-stage-shell-he {}-sound-stage {}-sounds-framed {}-sounds-shell-he {}-sounds {}-video
+{}-sound-stage-shell-he {}-sound-stage {}-sound-stage-controls {}-sounds-home
+{}-sounds-framed {}-sounds-shell-he {}-sounds {}-video
 {}-weather-daily {}-weather-day-limited {}-weather-day-shell {}-weather-day {}-weather
 {}-youtube-categories {}-youtube voice-feedback-{}-he voice-feedback-{}-ru voice-feedback-{}
 """.split()

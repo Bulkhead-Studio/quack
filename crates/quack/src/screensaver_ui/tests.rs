@@ -670,6 +670,104 @@ fn shuffled_diptychs_reuse_photos_across_deactivation_in_requested_order() {
     );
 }
 
+// A cool square on a warm background that the old skin-tone prior favored.
+fn focal_target(w: u32, h: u32, cx: u32, cy: u32) -> PhotoPixels {
+    let mut pixels = PhotoPixels::new(w, h);
+    let data = pixels.make_mut_slice();
+    data.fill(Rgba8Pixel { r: 200, g: 150, b: 90, a: 255 });
+    for y in cy - 64..cy + 64 {
+        let start = (y * w + cx - 64) as usize;
+        data[start..start + 128].fill(Rgba8Pixel { r: 10, g: 228, b: 250, a: 255 });
+    }
+    pixels
+}
+
+#[test]
+fn automatic_focal_refines_cached_panes_and_yields_to_same_coordinate_backfill() {
+    let mut a = fixture_photo(Path::new(""), "a", 0, 0.38);
+    (a.width, a.height) = (640, 400);
+    a.focal_source = FOCAL_SOURCE_SALIENCY.into();
+    let mut b = fixture_photo(Path::new(""), "b", 0, 0.30);
+    (b.width, b.height) = (400, 640);
+    b.focal_source = FOCAL_SOURCE_VISION_DEFAULT.into();
+    let pres = diptych(&a, &b);
+    let saver = ScreensaverUiState::new();
+    let mut cache = lock_cache(&saver.decoded_cache);
+    cache.put(PhotoAssetKey::new(&a, DIPTYCH_MAX_EDGE), focal_target(640, 400, 496, 200));
+    cache.put(PhotoAssetKey::new(&b, DIPTYCH_MAX_EDGE), focal_target(400, 640, 200, 496));
+    drop(cache);
+
+    let cached_slot = |presentation: &SlidePresentation| {
+        let hit = saver.lookup_cached_slide(presentation).unwrap();
+        slide_slot_from_decoded(hit.presentation, hit.primary, hit.secondary)
+    };
+    let slot = cached_slot(&pres);
+    assert!((slot.focal_x - 0.775).abs() < 0.03);
+    assert!((slot.focal_y_secondary - 0.775).abs() < 0.03);
+    for source in ["manual", "vision_face", "vision_attention"] {
+        a.focal_source = source.into();
+        let explicit = diptych(&a, &b);
+        assert_ne!(SlideKey::from_presentation(&pres), SlideKey::from_presentation(&explicit));
+        let updated = cached_slot(&explicit);
+        assert_eq!((updated.focal_x, updated.focal_y), (0.5, 0.38));
+        assert_eq!(updated.focal_y_secondary, slot.focal_y_secondary);
+    }
+    let flat = PhotoPixels::new(64, 64);
+    assert_eq!(display_focal(&b, Some(&flat)), (0.5, 0.30));
+    // Two distant subjects provide no unambiguous reason to move the vertical crop.
+    let mut pair = focal_target(400, 640, 200, 496);
+    let top = focal_target(400, 640, 200, 144);
+    pair.make_mut_slice()[..400 * 320].copy_from_slice(&top.as_slice()[..400 * 320]);
+    assert_eq!(display_focal(&b, Some(&pair)).1, 0.30);
+}
+
+#[cfg(feature = "fbdev")]
+#[test]
+fn automatic_focal_centers_whole_subject_in_both_orientations_and_honors_manual_origin() {
+    use crate::ui::renderer::{Kind, prepare_fb};
+
+    let display = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let fb = display.fb_window().unwrap();
+    let screen = &display.screen;
+    Screen::set_page(screen, "home");
+    Screen::set_state(screen, "home");
+    Screen::set_still(screen, true);
+    Screen::set_screensaver_settings(
+        screen, true, "Enabled", false, false, "classic", 18, 60, "shuffle", false, 18_000,
+    );
+    Screen::set_screensaver_active_slot(screen, 0);
+    Screen::set_screensaver_active(screen, true);
+    for (vw, vh, pixels, manual) in [
+        (800, 1280, focal_target(640, 400, 496, 200), false),
+        (1280, 800, focal_target(400, 640, 200, 496), false),
+        // The first 250 source pixels fill the portrait viewport at the explicit origin.
+        (800, 1280, focal_target(640, 400, 125, 200), true),
+    ] {
+        fb.set_size(slint::PhysicalSize::new(vw, vh));
+        let mut primary = fixture_photo(Path::new(""), "target", 0, 0.38);
+        primary.width = pixels.width();
+        primary.height = pixels.height();
+        if manual {
+            primary.focal_source = "manual".into();
+            primary.focal_x = 0.0;
+            primary.focal_y = 0.0;
+        }
+        let pres = SlidePresentation { layout: "single".into(), primary, secondary: None };
+        let slot = slide_slot_from_decoded(pres, Some(pixels), None);
+        Screen::set_screensaver_slot(screen, 0, &slot);
+        let snap = screen.window().take_snapshot().unwrap();
+        // 128px at 3.2x scale should be a centered 410px square, without stretching.
+        for (radius, inside) in [(170, true), (240, false)] {
+            for (dx, dy) in [(radius, 0), (-radius, 0), (0, radius), (0, -radius)] {
+                let x = (vw as i32 / 2 + dx) as usize;
+                let y = (vh as i32 / 2 + dy) as usize;
+                let p = snap.as_slice()[y * vw as usize + x];
+                assert_eq!(p.r < 60 && p.b > 180, inside, "{vw}x{vh} manual={manual} at {x},{y}");
+            }
+        }
+    }
+}
+
 #[test]
 fn slide_slot_forwards_clamped_primary_and_secondary_focal_points_and_invalidates_key() {
     use quack_agent::screensaver::{KenBurnsMotion, SlidePhoto};

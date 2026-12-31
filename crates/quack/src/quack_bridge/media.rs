@@ -446,10 +446,10 @@ impl QuackApplianceController {
         self.sounds_library_query.lock().unwrap().clone()
     }
 
-    pub(crate) fn sync_sounds_library_surface_context(&self, featured: Option<(u64, String)>) {
+    pub(crate) fn sync_sounds_library_surface_context(&self, featured: Option<(u64, Vec<String>)>) {
         let mut q = self.sounds_library_query();
-        if featured.is_some() {
-            q.limit = Some(1);
+        if let Some((_, ids)) = &featured {
+            q.limit = Some(ids.len());
         }
         let cat = q.category.as_deref().unwrap_or("all");
         let filter = format!(
@@ -460,7 +460,7 @@ impl QuackApplianceController {
         // Capture `packs_revision` BEFORE querying SQLite so a concurrent pin/unpin/delete cannot
         // stamp stale query rows with the new catalog revision.
         let (observed_rev, visible_ids) = match featured {
-            Some((revision, id)) => (revision, Some(vec![id])),
+            Some((revision, ids)) => (revision, Some(ids)),
             None => (self.runtime.ctx.sounds.packs_revision(), None),
         };
         let ids = visible_ids.unwrap_or_else(|| {
@@ -566,8 +566,10 @@ impl QuackApplianceController {
                     &locale.spoken_languages,
                     p.qualifier.as_deref().unwrap_or(""),
                 );
+                let (focal, portrait_mode) = sound_cover_framing(p);
                 SoundPackTileView {
-                    focal: quack_agent::state::normalize_sound_focal(p.focal),
+                    focal,
+                    portrait_mode,
                     category: p.category.clone().unwrap_or_default(),
                     id: p.id.clone(),
                     title,
@@ -721,7 +723,8 @@ impl QuackUiDriver {
         }
         // The large photo is decoded off-thread, separately from the bounded thumbnail LRU.
         // Changing the visible item drops the old receiver before any late reply can be used.
-        let featured = screen.sounds_visible_count() == 1 && first_visible == 0
+        let visible = screen.sounds_visible_count();
+        let featured = visible <= 3 && first_visible == 0
             && !screen.is_sounds_overlay_active() && !self.sound_library_rows.is_empty();
         let feature_changed = featured != self.sound_featured;
         // Re-entry may restore a scrolled grid after leaving on a single photo.
@@ -740,7 +743,8 @@ impl QuackUiDriver {
                         dirty.mark();
                     }
                 });
-                self.controller.sync_sounds_library_surface_context(Some((revision, pack.id.clone())));
+                let ids = self.sound_library_rows.iter().take(visible).map(|p| p.id.clone()).collect();
+                self.controller.sync_sounds_library_surface_context(Some((revision, ids)));
             } else {
                 self.controller.sync_sounds_library_surface_context(None);
             }
@@ -2553,6 +2557,18 @@ fn sound_thumbnail_priority(count: usize, first_visible: usize) -> impl Iterator
     (first..count).chain((0..first).rev())
 }
 
+/// The first gallery image mirrors visual_path, including its per-photo framing.
+fn sound_cover_framing(pack: &SoundPackEntry) -> ([f32; 2], String) {
+    use quack_agent::state::{default_portrait_mode, normalize_portrait_mode, normalize_sound_focal};
+    match pack.images.first() {
+        Some(photo) => (
+            normalize_sound_focal(Some([photo.focal_x, photo.focal_y])),
+            normalize_portrait_mode(&photo.portrait_mode),
+        ),
+        None => (normalize_sound_focal(pack.focal), default_portrait_mode()),
+    }
+}
+
 fn sound_thumbnail_for_pack(pack: &SoundPackEntry, packs_dir: &Path) -> Option<DecodedRgba> {
     let dir = packs_dir.join(&pack.id);
     let candidates = [
@@ -2561,7 +2577,7 @@ fn sound_thumbnail_for_pack(pack: &SoundPackEntry, packs_dir: &Path) -> Option<D
         dir.join("thumb.jpg"),
         PathBuf::from(&pack.visual_path),
     ];
-    choose_sound_thumbnail(&candidates, quack_agent::state::normalize_sound_focal(pack.focal))
+    choose_sound_thumbnail(&candidates)
 }
 
 /// Keep a bounded queue and wake the UI after each batch or a single first-row image.
@@ -2610,26 +2626,41 @@ mod sound_thumbnail_tests {
     }
 
     #[test]
-    fn thumbnails_crop_to_native_resolution_without_enlarging_small_images() {
+    fn library_uses_cover_photo_framing_and_falls_back_for_legacy_packs() {
+        let mut pack = SoundPackEntry::default();
+        let mut cover = quack_agent::state::SoundImage::new("one", "cover.webp");
+        cover.focal_x = 0.29;
+        cover.focal_y = 0.62;
+        cover.portrait_mode = "matte".into();
+        pack.images.push(cover);
+        pack.images.push(quack_agent::state::SoundImage::new("two", "next.webp"));
+        assert_eq!(sound_cover_framing(&pack), ([0.29, 0.62], "matte".into()));
+        pack.focal = Some([1.2, 0.3]);
+        assert_eq!(sound_cover_framing(&pack), ([0.29, 0.62], "matte".into()));
+        pack.images.clear();
+        assert_eq!(sound_cover_framing(&pack), ([1.0, 0.3], "cover".into()));
+    }
+
+    #[test]
+    fn thumbnails_preserve_both_edges_without_enlarging_small_images() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("source.png");
         let tall = image::RgbaImage::from_fn(360, 450, |_, y| {
             if y < 225 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }
         });
         tall.save(&path).unwrap();
-        let top = decode_sound_thumbnail(&path, [0.5, 0.0]).unwrap();
-        let bottom = decode_sound_thumbnail(&path, [0.5, 1.0]).unwrap();
-        assert_eq!((top.width, top.height), SOUND_THUMB_SIZE);
-        assert_eq!(&top.pixels[..4], &[255, 0, 0, 255]);
-        assert_eq!(&bottom.pixels[..4], &[0, 0, 255, 255]);
+        let thumb = choose_sound_thumbnail(std::slice::from_ref(&path)).unwrap();
+        assert_eq!((thumb.width, thumb.height), (180, 225));
+        assert_eq!(&thumb.pixels[..4], &[255, 0, 0, 255]);
+        assert_eq!(&thumb.pixels[thumb.pixels.len() - 4..], &[0, 0, 255, 255]);
 
         image::RgbaImage::new(200, 125).save(&path).unwrap();
-        let small = decode_sound_thumbnail(&path, [0.5, 0.5]).unwrap();
+        let small = choose_sound_thumbnail(std::slice::from_ref(&path)).unwrap();
         assert_eq!((small.width, small.height), (200, 125));
         let visual = folder.path().join("full.png");
         tall.save(&visual).unwrap();
-        let preferred = choose_sound_thumbnail(&[path, visual], [0.5, 0.5]).unwrap();
-        assert_eq!((preferred.width, preferred.height), SOUND_THUMB_SIZE);
+        let preferred = choose_sound_thumbnail(&[path, visual]).unwrap();
+        assert_eq!((preferred.width, preferred.height), (180, 225));
     }
 
     #[test]
@@ -2720,21 +2751,19 @@ pub(super) fn image_dimensions_allowed(width: u32, height: u32) -> bool {
         && u64::from(width) * u64::from(height) <= MAX_DECODE_IMAGE_PIXELS
 }
 
-fn choose_sound_thumbnail(candidates: &[PathBuf], focal: [f32; 2]) -> Option<DecodedRgba> {
+fn choose_sound_thumbnail(candidates: &[PathBuf]) -> Option<DecodedRgba> {
+    // Home and the grid have different aspect ratios. Let the final card crop
+    // once, in the same coordinate space as the full-resolution replacement.
     let mut small = None;
     for path in candidates {
-        if let Some(image) = decode_sound_thumbnail(path, focal) {
-            if (image.width, image.height) == SOUND_THUMB_SIZE {
+        if let Some(image) = decode_pack_image(path, SOUND_THUMB_SIZE) {
+            if image.width == SOUND_THUMB_SIZE.0 || image.height == SOUND_THUMB_SIZE.1 {
                 return Some(image);
             }
             small.get_or_insert(image);
         }
     }
     small
-}
-
-fn decode_sound_thumbnail(path: &Path, focal: [f32; 2]) -> Option<DecodedRgba> {
-    decode_focused_image(path, SOUND_THUMB_SIZE, focal)
 }
 
 pub(super) fn decode_focused_image(

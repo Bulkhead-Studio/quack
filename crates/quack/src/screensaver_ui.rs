@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use crate::companion_ui::{QR_IMAGE_SIZE, detect_lan_ipv4, encode_qr_rgba};
 
 use quack_agent::screensaver::{
-    AlbumSummary, DEFAULT_POLL_MINUTES, ScreensaverService, ScreensaverSourceConfig, SlidePhoto,
+    AlbumSummary, DEFAULT_POLL_MINUTES, FOCAL_SOURCE_DEFAULT, FOCAL_SOURCE_SALIENCY,
+    FOCAL_SOURCE_VISION_DEFAULT, ScreensaverService, ScreensaverSourceConfig, SlidePhoto,
     SlidePresentation, format_slide_subtitle,
 };
 use quack_agent::state::FocusMode;
@@ -45,13 +46,28 @@ pub struct SlideKey {
     primary_guid: String,
     primary_location: String,
     primary_preset: usize,
-    primary_focal_q: (u16, u16),
+    primary_focal_q: (u16, u16, bool),
     secondary_guid: Option<String>,
     secondary_preset: Option<usize>,
-    secondary_focal_q: Option<(u16, u16)>,
+    secondary_focal_q: Option<(u16, u16, bool)>,
 }
 
-fn quantize_focal(x: f32, y: f32) -> (u16, u16) {
+fn default_focal_y(photo: &SlidePhoto) -> f32 {
+    if photo.height > photo.width { 0.30 } else { 0.38 }
+}
+
+fn may_refine_focal(photo: &SlidePhoto) -> bool {
+    match photo.focal_source.as_str() {
+        FOCAL_SOURCE_DEFAULT | FOCAL_SOURCE_SALIENCY => true,
+        // PhotoFocalPoint.defaultFor supplies an upper-center placeholder if Vision found nothing.
+        FOCAL_SOURCE_VISION_DEFAULT => {
+            photo.focal_x == 0.5 && photo.focal_y == default_focal_y(photo)
+        }
+        _ => false,
+    }
+}
+
+fn quantize_focal(photo: &SlidePhoto) -> (u16, u16, bool) {
     let q = |v: f32| {
         if v.is_finite() {
             (v.clamp(0.0, 1.0) * 1000.0).round() as u16
@@ -59,7 +75,8 @@ fn quantize_focal(x: f32, y: f32) -> (u16, u16) {
             500
         }
     };
-    (q(x), q(y))
+    // A manual point can replace a placeholder at exactly the same coordinates.
+    (q(photo.focal_x), q(photo.focal_y), may_refine_focal(photo))
 }
 
 impl SlideKey {
@@ -69,13 +86,10 @@ impl SlideKey {
             primary_guid: pres.primary.guid.clone(),
             primary_location: pres.primary.location_label.clone(),
             primary_preset: pres.primary.motion.preset_index,
-            primary_focal_q: quantize_focal(pres.primary.focal_x, pres.primary.focal_y),
+            primary_focal_q: quantize_focal(&pres.primary),
             secondary_guid: pres.secondary.as_ref().map(|s| s.guid.clone()),
             secondary_preset: pres.secondary.as_ref().map(|s| s.motion.preset_index),
-            secondary_focal_q: pres
-                .secondary
-                .as_ref()
-                .map(|s| quantize_focal(s.focal_x, s.focal_y)),
+            secondary_focal_q: pres.secondary.as_ref().map(quantize_focal),
         }
     }
 }
@@ -1791,6 +1805,78 @@ fn clamp_focal(v: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Cached albums and direct reads can carry old whole-image averages or just a placeholder.
+/// Look for a compact subject in the decoded pixels once when publishing a slot. Sample the
+/// same bounded grid on a cache hit, without resizing the image or changing its metadata.
+fn display_focal(photo: &SlidePhoto, pixels: Option<&PhotoPixels>) -> (f32, f32) {
+    const N: usize = 32;
+    const MAX_CONTRAST: u8 = 96;
+    let stored = (
+        clamp_focal(photo.focal_x, 0.5),
+        clamp_focal(photo.focal_y, default_focal_y(photo)),
+    );
+    let Some(pixels) = pixels.filter(|_| may_refine_focal(photo)) else {
+        return stored;
+    };
+    let (w, h) = (pixels.width() as usize, pixels.height() as usize);
+    if w < N || h < N {
+        return stored;
+    }
+    let data = pixels.as_slice();
+    let sample = |x: usize, y: usize| {
+        let col = (2 * x + 1) * w / (2 * N);
+        let row = (2 * y + 1) * h / (2 * N);
+        data[row * w + col]
+    };
+    // Suppress low-contrast texture and cap individual edges so a speck cannot win.
+    let contrast = |a: Rgba8Pixel, b: Rgba8Pixel| {
+        let d = a.r.abs_diff(b.r).max(a.g.abs_diff(b.g)).max(a.b.abs_diff(b.b));
+        u32::from(d.saturating_sub(16).min(MAX_CONTRAST)).pow(2)
+    };
+    let mut columns = [0u32; N];
+    let mut rows = [0u32; N];
+    for y in 1..N - 1 {
+        for x in 1..N - 1 {
+            let edge = contrast(sample(x - 1, y), sample(x + 1, y))
+                + contrast(sample(x, y - 1), sample(x, y + 1));
+            columns[x] += edge;
+            rows[y] += edge;
+        }
+    }
+    let total: u32 = columns.iter().sum();
+    if total < 8 * u32::from(MAX_CONTRAST).pow(2) {
+        return stored;
+    }
+    // Center the middle 80% of the edge energy on each axis. Keep the original framing
+    // for diffuse scenes or widely separated subjects that have no clear center.
+    let center = |weights: &[u32; N], fallback: f32| {
+        let mut sum = 0;
+        let mut first = 0;
+        for (i, &weight) in weights.iter().enumerate() {
+            sum += weight;
+            if sum < total / 10 {
+                first = i + 1;
+            }
+            if sum >= 9 * total / 10 {
+                if i - first < N / 2 {
+                    return (first + i + 1) as f32 / (2 * N) as f32;
+                }
+                break;
+            }
+        }
+        fallback
+    };
+    let focal = (center(&columns, stored.0), center(&rows, stored.1));
+    if focal != stored {
+        log::debug!(
+            event = "screensaver_focal_refined",
+            source = photo.focal_source.as_str();
+            "refined automatic photo framing"
+        );
+    }
+    focal
+}
+
 fn slide_slot_from_decoded(
     pres: SlidePresentation,
     primary: Option<SharedPixelBuffer<Rgba8Pixel>>,
@@ -1804,23 +1890,9 @@ fn slide_slot_from_decoded(
         &pres.primary.album_label,
     );
     let diptych = pres.layout == "diptych" && secondary.is_some();
-    let focal_x = clamp_focal(pres.primary.focal_x, 0.5);
-    let focal_y = clamp_focal(
-        pres.primary.focal_y,
-        if pres.primary.height > pres.primary.width {
-            0.30
-        } else {
-            0.38
-        },
-    );
+    let (focal_x, focal_y) = display_focal(&pres.primary, primary.as_ref());
     let (focal_x_secondary, focal_y_secondary) = match pres.secondary.as_ref().filter(|_| diptych) {
-        Some(sec) => (
-            clamp_focal(sec.focal_x, 0.5),
-            clamp_focal(
-                sec.focal_y,
-                if sec.height > sec.width { 0.30 } else { 0.38 },
-            ),
-        ),
+        Some(sec) => display_focal(sec, secondary.as_ref()),
         None => (0.5, 0.35),
     };
     ScreensaverSlideSlotView {

@@ -45,7 +45,7 @@ import {
     QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackClockEditorOverlay
 } from "design/quack-clocks.slint";
 import {
-    QuackSoundsOverlay, QuackSoundPhotoFace, QuackAppsLauncher,
+    QuackSoundsOverlay, QuackSoundPhotoFace, QuackSoundCaption, QuackAppsLauncher,
     QuackSoundsLibrary, SoundPackFraming, SoundPackTile
 } from "design/quack-libraries.slint";
 import {
@@ -450,6 +450,7 @@ export component CompanionWindow inherits Window {
     callback sounds-source-cycled();
     // Unified Background Task Progress UI (hidden when jobs is empty or in Night mode).
     in property <[JobCardRow]> jobs: [];
+    in property <JobCardRow> sound-job;
     in property <int> jobs-badge-count: 0;
     in property <bool> jobs-any-running: false;
     in property <bool> jobs-any-ready: false;
@@ -3251,9 +3252,10 @@ export component CompanionWindow inherits Window {
             language: root.ui-lang;
             pack-framing: root.sounds-pack-framing;
             width: parent.width;
-            height: parent.height - sound-jobs.height;
+            height: parent.height;
             scroll-y <=> sounds-library-page.scroll-y;
-            busy: sound-jobs.height > 0px;
+            job: root.sound-job;
+            busy: root.sound-job.kind == "sounds.create";
             init => {
                 root.sounds-visible-count = self.visible-count;
                 root.sounds-first-visible = self.first-visible;
@@ -3285,23 +3287,6 @@ export component CompanionWindow inherits Window {
             talk-clicked => { root.open-voice(); }
             apps-clicked => {
                 root.page = "apps";
-            }
-        }
-        sound-jobs := Rectangle {
-            y: parent.height - self.height;
-            height: min(sound-job-list.preferred-height, parent.height / 3);
-            clip: true;
-            sound-job-list := VerticalLayout {
-                height: self.preferred-height;
-                for job in root.jobs: sound-job := Rectangle {
-                    property <bool> busy: sounds-library-page.active && job.kind == "sounds.create"
-                        && (job.status == "queued" || job.status == "running");
-                    height: self.busy ? 110px : 0px;
-                    if sound-job.busy: QuackLoadingStage {
-                        background: Theme.panel; compact: true; still: root.quiet-motion;
-                        label: job.label; subtitle: job.stage;
-                    }
-                }
             }
         }
     }
@@ -5877,6 +5862,8 @@ export component CompanionWindow inherits Window {
             transform-scale: sounds-stage.gliding && root.gpu-renderer ? (0.97 + 0.03 * sounds-stage.glide-t) : 1.0;
 
             QuackSoundsOverlay {
+                language: root.ui-lang;
+                back-to-library: root.norm-page == "sounds-library";
                 rtl: root.ui-rtl;
                 x: 0px;
                 y: 0px;
@@ -5942,6 +5929,7 @@ export component CompanionWindow inherits Window {
                 image: root.sounds-prev.image;
                 focal-x: root.sounds-prev.focal-x;
                 focal-y: root.sounds-prev.focal-y;
+                portrait-mode: root.sounds-prev.portrait-mode;
                 still: root.quiet-motion;
             }
             if sounds-flip-stage.incoming-face: QuackSoundPhotoFace {
@@ -5950,81 +5938,34 @@ export component CompanionWindow inherits Window {
                 image: root.sounds-live ? root.sounds-image : root.sounds-cur.image;
                 focal-x: root.sounds-live ? root.sounds-focal-x : root.sounds-cur.focal-x;
                 focal-y: root.sounds-live ? root.sounds-focal-y : root.sounds-cur.focal-y;
+                portrait-mode: root.sounds-live ? root.sounds-portrait-mode : root.sounds-cur.portrait-mode;
                 still: root.quiet-motion;
             }
         }
 
         // Un-squashed chrome outside the card geometry during horizontal turn.
-        if root.sounds-flipping && root.sounds-flip-t < 0.25 && root.sounds-flip-mode == "sound-to-sound": Rectangle {
-            property <float> fade: clamp(1.0 - root.sounds-flip-t / 0.25, 0.0, 1.0);
-            x: root.ui-rtl ? parent.width - self.width - 44px : 44px;
-            y: parent.height - 36px - 204px;
-            width: min(820px, parent.width - 88px);
-            height: 204px;
-            opacity: self.fade;
-            VerticalLayout {
-                width: parent.width; height: parent.height; spacing: 8px; alignment: end;
-                Text {
-                    width: parent.width; text: root.sounds-prev.title;
-                    font-size: 42px; font-weight: 700; letter-spacing: -1px; color: #ffffff;
-                    horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
-                }
-                if root.sounds-prev.subtitle != "" && root.sounds-prev.subtitle != "take-1" && root.sounds-prev.subtitle != "take-2" && root.sounds-prev.subtitle != "take-3": Text {
-                    width: parent.width; text: root.sounds-prev.subtitle;
-                    font-size: 26px; font-weight: 500; color: #f4efe6e8;
-                    horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
-                }
-            }
+        if root.sounds-flipping && root.sounds-flip-t < 0.25 && root.sounds-flip-mode == "sound-to-sound": QuackSoundCaption {
+            width: parent.width; height: parent.height;
+            rtl: root.ui-rtl;
+            reveal: (root.sounds-controls-visible || root.quack-presence-near) ? 1.0 : 0.0;
+            title: root.sounds-prev.title;
+            subtitle: root.sounds-prev.subtitle;
+            opacity: clamp(1.0 - root.sounds-flip-t / 0.25, 0.0, 1.0);
         }
-        if root.sounds-flipping && root.sounds-flip-t > 0.79: Rectangle {
-            property <float> reveal: clamp((root.sounds-flip-t - 0.79) / 0.21, 0.0, 1.0);
-            x: root.ui-rtl ? parent.width - self.width - 44px : 44px;
-            y: parent.height - 36px - 204px + round((1.0 - self.reveal) * 8px / 1px) * 1px;
-            width: min(820px, parent.width - 88px);
-            height: 204px;
-            opacity: self.reveal;
-            VerticalLayout {
-                width: parent.width; height: parent.height; spacing: 8px; alignment: end;
-                Text {
-                    width: parent.width; text: root.sounds-live ? root.sounds-title : root.sounds-cur.title;
-                    font-size: 42px; font-weight: 700; letter-spacing: -1px; color: #ffffff;
-                    horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
-                }
-                if root.sounds-subtitle != "" && root.sounds-subtitle != "take-1" && root.sounds-subtitle != "take-2" && root.sounds-subtitle != "take-3": Text {
-                    width: parent.width; text: root.sounds-subtitle;
-                    font-size: 26px; font-weight: 500; color: #f4efe6e8;
-                    horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
-                }
-            }
-        }
-        if root.sounds-flipping && root.sounds-flip-mode == "sound-to-sound": Rectangle {
-            x: 0px; y: 0px; width: parent.width; height: 96px;
-            Rectangle {
-                x: root.ui-rtl ? parent.width - 64px - 22px : 22px;
-                y: 18px; width: 64px; height: 64px;
-                Rectangle {
-                    x: 6px; y: 6px; width: 52px; height: 52px; border-radius: 26px;
-                    background: #0e0d0cd1; border-width: 1px; border-color: #ffffff40;
-                    Icon { x: 14px; y: 14px; width: 24px; height: 24px; source: QuackIcons.arrow-left; color: white; }
-                }
-            }
-            GlassActionButton {
-                property <bool> shown-pin: root.sounds-flip-t >= 0.5 ? root.sounds-pinned : root.sounds-prev.pinned;
-                x: root.ui-rtl ? 28px : parent.width - self.width - 28px;
-                y: 24px; diameter: 52px; icon-size: 24px;
-                icon: self.shown-pin ? QuackIcons.pin-filled : QuackIcons.pin;
-                fill-color: self.shown-pin ? Theme.butter : #0e0d0cd1;
-                ring-color: #ffffff40;
-                icon-color: self.shown-pin ? Theme.butter-ink : white;
-                still: true; enabled-touch: false;
-            }
+        if root.sounds-flipping && root.sounds-flip-t > 0.79: QuackSoundCaption {
+            width: parent.width; height: parent.height;
+            rtl: root.ui-rtl;
+            reveal: (root.sounds-controls-visible || root.quack-presence-near) ? 1.0 : 0.0;
+            title: root.sounds-live ? root.sounds-title : root.sounds-cur.title;
+            subtitle: root.sounds-live ? root.sounds-subtitle : root.sounds-cur.subtitle;
+            opacity: clamp((root.sounds-flip-t - 0.79) / 0.21, 0.0, 1.0);
         }
     }
 
     if root.sounds-toast-open-cond || root.sounds-toast-t > 0.001: QuackLoadingStage {
         x: (parent.width - self.width) / 2;
         y: root.top-push-inset + 12px + MotionMath.pill-dy(root.sounds-toast-t, root.sounds-toast-open-cond, false, 12px, 2px, root.motion-snap);
-        width: min(440px, parent.width - 160px); height: 86px; compact: true;
+        width: min(440px, parent.width - (root.sounds-live ? 480px : 160px)); height: 86px; compact: true;
         opacity: MotionMath.pill-alpha(root.sounds-toast-t, root.sounds-toast-open-cond, root.motion-snap);
         border-radius: Grid.card-radius; background: Theme.panel;
         label: root.sounds-toast != "" ? root.sounds-toast : root.held-sounds-toast;
@@ -6845,8 +6786,9 @@ export component CompanionWindow inherits Window {
         enabled: root.shell-gestures-enabled && !root.control-open
             && !(direction == 1 && root.norm-page == "chat" && root.chat-open-session-id != "");
         x: direction == -1 ? 0px : root.width - self.width;
-        // Leave canvas header controls fully tappable, and keep x=30 Back below the header.
-        y: direction == -1 && !root.quack-canvas-active ? max(28px, root.top-push-inset) : max(88px, root.top-push-inset);
+        // Sounds has its own in-app Back navigation and a mirrored Talk key.
+        y: root.norm-page == "sounds-library" && !root.sounds-live ? root.top-push-inset + 108px
+            : direction == -1 && !root.quack-canvas-active ? max(28px, root.top-push-inset) : max(88px, root.top-push-inset);
         width: root.quack-canvas-active ? 32px : root.norm-page == "youtube"
             ? (direction == -1 && !root.portrait && !root.youtube-playing ? 32px : 28px)
             : (direction == 1 || root.norm-page == "chat") ? 40px : 64px;

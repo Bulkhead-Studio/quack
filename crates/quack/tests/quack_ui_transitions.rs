@@ -1014,6 +1014,7 @@ fn exiting_surfaces_block_actions_preserve_canvas_and_snap_drawers_on_rotation()
         pack_counter.fetch_add(1, Ordering::SeqCst);
     });
     Screen::set_sounds_library_packs(w, &[SoundPackTileView {
+        portrait_mode: "cover".into(),
         focal: [0.5, 0.25],
         category: "animals".into(),
         id: "cow".into(),
@@ -1062,18 +1063,7 @@ fn exiting_surfaces_block_actions_preserve_canvas_and_snap_drawers_on_rotation()
         ctrl_btn["center"][0].as_f64().unwrap() as f32,
         ctrl_btn["center"][1].as_f64().unwrap() as f32,
     );
-    for _ in 0..14 {
-        std::thread::sleep(Duration::from_millis(18));
-        slint::platform::update_timers_and_animations();
-    }
-    let (hud_tree, _) = w.qa_ui_tree();
-    let pick_btn = find_tree_element(&hud_tree, "Cameras")
-        .expect("Cameras picker button must be visible in camera HUD");
-    dispatch_tap(
-        Screen::window(w),
-        pick_btn["center"][0].as_f64().unwrap() as f32,
-        pick_btn["center"][1].as_f64().unwrap() as f32,
-    );
+    // The Cameras heading now opens the picker directly. A second tap dismisses it.
     // Rotate midway through the 220ms right-drawer open animation.
     std::thread::sleep(Duration::from_millis(55));
     slint::platform::update_timers_and_animations();

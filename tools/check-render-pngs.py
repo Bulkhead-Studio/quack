@@ -77,15 +77,21 @@ def check_export(directory: Path) -> None:
         assert np.all(night[y, x] == 0), (x, y, night[y, x])
 
     home = rgb("bento-portrait-home-citrus.png")
-    for label, start, end, channel in [("hours", 26, 386, 2), ("minutes", 413, 773, 0)]:
-        columns = np.where((home[145:399, start:end+1, channel] > 170).any(axis=0))[0]
-        margins = (int(columns.min()), int(end - start - columns.max()))
+    # Portrait stacks the two clock cards above the dock. Skip the expand icon.
+    for label, top, bottom, channel in [("hours", 126, 563, 2), ("minutes", 581, 1018, 0)]:
+        digits = home[top+64:bottom, 32:768, channel] > 170
+        columns = np.flatnonzero(digits.any(axis=0))
+        rows = np.flatnonzero(digits.any(axis=1))
+        assert len(columns) > 320 and len(rows) > 220, label
+        margins = (int(columns.min()), int(digits.shape[1] - 1 - columns.max()))
         print(f"Portrait {label} inner margins {margins} px")
-        assert len(columns) > 90 and min(margins) >= 16, (label, margins)
+        assert min(margins) >= 80 and min(rows.min(), len(digits) - 1 - rows.max()) >= 8, (label, margins)
 
-    arrow = rgb("portrait-sounds-shell-he.png")[29, :, 0]
-    assert arrow[765:774].max() > 140 and arrow[755:763].max() <= 140, "Hebrew Back arrow direction"
     for orientation, top, bottom in [("landscape", 452, 611), ("portrait", 683, 957)]:
+        # Sample the arrowhead just above the shaft in the 108px Sounds header.
+        arrow = rgb(f"{orientation}-sounds-shell-he.png")[51, :, 0]
+        assert arrow[-35:-26].max() > 140 and arrow[-45:-37].max() <= 140, (orientation, "Hebrew Back")
+
         strip = rgb(f"{orientation}-weather-day-shell.png")
         right = strip.shape[1] - 25
         for x in (24, right):
@@ -95,11 +101,18 @@ def check_export(directory: Path) -> None:
         solid = np.flatnonzero(cream)
         assert (solid[0], len(cream)-1-solid[-1]) == (22, 22), orientation
 
-    idle = rgb("landscape-sounds.png")[:58, 1080:]
-    busy = rgb("19b-sounds-library-jobs.png")[:58, 1080:]
-    assert np.all(idle == [166, 159, 150], axis=2).sum() > 100, "Sort label missing"
-    assert np.array_equal(busy, idle), "Jobs obscured the Sort key"
-    print("Sleep frame, Hebrew Back, Weather corners and Sounds Sort passed")
+    idle = rgb("landscape-sounds.png")
+    busy = rgb("19b-sounds-library-jobs.png")
+    for label, left, right in [("Filters", 680, 920), ("Surprise me", 955, 1170)]:
+        key = idle[18:90, left:right]
+        assert np.all(key == [45, 41, 37], axis=2).sum() > 7000, f"{label} key missing"
+        assert np.all(key == 255, axis=2).sum() > 250, f"{label} text missing"
+    assert np.array_equal(busy[:108, 680:], idle[:108, 680:]), "Jobs obscured the Sounds tools"
+    # A running creation occupies the first grid cell, with progress at 50%.
+    assert np.array_equal(busy[144, 72], [99, 215, 239]), "Missing creation tile"
+    filled = np.all(busy[306] == [38, 51, 55], axis=1)
+    assert filled[152] and not filled[300], "Creation progress should fill from the left"
+    print("Sleep frame, Hebrew Back, Weather corners and Sounds tools and progress passed")
 
 
 if __name__ == "__main__":

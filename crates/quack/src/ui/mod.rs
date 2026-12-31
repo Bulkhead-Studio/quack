@@ -126,10 +126,11 @@ pub struct MusicView {
     pub source: String,
 }
 
-/// One Pack tile of the Quack Voices Grid Library (`320×200` thumbnail only; zero full-res RAM).
+/// Framing uses the same source coordinates for the thumbnail and its high-resolution upgrade.
 #[derive(Debug, Clone)]
 pub struct SoundPackTileView {
     pub focal: [f32; 2],
+    pub portrait_mode: String,
     pub category: String,
     pub id: String,
     pub title: String,
@@ -149,6 +150,7 @@ impl SoundPackTileView {
             id: self.id.as_str().into(),
             focal_x: self.focal[0],
             focal_y: self.focal[1],
+            portrait_mode: self.portrait_mode.as_str().into(),
             category: self.category.as_str().into(),
         }
     }
@@ -158,6 +160,7 @@ impl Default for SoundPackTileView {
     fn default() -> Self {
         Self {
             focal: quack_agent::state::DEFAULT_SOUND_FOCAL,
+            portrait_mode: quack_agent::state::default_portrait_mode(),
             category: String::new(),
             id: String::new(),
             title: String::new(),
@@ -2833,6 +2836,11 @@ macro_rules! impl_screen {
                         error: j.error.as_str().into(),
                     })
                     .collect();
+                // A newer drawing or other task can precede the active sound.
+                let sound_job = rows.iter().find(|row| {
+                    row.kind == "sounds.create" && matches!(row.status.as_str(), "queued" | "running")
+                });
+                $m::CompanionWindow::set_sound_job(self, sound_job.cloned().unwrap_or_default());
                 set_keyed_rows!($m, self, JobCardRow, rows, get_jobs, set_jobs);
                 $m::CompanionWindow::set_jobs_badge_count(self, badge_count);
                 $m::CompanionWindow::set_jobs_any_running(self, any_running);

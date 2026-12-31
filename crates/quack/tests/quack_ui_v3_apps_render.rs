@@ -78,7 +78,8 @@ fn capture(screen: &impl Screen, name: &str, size: (u32, u32)) -> SharedPixelBuf
     let expected_shell = match name {
         "apps-night" => Some([0, 0, 0]),
         "apps-alabaster" => Some([235, 231, 220]),
-        "sound-stage" | "sound-stage-shell-he" | "video" | "cameras-expanded" | "climate" => None,
+        "sound-stage" | "sound-stage-controls" | "sound-stage-shell-he"
+        | "video" | "cameras-expanded" | "climate" => None,
         _ => Some([36, 33, 30]),
     };
     if let Some(expected) = expected_shell {
@@ -89,6 +90,8 @@ fn capture(screen: &impl Screen, name: &str, size: (u32, u32)) -> SharedPixelBuf
         "music-lyrics" | "music-cover" => Some(([45, 41, 37], 100_000)),
         "weather" => Some(([99, 215, 239], 150_000)),
         "smart-home" => Some(([255, 218, 135], 100_000)),
+        "sounds-home" => Some(([255, 218, 135], 30_000)),
+        "sound-stage-controls" => Some(([255, 218, 135], 16_000)),
         "cameras-split" => Some(([255, 218, 135], 9_000)),
         _ => None,
     };
@@ -436,54 +439,58 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
     capture(w, "apps", size);
     let art = |name, fallback| Image::from_rgba8(photo(name, fallback));
     let packs = sound_packs();
-    w.set_sounds_library_packs(&packs);
+    let mut ready = packs.clone();
+    ready[3] = SoundPackTileView {
+        id: "jet".into(),
+        title: "Fighter Jet".into(),
+        thumb: art("jet", "sounds/thumbs/jet.png"),
+        ..Default::default()
+    };
+    w.set_sounds_library_packs(&ready);
     w.set_sounds_library_filters("all", "Sort: Latest Heard", "All");
     w.set_page("sounds-library");
+    capture(w, "sounds-home", size);
+    slint::platform::update_timers_and_animations();
+    assert_eq!(w.sounds_visible_count(), 3);
+    let (open, opened) = std::sync::mpsc::channel();
+    w.on_sounds_pack_opened(move |id| open.send(id).unwrap());
+    // All sounds occupies the leading tile in the bottom row in either orientation.
+    tap(w.window(), 140.0, size.1 as f32 - 112.0);
     capture(w, "sounds", size);
+    slint::platform::update_timers_and_animations();
+    assert_eq!(w.sounds_visible_count(), 6);
+    assert!(opened.try_recv().is_err(), "browsing should not play a sound");
+    w.set_sounds_library_packs(&packs);
     w.set_ui_language("he");
-    let opened = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-    let event = opened.clone();
-    w.on_sounds_pack_opened(move |id| *event.borrow_mut() = id);
     let library = capture(w, "sounds-shell-he", size);
     let w_px = size.0 as usize;
-    let lit = |x: usize, y: usize| library.as_slice()[y*w_px+x].r > 140;
+    let lit = |x: usize, y: usize| library.as_slice()[y * w_px + x].r > 140;
     // Just above the shaft, only the right half contains the arrowhead.
-    assert!((w_px-35..w_px-26).any(|x| lit(x, 29usize)));
-    assert!((w_px-45..w_px-37).all(|x| !lit(x, 29usize)));
-    // Sample card index 3 ("Creating whale sound", progress = 0.5) inside the centered
-    // QuackSoundsLibrary grid (3×2 Landscape / 2×3 Portrait, card <= 360×225, gap 16).
-    let portrait = size.0 < size.1;
-    let (grid_cols, rows, rail_y) = if portrait { (2, 3, 140) } else { (3, 2, 80) };
-    let rail_w = size.0 as f32 - 48.0;
-    let content_y = (rail_y + 64) as f32;
-    let content_h = (size.1 as f32 - content_y - 24.0).max(0.0);
-    let card_w = ((rail_w - (grid_cols - 1) as f32 * 16.0) / grid_cols as f32)
-        .min((content_h - (rows - 1) as f32 * 16.0) / rows as f32 * 1.6)
-        .min(360.0);
-    let card_h = card_w / 1.6;
-    let grid_w = grid_cols as f32 * card_w + (grid_cols - 1) as f32 * 16.0;
-    let grid_h = rows as f32 * card_h + (rows - 1) as f32 * 16.0;
-    let grid_x = (size.0 as f32 - grid_w) / 2.0;
-    let grid_y = content_y + ((content_h - grid_h) / 2.0).max(0.0);
-    let card_col_rtl = grid_cols - 1 - (3 % grid_cols);
-    let card_row = 3 / grid_cols;
-    let card_x = grid_x + card_col_rtl as f32 * (card_w + 16.0);
-    let card_y = grid_y + card_row as f32 * (card_h + 16.0);
-    let bar_x = card_x + 20.0;
-    let bar_w = card_w - 40.0;
-    let y = (card_y + card_h - 14.0 + 2.0).round() as usize;
-    let right_x = (bar_x + bar_w * 0.75).round() as usize;
-    let left_x = (bar_x + bar_w * 0.25).round() as usize;
-    let butter = |x: usize| {
+    assert!((w_px - 35..w_px - 26).any(|x| lit(x, 51)));
+    assert!((w_px - 45..w_px - 37).all(|x| !lit(x, 51)));
+
+    // The half-complete whale tile at index 3 should fill from the right in Hebrew.
+    let (cols, rows) = if size.0 < size.1 { (2, 3) } else { (3, 2) };
+    let gap = 18.0;
+    let edge = 28.0;
+    let top = 108.0;
+    let card_w = (size.0 as f32 - 2.0 * edge - (cols - 1) as f32 * gap) / cols as f32;
+    let card_h = (size.1 as f32 - top - edge - (rows - 1) as f32 * gap) / rows as f32;
+    let first_x = size.0 as f32 - edge - card_w / 2.0;
+    let first_y = top + card_h / 2.0;
+    let pending_x = first_x - (3 % cols) as f32 * (card_w + gap);
+    let pending_y = first_y + (3 / cols) as f32 * (card_h + gap);
+    let filled = |fraction: f32| {
+        let x = (pending_x + fraction * (card_w - 100.0)).round() as usize;
+        let y = (pending_y + 37.0).round() as usize;
         let p = library.as_slice()[y * w_px + x];
-        [p.r, p.g, p.b] == [255, 218, 135]
+        [p.r, p.g, p.b] == [38, 51, 55]
     };
-    assert!(
-        butter(right_x) && !butter(left_x),
-        "RTL progress starts at the right edge (size={size:?}, y={y}, right_x={right_x}, left_x={left_x})"
-    );
-    tap(w.window(), size.0 as f32 * 0.72, size.1 as f32 * 0.38);
-    assert_eq!(*opened.borrow(), packs[0].id, "Hebrew puts the first photo on the right");
+    assert!(filled(0.25) && !filled(-0.25), "RTL progress starts at the right edge {size:?}");
+    tap(w.window(), pending_x, pending_y);
+    assert!(opened.try_recv().is_err(), "an unfinished sound cannot play");
+    tap(w.window(), first_x, first_y);
+    assert_eq!(opened.try_recv().unwrap(), packs[0].id, "first photo on the right");
     w.set_ui_language("en");
     w.set_sounds_fullbleed(
         "Mallard Duck",
@@ -494,14 +501,35 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
     );
     w.set_sounds_framing(0.52, 0.25, "cover");
     capture(w, "sound-stage", size);
+    assert!(!w.get_sounds_controls_visible());
+    let (replay, replays) = std::sync::mpsc::channel();
+    w.on_sounds_again(move || replay.send(()).unwrap());
+    tap(w.window(), size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+    assert_eq!(replays.try_iter().count(), 1, "one replay per photo tap");
+    assert!(w.get_sounds_controls_visible(), "a photo tap reveals the controls");
+    capture(w, "sound-stage-controls", size);
     w.set_sounds_pinned(true);
     w.set_ui_language("he");
     w.set_sounds_fullbleed(
         "ברווז ברכיה", "Mallard Duck · Утка-кряква", packs[0].thumb.clone(), false, "",
     );
+    // A new title dismisses controls. Let that change settle before revealing them again.
+    w.window().take_snapshot().unwrap();
+    tap(w.window(), size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+    assert_eq!(replays.try_iter().count(), 1);
     let rtl = capture(w, "sound-stage-shell-he", size);
-    let pin = rtl.as_slice()[(34 * size.0 + 52) as usize];
-    assert_eq!([pin.r, pin.g, pin.b], [255, 218, 135], "RTL pinned key on the left");
+    let pinned = rtl.as_slice().chunks_exact(w_px)
+        .skip(size.1 as usize - 114)
+        .take(50)
+        .flat_map(|row| &row[66..116])
+        .filter(|p| [p.r, p.g, p.b] == [255, 218, 135])
+        .count();
+    assert!(pinned > 40, "RTL pinned key beside the other actions at bottom left");
+    let (pin, pins) = std::sync::mpsc::channel();
+    w.on_sounds_active_pin_toggled(move || pin.send(()).unwrap());
+    tap(w.window(), 90.0, size.1 as f32 - 90.0);
+    assert_eq!(pins.try_iter().count(), 1, "tap the mirrored Unpin key");
+    assert!(replays.try_recv().is_err(), "Unpin must not replay the photo");
     w.set_ui_language("en");
     w.set_sounds_pinned(false);
     w.clear_sounds_fullbleed();
@@ -689,7 +717,7 @@ slint::slint! {
         }
         if root.page == "sound-stage-he": QuackSoundsOverlay {
             rtl: true; title: "ברווז ברכיה"; subtitle: "Mallard Duck · Утка-кряква";
-            pinned: true; still: true; image: root.photo; focal-x: 0.52; focal-y: 0.25;
+            pinned: true; controls-visible: true; still: true; image: root.photo; focal-x: 0.52; focal-y: 0.25;
         }
     }
 }
