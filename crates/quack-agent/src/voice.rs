@@ -333,6 +333,14 @@ pub enum VoiceEvent {
 }
 
 impl VoiceEvent {
+    /// Replacement text for a final transcript already delivered for this utterance.
+    pub(crate) fn into_input_revision(self) -> Option<String> {
+        match self {
+            Self::InputTranscriptRevised(text) => Some(text),
+            _ => None,
+        }
+    }
+
     /// Returns the spoken caption delta ONLY for `OutputTranscript` (actual spoken words).
     /// Internal `TextDelta` (`modelTurn.parts[].text` / model thoughts) is strictly excluded.
     pub fn spoken_caption_delta(&self) -> Option<&str> {
@@ -3582,6 +3590,24 @@ async fn run_single_live_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_distinguishes_revisions_from_new_finals_and_snapshots() {
+        use crate::voice_replay::input_revision;
+
+        assert_eq!(
+            input_revision(VoiceEvent::InputTranscriptRevised("revised".into())).as_deref(),
+            Some("revised")
+        );
+        for event in [
+            VoiceEvent::InputTranscriptRevised("   ".into()),
+            VoiceEvent::InputTranscriptComplete(Some("final".into())),
+            VoiceEvent::InputTranscriptSnapshot("partial".into()),
+            VoiceEvent::OutputTranscript("reply".into()),
+        ] {
+            assert!(input_revision(event).is_none());
+        }
+    }
 
     #[test]
     fn tool_call_ids_are_deduplicated_and_bounded_without_eviction() {

@@ -28,6 +28,22 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// Keep the same collector on both sides of a paired trial. Older transports
+/// cannot emit revisions. Newer VoiceEvent types supply the inherent method,
+/// which Rust resolves before this fallback.
+pub(crate) fn input_revision(event: VoiceEvent) -> Option<String> {
+    #[allow(dead_code)]
+    trait LegacyEvent {
+        fn into_input_revision(self) -> Option<String>;
+    }
+    impl LegacyEvent for VoiceEvent {
+        fn into_input_revision(self) -> Option<String> {
+            None
+        }
+    }
+    event.into_input_revision().filter(|text| !text.trim().is_empty())
+}
+
 /// Summary of the `0 dB` silent Grok Voice verification spike.
 /// All event times and `connect_ms` use the same monotonic origin just before connecting.
 /// Missing events are null. `input_audio_ms` is the fixture duration without padding.
@@ -744,12 +760,6 @@ impl SpikeCapture {
                             return Ok(());
                         }
                     }
-                    VoiceEvent::InputTranscriptRevised(t) => {
-                        if !t.trim().is_empty() {
-                            self.input_transcript = t;
-                            self.last_input_text_ms = Some(ms);
-                        }
-                    }
                     VoiceEvent::InputDelegated => {
                         self.native_ms.get_or_insert(ms);
                         if !self.choice_only {
@@ -1091,7 +1101,12 @@ impl SpikeCapture {
                         return Err(if wav { safe_failure(&e).into() } else { e });
                     }
                     VoiceEvent::GoAway { .. } => return Err("provider_go_away".into()),
-                    _ => {}
+                    other => {
+                        if let Some(text) = input_revision(other) {
+                            self.input_transcript = text;
+                            self.last_input_text_ms = Some(ms);
+                        }
+                    }
                 }
                 if self.input_transcript.len() + self.output_transcript.len() > 64 * 1024 {
                     return Err("transcript_limit".into());
