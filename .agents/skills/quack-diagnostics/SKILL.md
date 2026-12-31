@@ -77,7 +77,7 @@ python3 tools/quack-dialogue-eval.py --live --model "$model" --quackctl "$ctl" -
 
 Use [`--choices`](../../../eval/dialogue-choices.json) to isolate spoken selections. A fresh connection sees only the numbered labels of the current synthetic frame. Score the first final transcript with the actual game resolver, including an unrelated timer request. Measure the time to final words separately from narration and playback, which the simulator verifies through its silent mixer.
 
-Compare `grok-voice-latest` and `gpt-live-1.2-codex` on identical fixture digests. Inspect raw actions, projected outcomes, missing turns, actual timer state, selected recording and time from the last input sample to the first voiced frame or action. Add `--asr-dir` to check generated speech independently. A tool receipt alone cannot verify the result heard in a room.
+By default, compare `grok-voice-latest` and `gpt-live-1.2-codex` on identical fixture digests. If the user asks to skip OpenAI, collect only Grok evidence and skip OpenAI sign-in and live probes. Inspect raw actions, projected outcomes, missing turns, actual timer state, selected recording and time from the last input sample to the first voiced frame or action. Add `--asr-dir` to check generated speech independently. A tool receipt alone cannot verify the result heard in a room.
 
 Build the [room probe](../../../crates/quack/src/bin/room_probe.rs) with `./tools/quack-cargo.sh cargo build --locked -p quack --bin quack-room-probe --no-default-features --features fbdev,gpu,qa,webrtc-system`. Use [the room runner](../../../tools/quack-room-eval.py) with local public data. Compare `--earshot` and `--require-silero`. Repeat at several levels. The mixed conditions count unrelated activations on the noise-only twins separately.
 
@@ -97,7 +97,9 @@ The duplex scorecard interrupts a reply at every echo phase, in a quiet room and
 |---|---|
 | No voice code | Nothing more. Known failures stay listed as `known`. |
 | Voice code a paired run cannot execute | A declared complaint whose known failure now passes, or `maintenance` |
-| Voice code a paired run executes | The same, plus paired runs on every model with no lost case, slowdown or new unrequested action. A paired gain also proves the complaint |
+| Voice code a paired run executes | The same, plus paired runs on every selected model with no lost case, slowdown or new unrequested action. A paired gain also proves the complaint |
+
+For a Grok-only canary, add `--skip-openai` to `quack-eval.py --gate household` or `--gate release`. It is shorthand for `--voice-model grok-voice-latest`. Use one selector. The gate still checks every Grok pair, lists OpenAI as unmeasured and requires separate canary opt-in.
 
 `release` (`"status": "pass"`) means finished: every agreed `DONE` target on both corpora, zero unmeasured models (`unmeasured_models == []`), and zero known shortfalls left. When hard checks and canary non-regression pass (`canary.blockers == []`) while `DONE` targets remain unmet or any model is unmeasured, the scorecard and receipt emit `"status": "canary-degraded"` (`done_met: false`) — never `"pass"`. Bare `--gate release` fails closed (`rc=1`) on `"canary-degraded"`; pass `--allow-canary` or `--voice-target maintenance` for explicitly-flagged canary deployment (`rc=0` while receipt still stamps `"canary-degraded"`). The deployer gives a canary only to a display that accepts one and runs the build it was compared with.
 

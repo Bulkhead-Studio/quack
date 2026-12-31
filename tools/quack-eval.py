@@ -7200,7 +7200,7 @@ esac""",
             return 1
 
     # Exercise the actual CLI and on-disk receipt, without depending on host credentials.
-    from contextlib import ExitStack, redirect_stdout
+    from contextlib import ExitStack, redirect_stderr, redirect_stdout
     from io import StringIO
 
     with tempfile.TemporaryDirectory(prefix="offline-release-") as td, ExitStack() as stack:
@@ -7264,6 +7264,8 @@ esac""",
 
         # Full DONE release (all models measured, DONE met) -> status="pass", rc=0.
         rc, data = release_status()
+        if compare_builds.call_args.kwargs["models"] is not None:
+            raise AssertionError("release must check all providers by default")
         if (rc or data.get("mode") != "offline" or data["status"] != "pass" or data["done_met"] is not True
                 or data["unmeasured_models"] != [] or "stochastic_rates" in data
                 or (data["schema_version"], data["voice"]["tier"]) != (4, "release")):
@@ -7275,14 +7277,27 @@ esac""",
                 or data["unmeasured_models"] != ["gpt-live-1.2-codex"]
                 or data["checks"]["voice-promotion"] != "canary-degraded"):
             raise AssertionError(f"bare --gate release must fail closed as canary-degraded: rc={rc} data={data}")
+        rc, data = release_status(["--skip-openai"])
+        if (compare_builds.call_args.kwargs["models"] != ["grok-voice-latest"] or rc == 0
+                or data["status"] != "canary-degraded" or data["canary_allowed"]):
+            raise AssertionError("--skip-openai must require Grok evidence without opting into a canary")
         # Explicit canary downgrade (--voice-target maintenance or --allow-canary) exits 0 when canary.blockers==[],
         # while receipt STILL stamps "canary-degraded" and done_met=False — NEVER green-washed "pass".
-        for canary_flags in (["--voice-target", "maintenance"], ["--allow-canary"]):
+        for canary_flags in (["--voice-target", "maintenance"], ["--allow-canary"],
+                             ["--skip-openai", "--voice-target", "maintenance"]):
             rc, data = release_status(canary_flags)
             if (rc != 0 or data["status"] != "canary-degraded" or data["done_met"] is not False
                     or data["canary_allowed"] is not True or data["unmeasured_models"] != ["gpt-live-1.2-codex"]
                     or data["checks"]["voice-promotion"] != "canary-degraded"):
                 raise AssertionError(f"explicit canary flags {canary_flags} must keep honest canary-degraded receipt: rc={rc} data={data}")
+        with redirect_stderr(StringIO()):
+            try:
+                release_status(["--skip-openai", "--voice-model", "gpt-live-1.2-codex"])
+            except SystemExit as exc:
+                if exc.code != 2:
+                    raise
+            else:
+                raise AssertionError("--skip-openai must conflict with --voice-model")
         # Negative control: write_eval_receipt refuses "pass" if voice_evidence comparison has status=="fail".
         bad_ev_payload = dict(data, status="pass", done_met=True,
                               voice=dict(tier="release", done_met=True, unmeasured_models=[]),
@@ -7459,8 +7474,11 @@ def main() -> int:
                         help="Candidate quackctl plus <model>/{reference,candidate} dialogue reports")
     parser.add_argument("--voice-target", choices=_dialogue_tool()["VOICE_TARGETS"],
                         help="The complaint a voice change fixes, or maintenance if it claims no improvement")
-    parser.add_argument("--voice-model", action="append", choices=_dialogue_tool()["MODELS"],
+    models = parser.add_mutually_exclusive_group()
+    models.add_argument("--voice-model", action="append", choices=_dialogue_tool()["MODELS"],
                         help="Restrict paired voice evidence to specific model(s) (repeatable; caps verdict at canary-degraded when any model is omitted)")
+    models.add_argument("--skip-openai", dest="voice_model", action="store_const", const=["grok-voice-latest"],
+                        help="Check only Grok paired evidence. OpenAI stays unmeasured and the best possible verdict is canary-degraded.")
     parser.add_argument(
         "--allow-canary",
         action="store_true",
@@ -7473,7 +7491,7 @@ def main() -> int:
     if args.gate and args.scope:
         parser.error("Choose a gate or a scope")
     if (args.voice_evidence or args.voice_target or args.voice_model or args.allow_canary) and args.gate not in ("release", "household"):
-        parser.error("--voice-evidence, --voice-target, --voice-model, and --allow-canary require --gate household or release")
+        parser.error("--voice-evidence, --voice-target, --voice-model, --skip-openai and --allow-canary require --gate household or release")
     if args.write_receipt and args.gate != "release":
         parser.error("Only --gate release writes deployment receipts")
     if args.gate == "release" and args.baseline.resolve() != DEFAULT_BASELINE_PATH.resolve():
