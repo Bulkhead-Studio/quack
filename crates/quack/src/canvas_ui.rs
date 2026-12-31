@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ mod stage_view;
 #[cfg(all(test, feature = "qa"))]
 #[path = "canvas_ui/stage_tests.rs"]
 mod stage_tests;
-use cue_audio::{CLUE_MAX_DURATION, CueEvent, CueQueue, CueSink, StageKey};
+use cue_audio::{CLUE_MAX_DURATION, Clue, CueEvent, CueQueue, CueSink, StageKey, TakeMode};
 use slint::Image;
 use stage_view::{board_wire_state, build_interact_args, build_stage_view, empty_canvas_stage};
 use webview_proto as proto;
@@ -170,11 +170,10 @@ fn stamp_interaction(
     }
 }
 
-type ClueDecoder = Arc<dyn Fn(&str) -> Result<Arc<Clip>, String> + Send + Sync>;
-type DecodeResult = (String, Result<Arc<Clip>, String>);
+type ClueDecoder = Arc<dyn Fn(&Clue) -> Result<Arc<Clip>, String> + Send + Sync>;
+type DecodeResult = (Clue, Result<Arc<Clip>, String>);
 
-/// Resolves `sound:<canonical_id>` through the pack index to the installed pack directory, then
-/// decodes the first real take from its manifest. Every failure is a reason code, never audio.
+/// Resolve `sound:<canonical_id>` through the pack index to the installed pack directory.
 fn installed_pack(
     index: &PackIndex,
     packs_root: &Path,
@@ -200,14 +199,23 @@ fn installed_pack(
 }
 
 fn installed_clue_decoder(index: Arc<PackIndex>, packs_root: PathBuf) -> ClueDecoder {
-    Arc::new(move |id: &str| {
-        if let Some(pattern) = quack_agent::canvas_templates::musical_clue(id) {
+    // A stable random permutation per pack lets replays survive cache eviction.
+    let shuffle = RandomState::new();
+    Arc::new(move |clue| {
+        if let Some(pattern) = quack_agent::canvas_templates::musical_clue(&clue.id) {
             return Ok(synthesize_sfx_clip(pattern));
         }
-        let (dir, entry) = installed_pack(&index, &packs_root, id)?;
+        let (dir, entry) = installed_pack(&index, &packs_root, &clue.id)?;
         let mut takes =
             cue_audio::installed_take_paths(entry.takes.iter().map(|t| t.path.as_str()));
         takes.retain(|path| path.canonicalize().is_ok_and(|path| path.starts_with(&dir)));
+        if let Some(position) = clue.quiz_take
+            && takes.len() > 1
+        {
+            takes.sort_by_cached_key(|path| shuffle.hash_one(path));
+            let start = position % takes.len();
+            takes.rotate_left(start);
+        }
         cue_audio::decode_first_take(&takes, |path| {
             super::recording::load(path)
                 .map(|clip| clip.with_max_duration(CLUE_MAX_DURATION))
@@ -220,12 +228,41 @@ fn installed_clue_decoder(index: Arc<PackIndex>, packs_root: PathBuf) -> ClueDec
 /// and only a revealed position gets an image in the screen model.
 #[derive(Default)]
 struct GameArt {
+    question: Option<String>,
+    shuffle: RandomState,
+    gallery: cue_audio::QuizPositions,
     ids: Vec<String>,
     images: Vec<(String, Image)>,
     pending: Option<tokio::sync::oneshot::Receiver<Vec<(String, DecodedRgba)>>>,
 }
 
 impl GameArt {
+    fn clear(&mut self) {
+        self.question = None;
+        self.ids.clear();
+        self.images.clear();
+        self.pending = None;
+    }
+
+    fn photo_sources(
+        pack: &SoundPackEntry,
+        shuffle: &RandomState,
+        position: Option<usize>,
+    ) -> Vec<(PathBuf, Option<[f32; 2]>)> {
+        if let Some(position) = position
+            && pack.images.len() > 1
+        {
+            let mut gallery: Vec<_> = pack.images.iter().collect();
+            gallery.sort_by_cached_key(|photo| shuffle.hash_one(&photo.path));
+            gallery.rotate_left(position % pack.images.len());
+            return gallery
+                .into_iter()
+                .map(|p| (PathBuf::from(&p.path), Some([p.focal_x, p.focal_y])))
+                .collect();
+        }
+        vec![(PathBuf::from(&pack.visual_path), pack.focal)]
+    }
+
     fn poll(&mut self) -> bool {
         let Some(rx) = self.pending.as_mut() else {
             return false;
@@ -253,11 +290,15 @@ impl GameArt {
         deck: &[(usize, String, String)],
         controller: &QuackApplianceController,
     ) -> Vec<Image> {
+        let mut question = None;
         let (mut ids, slots): (Vec<String>, Vec<_>) = match &snap.payload {
             Some(FastPackPayload::ChoiceQuiz(quiz)) => {
                 let Some(round) = quiz.rounds.get(snap.round_index as usize) else {
                     return Vec::new();
                 };
+                // Unlike the presentation revision, this ID survives replays
+                // and hints. It changes even on a four-subject library.
+                question = snap.quiz.as_ref().map(|_| round.id.as_str());
                 let slots: Vec<_> = round.choices.iter().map(|c| c.id.as_str()).collect();
                 let ids = round
                     .choices
@@ -290,44 +331,55 @@ impl GameArt {
         ids.sort_unstable();
         ids.dedup();
         ids.truncate(8);
-        if self.ids != ids {
+        if self.ids != ids || self.question.as_deref() != question {
+            self.question = question.map(str::to_owned);
             self.images.clear();
             self.ids.clone_from(&ids);
+            let shuffle = self.shuffle.clone();
+            let requests: Vec<_> = ids
+                .into_iter()
+                .map(|id| {
+                    let position = question.map(|_| self.gallery.position(&id, false));
+                    (id, position)
+                })
+                .collect();
             let index = Arc::clone(&controller.runtime().ctx.pack_index);
             let root = controller.packs_dir().to_path_buf();
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.pending = Some(rx);
+            let ui_dirty = controller.ui_dirty_wake();
             controller.tokio_handle().spawn_blocking(move || {
                 let mut images = Vec::new();
-                for id in ids {
+                for (id, position) in requests {
                     if tx.is_closed() {
                         return;
                     }
                     let Ok((dir, pack)) = installed_pack(&index, &root, &id) else {
                         continue;
                     };
-                    let sources = [
-                        PathBuf::from(&pack.visual_path),
-                        dir.join("thumb.webp"),
-                        dir.join("thumb.png"),
-                        dir.join("thumb.jpg"),
-                    ];
+                    let mut sources = Self::photo_sources(&pack, &shuffle, position);
+                    sources.extend(
+                        ["thumb.webp", "thumb.png", "thumb.jpg"]
+                            .map(|name| (dir.join(name), pack.focal)),
+                    );
                     if let Some(image) = sources
-                        .iter()
-                        .filter_map(|p| p.canonicalize().ok())
-                        .filter(|p| p.starts_with(&dir))
-                        .find_map(|p| {
+                        .into_iter()
+                        .filter_map(|(p, focal)| Some((p.canonicalize().ok()?, focal)))
+                        .filter(|(p, _)| p.starts_with(&dir))
+                        .find_map(|(p, focal)| {
                             super::media::decode_focused_image(
                                 &p,
                                 (432, 432),
-                                quack_agent::state::normalize_sound_focal(pack.focal),
+                                quack_agent::state::normalize_sound_focal(focal),
                             )
                         })
                     {
                         images.push((id, image));
                     }
                 }
-                let _ = tx.send(images);
+                if tx.send(images).is_ok() {
+                    ui_dirty.mark();
+                }
             });
         }
         slots
@@ -384,14 +436,14 @@ impl CueSink<Arc<Clip>> for MixerSink<'_> {
         self.player.stop(source);
     }
 
-    fn request_decode(&mut self, canonical_id: &str) {
+    fn request_decode(&mut self, clue: &Clue) {
         let decoder = Arc::clone(self.decoder);
         let tx = self.results_tx.clone();
         let ui_dirty = self.ui_dirty.clone();
-        let id = canonical_id.to_string();
+        let clue = clue.clone();
         self.handle.spawn_blocking(move || {
-            let result = decoder(&id);
-            let _ = tx.send((id, result));
+            let result = decoder(&clue);
+            let _ = tx.send((clue, result));
             ui_dirty.mark();
         });
     }
@@ -403,7 +455,7 @@ impl CanvasCueAudio {
         Self {
             queue: CueQueue::new(),
             decoder_bound: decoder.is_some(),
-            decoder: decoder.unwrap_or_else(|| Arc::new(|_: &str| Err("no_pack_index".into()))),
+            decoder: decoder.unwrap_or_else(|| Arc::new(|_| Err("no_pack_index".into()))),
             results_tx,
             results_rx,
             library_revision: None,
@@ -444,8 +496,8 @@ impl CanvasCueAudio {
         if self.library_revision.replace(library_revision) != Some(library_revision) {
             self.queue.invalidate_library();
         }
-        while let Ok((id, result)) = self.results_rx.try_recv() {
-            self.queue.complete_decode(&id, result);
+        while let Ok((clue, result)) = self.results_rx.try_recv() {
+            self.queue.complete_decode(clue, result);
         }
         let mut sink = MixerSink {
             player,
@@ -873,6 +925,14 @@ impl CanvasUiState {
             self.reveal_wake_armed = None;
         }
         let cues = std::mem::take(&mut snap.pending_sfx);
+        self.cue_audio.queue.take_mode =
+            if snap.pack_id.as_deref() != Some(quack_agent::canvas::BUILTIN_GUESS_SOUND_ID) {
+                TakeMode::First
+            } else if snap.latest_ui_state["action"] == "replay_sound" {
+                TakeMode::Replay
+            } else {
+                TakeMode::Next
+            };
         let stage = RenderedStage::of(&snap).stage();
         let live_stage = (snap.active && !snap.parked).then_some(stage);
         let host_turn = controller.is_voice_audio_playing()
@@ -1224,7 +1284,7 @@ impl CanvasUiState {
         self.last_stage_fingerprint = None;
         self.story_illustration_rx = None;
         self.story_illustration = Image::default();
-        self.game_art = GameArt::default();
+        self.game_art.clear();
         *self.rendered.lock().unwrap() = None;
     }
 
@@ -1350,6 +1410,36 @@ fn hash_str(s: &str) -> u64 {
 mod tests {
     use super::*;
     use slint::{Rgba8Pixel, SharedPixelBuffer};
+
+    #[test]
+    fn quiz_gallery_shuffles_all_photos_with_their_framing_and_preserves_replay() {
+        use quack_agent::state::SoundImage;
+        let mut art = GameArt::default();
+        let mut pack = SoundPackEntry {
+            visual_path: "default.jpg".into(),
+            ..Default::default()
+        };
+        for (name, x) in [("left.jpg", 0.1), ("center.jpg", 0.5), ("right.jpg", 0.9)] {
+            let mut photo = SoundImage::new(name, name);
+            photo.focal_x = x;
+            pack.images.push(photo);
+        }
+        let pick = |art: &mut GameArt, replay| {
+            let pos = art.gallery.position("duck", replay);
+            GameArt::photo_sources(&pack, &art.shuffle, Some(pos)).remove(0)
+        };
+        let first = pick(&mut art, false);
+        assert_eq!(first, pick(&mut art, true));
+        art.clear();
+        let mut seen = std::collections::HashSet::new();
+        for (path, focal) in [first.clone(), pick(&mut art, false), pick(&mut art, false)] {
+            let photo = pack.images.iter().find(|p| Path::new(&p.path) == path).unwrap();
+            assert_eq!(focal, Some([photo.focal_x, photo.focal_y]));
+            assert!(seen.insert(path));
+        }
+        assert_eq!(pick(&mut art, false), first);
+        assert_eq!(GameArt::photo_sources(&pack, &art.shuffle, None)[0].0, Path::new("default.jpg"));
+    }
 
     #[test]
     fn board_units_come_from_content_in_both_renderers() {
@@ -1564,11 +1654,29 @@ mod tests {
                 .unwrap();
         }
         let decoder = installed_clue_decoder(index, packs);
-        let clip = decoder("duck").unwrap();
+        let clip = decoder(&"duck".into()).unwrap();
         assert!(clip.duration().abs_diff(Duration::from_millis(500)) <= Duration::from_millis(20));
-        assert_eq!(decoder("gone").unwrap_err(), "not_installed");
-        assert_eq!(decoder("stray").unwrap_err(), "outside_packs_root");
-        assert_eq!(decoder("ghost").unwrap_err(), "not_indexed");
+        let mut wav = hound::WavWriter::create(duck.join("take2.wav"), spec).unwrap();
+        for i in 0..4_000 {
+            let phase = i as f32 * std::f32::consts::TAU * 880.0 / 16_000.0;
+            wav.write_sample((phase.sin() * 12_000.0) as i16).unwrap();
+        }
+        wav.finalize().unwrap();
+        let duration = |position| {
+            decoder(&Clue {
+                id: "duck".into(),
+                quiz_take: Some(position),
+            })
+            .unwrap()
+            .duration()
+        };
+        let (first, second) = (duration(0), duration(1));
+        assert!(first.abs_diff(second) >= Duration::from_millis(200));
+        assert_eq!(duration(0), first, "replay preserves the shuffled selection");
+        assert_eq!(duration(2), first, "use each recording before repeating");
+        assert_eq!(decoder(&"gone".into()).unwrap_err(), "not_installed");
+        assert_eq!(decoder(&"stray".into()).unwrap_err(), "outside_packs_root");
+        assert_eq!(decoder(&"ghost".into()).unwrap_err(), "not_indexed");
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -1744,15 +1852,14 @@ mod tests {
             )
             .unwrap();
 
-        // Install 4 real decodable sound packs in the pack_index so Guess the Sound picks real
-        // installed audio clues (0 dB headless Player).
+        // Install two boards of decodable pictures and sounds (0 dB headless Player).
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: 16_000,
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
-        for id in ["duck", "lion", "cow", "dog"] {
+        for id in ["duck", "lion", "cow", "dog", "horse", "pig", "cat", "owl"] {
             let pdir = controller.packs_dir().join(id);
             std::fs::create_dir_all(&pdir).unwrap();
             std::fs::write(
@@ -1760,7 +1867,9 @@ mod tests {
                 format!("id = \"{id}\"\ntitle = \"{id}\"\n"),
             )
             .unwrap();
-            std::fs::write(pdir.join("visual.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+            image::RgbaImage::from_pixel(32, 32, image::Rgba([210, 180, 90, 255]))
+                .save(pdir.join("visual.png"))
+                .unwrap();
             let mut wav = hound::WavWriter::create(pdir.join("take1.wav"), spec).unwrap();
             for i in 0..3_200 {
                 let phase = i as f32 * std::f32::consts::TAU * 440.0 / 16_000.0;
@@ -1842,13 +1951,15 @@ mod tests {
                 Instant::now(),
             );
             let _ = player.render_frames(960, 1);
-            let (clues, busy, _) = ui.game_audio_stats();
-            if clues >= 1 && !busy {
+            let (clues, busy, pictures) = ui.game_audio_stats();
+            if clues >= 1 && !busy && pictures == 4 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         let (clues_after_launch, _, _) = ui.game_audio_stats();
+        let first = ui.game_art.ids.clone();
+        assert_eq!(ui.game_art.images.len(), 4);
         assert!(
             clues_after_launch >= 1,
             "Guess the Sound MUST play the animal clue during Phase::Listening while voice session is open"
@@ -1889,5 +2000,35 @@ mod tests {
             clues_after_replay > clues_after_launch,
             "replay_sound must replay the animal clue during Phase::Listening"
         );
+        assert_eq!(ui.game_art.ids, first);
+
+        // A new round replaces all four images, even in the same session.
+        let svc = &controller.runtime().ctx.canvas;
+        svc.interact("next_round", json!({}), None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            ui.poll(
+                &controller,
+                screen,
+                &player,
+                false,
+                true,
+                crate::core::Phase::Listening,
+                Instant::now(),
+            );
+            if ui.game_art.images.len() == 4 && ui.game_art.ids != first {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ui.game_art.images.len(), 4);
+        let snap = svc.snapshot();
+        let Some(FastPackPayload::ChoiceQuiz(quiz)) = snap.payload else {
+            panic!("expected a sound quiz");
+        };
+        for choice in &quiz.rounds[1].choices {
+            assert!(!first.contains(&choice.id));
+            assert!(ui.game_art.images.iter().any(|(id, _)| id == &choice.id));
+        }
     }
 }

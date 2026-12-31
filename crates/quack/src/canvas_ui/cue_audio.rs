@@ -31,10 +31,54 @@ pub(crate) const CLUE_MAX_RESTARTS: u8 = 2;
 /// Same hard cap as Sound Pack presentations.
 pub(crate) const CLUE_MAX_DURATION: Duration = Duration::from_millis(6_000);
 
+/// Cache by subject and take. A late decode for an older game may finish
+/// after the next game has already requested a different recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Clue {
+    pub id: String,
+    /// Position in the subject's shuffled recordings. Other games use manifest order.
+    pub quiz_take: Option<usize>,
+}
+
+impl From<&str> for Clue {
+    fn from(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            quiz_take: None,
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum TakeMode {
+    First,
+    Next,
+    Replay,
+}
+
+/// The picture gallery and the recording list advance independently. Seeing
+/// an option on a board never advances its recordings.
+#[derive(Default)]
+pub(super) struct QuizPositions(VecDeque<(String, usize)>);
+
+impl QuizPositions {
+    pub(super) fn position(&mut self, id: &str, replay: bool) -> usize {
+        let previous = self
+            .0
+            .iter()
+            .position(|(key, _)| key == id)
+            .and_then(|i| self.0.remove(i));
+        let position = previous.map_or(0, |(_, i)| i.wrapping_add(usize::from(!replay)));
+        self.0.push_front((id.to_owned(), position));
+        self.0.truncate(500); // The library query limit.
+        position
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Cue {
     Earcon(&'static str),
-    Clue(String),
+    Clue(Clue),
 }
 
 impl Cue {
@@ -48,7 +92,7 @@ impl Cue {
     pub(crate) fn name(&self) -> &str {
         match self {
             Cue::Earcon(name) => name,
-            Cue::Clue(id) => id,
+            Cue::Clue(clue) => &clue.id,
         }
     }
 }
@@ -69,7 +113,7 @@ pub(crate) fn parse_cue(raw: &str) -> Option<Cue> {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
-    safe.then(|| Cue::Clue(id.to_string()))
+    safe.then(|| Cue::Clue(id.into()))
 }
 
 /// The question/card/scene a cue belongs to.
@@ -124,7 +168,7 @@ pub(crate) trait CueSink<C> {
     fn is_active(&self, source: Self::Source) -> bool;
     fn stop(&mut self, source: Self::Source);
     /// Start decoding off-thread; report through [`CueQueue::complete_decode`].
-    fn request_decode(&mut self, canonical_id: &str);
+    fn request_decode(&mut self, clue: &Clue);
 }
 
 struct Pending {
@@ -150,8 +194,10 @@ enum Slot<C> {
 pub(crate) struct CueQueue<C, S> {
     pending: VecDeque<Pending>,
     active: Option<Active<S>>,
-    /// Decode results by canonical id, least recently used first.
-    slots: VecDeque<(String, Slot<C>)>,
+    /// Decode results by subject and take, least recently used first.
+    slots: VecDeque<(Clue, Slot<C>)>,
+    pub take_mode: TakeMode,
+    quiz_takes: QuizPositions,
     stage: Option<StageKey>,
     quiet_since: Option<Instant>,
 }
@@ -162,6 +208,8 @@ impl<C, S: Copy + Eq + std::fmt::Debug> CueQueue<C, S> {
             pending: VecDeque::new(),
             active: None,
             slots: VecDeque::new(),
+            take_mode: TakeMode::First,
+            quiz_takes: QuizPositions::default(),
             stage: None,
             quiet_since: None,
         }
@@ -248,7 +296,7 @@ impl<C, S: Copy + Eq + std::fmt::Debug> CueQueue<C, S> {
         self.enqueue_cue(cue, now, events);
     }
 
-    fn enqueue_cue(&mut self, cue: Cue, now: Instant, events: &mut Vec<CueEvent>) {
+    fn enqueue_cue(&mut self, mut cue: Cue, now: Instant, events: &mut Vec<CueEvent>) {
         let Some(stage) = self.stage else {
             events.push(CueEvent::Cancelled {
                 pending: 1,
@@ -256,13 +304,25 @@ impl<C, S: Copy + Eq + std::fmt::Debug> CueQueue<C, S> {
             });
             return;
         };
-        if let Cue::Clue(id) = &cue {
-            let same = |c: &Cue, s: StageKey| *c == cue && s == stage;
+        if let Cue::Clue(clue) = &mut cue {
+            let same = |c: &Cue, s: StageKey| {
+                s == stage && matches!(c, Cue::Clue(other) if other.id == clue.id)
+            };
             if self.active.as_ref().is_some_and(|a| same(&a.cue, a.stage))
                 || self.pending.iter().any(|p| same(&p.cue, p.stage))
             {
-                events.push(CueEvent::Coalesced { id: id.clone() });
+                events.push(CueEvent::Coalesced {
+                    id: clue.id.clone(),
+                });
                 return;
+            }
+            // Quiz replays have a new stage revision. Advance only on a fresh
+            // question, keeping memory pairs and story cues on the first take.
+            if self.take_mode != TakeMode::First && !clue.id.starts_with("notes:") {
+                clue.quiz_take = Some(
+                    self.quiz_takes
+                        .position(&clue.id, self.take_mode == TakeMode::Replay),
+                );
             }
             let clues = self
                 .pending
@@ -307,13 +367,14 @@ impl<C, S: Copy + Eq + std::fmt::Debug> CueQueue<C, S> {
     }
 
     /// Store an off-thread decode result (late results still serve a later replay).
-    pub(crate) fn complete_decode(&mut self, id: &str, result: Result<C, String>) {
-        self.slots.retain(|(slot_id, _)| slot_id != id);
+    pub(crate) fn complete_decode(&mut self, key: impl Into<Clue>, result: Result<C, String>) {
+        let key = key.into();
+        self.slots.retain(|(slot_key, _)| *slot_key != key);
         let slot = match result {
             Ok(clip) => Slot::Ready(clip),
             Err(reason) => Slot::Unavailable(reason),
         };
-        self.slots.push_back((id.to_string(), slot));
+        self.slots.push_back((key, slot));
         self.evict();
     }
 
@@ -332,7 +393,7 @@ impl<C, S: Copy + Eq + std::fmt::Debug> CueQueue<C, S> {
             let victim = self.slots.iter().position(|(id, slot)| {
                 let wanted = pending
                     .iter()
-                    .any(|p| p.cue.name() == id && matches!(p.cue, Cue::Clue(_)));
+                    .any(|p| matches!(&p.cue, Cue::Clue(key) if key == id));
                 !wanted
                     && match slot {
                         Slot::Decoding(_) => false,
@@ -349,7 +410,7 @@ impl<C, S: Copy + Eq + std::fmt::Debug> CueQueue<C, S> {
         }
     }
 
-    fn slot_index(&self, id: &str) -> Option<usize> {
+    fn slot_index(&self, id: &Clue) -> Option<usize> {
         self.slots.iter().position(|(slot_id, _)| slot_id == id)
     }
 
@@ -398,7 +459,7 @@ impl<C, S: Copy + Eq + std::fmt::Debug> CueQueue<C, S> {
             }
         }
         let mut inflight = self.inflight_decodes();
-        let wanted: Vec<String> = self
+        let wanted: Vec<Clue> = self
             .pending
             .iter()
             .filter_map(|p| match &p.cue {
@@ -443,10 +504,10 @@ impl<C, S: Copy + Eq + std::fmt::Debug> CueQueue<C, S> {
                     });
                     return;
                 }
-                Cue::Clue(id) => {
-                    let id = id.clone();
+                Cue::Clue(key) => {
+                    let id = key.id.clone();
                     let waited = now.duration_since(head.since);
-                    let index = self.slot_index(&id);
+                    let index = self.slot_index(key);
                     match index.map(|i| &self.slots[i].1) {
                         Some(Slot::Unavailable(reason)) => {
                             let reason = reason.clone();
@@ -564,8 +625,8 @@ mod tests {
             self.log.push(format!("stop:{source}"));
             self.live.remove(&source);
         }
-        fn request_decode(&mut self, id: &str) {
-            self.decodes.push(id.to_string());
+        fn request_decode(&mut self, clue: &Clue) {
+            self.decodes.push(clue.id.clone());
         }
     }
 
@@ -741,6 +802,54 @@ mod tests {
             ["clip:duck.wav", "clip:duck.wav"],
             "Listen after it ended replays"
         );
+    }
+
+    #[test]
+    fn quiz_rotates_take_on_a_new_question_and_keeps_it_across_replay_revisions() {
+        let (mut q, mut sink, mut ev, t0) = rig(S1);
+        let first = Clue {
+            id: "duck".into(),
+            quiz_take: Some(0),
+        };
+        let second = Clue {
+            quiz_take: Some(1),
+            ..first.clone()
+        };
+        q.take_mode = TakeMode::Next;
+        q.enqueue("sound:duck", t0, &mut ev);
+        q.tick(t0, false, Some(S1), &mut sink, &mut ev);
+
+        // Play Again stays in the session. A late result for the first game
+        // must never overwrite the second game's cached recording.
+        let next = StageKey { revision: 1, ..S1 };
+        q.sync_stage(Some(next), &mut sink, &mut ev);
+        q.enqueue("sound:duck", t0, &mut ev);
+        q.tick(t0, false, Some(next), &mut sink, &mut ev);
+        assert_eq!(sink.decodes, ["duck", "duck"]);
+        q.complete_decode(second, Ok("take2"));
+        q.complete_decode(first, Ok("take1"));
+        q.complete_decode("duck", Ok("manifest"));
+        q.tick(t0 + ms(400), false, Some(next), &mut sink, &mut ev);
+
+        for (revision, mode) in [(2, TakeMode::Replay), (3, TakeMode::First)] {
+            let stage = StageKey { revision, ..S1 };
+            let now = t0 + ms(revision * 500);
+            q.sync_stage(Some(stage), &mut sink, &mut ev);
+            q.take_mode = mode;
+            q.enqueue("sound:duck", now, &mut ev);
+            q.tick(now, false, Some(stage), &mut sink, &mut ev);
+        }
+        assert_eq!(
+            sink.log,
+            [
+                "clip:take2",
+                "stop:1",
+                "clip:take2",
+                "stop:2",
+                "clip:manifest"
+            ]
+        );
+        assert_eq!(sink.decodes.len(), 2);
     }
 
     #[test]
