@@ -120,8 +120,12 @@ fn recording_words(raw: &str) -> Vec<String> {
 
 /// Fold song-title punctuation without injecting collaboration `"&"` markers for
 /// commas; normalize literal `"&"` in titles to `"and"` so spoken titles match.
-fn title_words(raw: &str) -> Vec<String> {
+pub(crate) fn title_words(raw: &str) -> Vec<String> {
     words(&raw.replace('&', " and "))
+}
+
+pub(crate) fn song_query_words(raw: &str) -> Vec<String> {
+    title_words(&super::request::strip_song_wrappers_with_trailing(raw))
 }
 
 fn is_english_article(word: &str) -> bool {
@@ -988,7 +992,17 @@ fn credit_match(
 /// Return suitable candidates in confidence order, preserving provider order on ties.
 /// Pins and durable history are not search results for an open-ended request.
 pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Vec<MusicTrack> {
-    ranked_inner(query, source, tracks, false)
+    ranked_inner(query, source, tracks, false, true)
+}
+
+/// Preliminary catalog checks must not report a final playback decision.
+pub(crate) fn select_catalog_recording_quiet(
+    query: &str,
+    tracks: Vec<MusicTrack>,
+) -> Option<MusicTrack> {
+    ranked_inner(query, Source::Catalog, tracks, false, false)
+        .into_iter()
+        .next()
 }
 
 /// Strict variant used when earlier parallel stages (such as `Source::Songs`
@@ -999,7 +1013,7 @@ pub(super) fn ranked_without_plural_pairs(
     source: Source,
     tracks: Vec<MusicTrack>,
 ) -> Vec<MusicTrack> {
-    ranked_inner(query, source, tracks, true)
+    ranked_inner(query, source, tracks, true, true)
 }
 
 fn ranked_inner(
@@ -1007,6 +1021,7 @@ fn ranked_inner(
     source: Source,
     tracks: Vec<MusicTrack>,
     reject_plural_pairs: bool,
+    emit_log: bool,
 ) -> Vec<MusicTrack> {
     if tracks.is_empty() && !matches!(source, Source::Catalog) {
         return tracks;
@@ -1016,11 +1031,20 @@ fn ranked_inner(
     if stripped.as_ref() != raw && !tracks.is_empty() {
         let direct = ranked_pass(raw, source, tracks.clone(), false, reject_plural_pairs);
         if !direct.is_empty() {
+            if !emit_log {
+                return direct;
+            }
             return ranked_pass(raw, source, tracks, true, reject_plural_pairs);
         }
-        return ranked_pass(stripped.as_ref(), source, tracks, true, reject_plural_pairs);
+        return ranked_pass(
+            stripped.as_ref(),
+            source,
+            tracks,
+            emit_log,
+            reject_plural_pairs,
+        );
     }
-    ranked_pass(raw, source, tracks, true, reject_plural_pairs)
+    ranked_pass(raw, source, tracks, emit_log, reject_plural_pairs)
 }
 
 fn ranked_pass(
@@ -1792,6 +1816,25 @@ mod tests {
 
     fn pick(query: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
         ranked(query, Source::Catalog, tracks).into_iter().next()
+    }
+
+    #[test]
+    fn quiet_catalog_probe_preserves_literal_priority_wrappers_and_refusals() {
+        let tracks = vec![
+            song("Harbor", "North Wind"),
+            song("The Song Harbor", "North Wind"),
+            song("Lantern (Live)", "North Wind"),
+        ];
+        for query in [
+            "The Song Harbor",
+            "The Track Harbor by North Wind",
+            "Lantern by North Wind",
+        ] {
+            assert_eq!(
+                select_catalog_recording_quiet(query, tracks.clone()),
+                crate::music::select_catalog_recording(query, tracks.clone())
+            );
+        }
     }
 
     fn assert_only_recording(query: &str, right: &MusicTrack, wrong: &MusicTrack) {

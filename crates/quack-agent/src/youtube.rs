@@ -5182,9 +5182,16 @@ impl YouTubeService {
 
         if let Some(opus_url) = streams.opus_audio_url.clone().filter(|u| !u.trim().is_empty()) {
             let ok = if should_probe_url(&opus_url) {
-                probe_stream_url(&self.http, &opus_url, streams.user_agent.as_deref(), policy)
-                    .await
-                    .is_ok()
+                probe_stream_url(
+                    &self.http,
+                    &opus_url,
+                    streams.user_agent.as_deref(),
+                    policy,
+                    streams.client_name.as_deref().unwrap_or("unknown"),
+                    "audio_only",
+                )
+                .await
+                .is_ok()
             } else {
                 validate_ssrf_url_with_dns(&opus_url, policy).await.is_ok()
             };
@@ -5236,6 +5243,8 @@ impl YouTubeService {
                             &opus_url,
                             android_streams.user_agent.as_deref(),
                             policy,
+                            android_profile.client_name,
+                            "audio_only",
                         )
                         .await
                         .is_ok()
@@ -5464,30 +5473,33 @@ impl YouTubeService {
                             );
                         }
                     }
-                    if is_audio_only && let Some(a_url) = streams.audio_url.as_deref() {
-                        let ua = streams.user_agent.as_deref();
-                        let a_res = if should_probe_url(a_url) {
-                            probe_stream_url(&self.http, a_url, ua, policy).await
+                    let probe = async |url: &str, stream_kind: &str| {
+                        if should_probe_url(url) {
+                            probe_stream_url(
+                                &self.http,
+                                url,
+                                streams.user_agent.as_deref(),
+                                policy,
+                                profile.client_name,
+                                stream_kind,
+                            )
+                            .await
                         } else {
-                            validate_ssrf_url_with_dns(a_url, policy).await.map(|_| ())
-                        };
-                        if let Err(pe) = a_res {
+                            validate_ssrf_url_with_dns(url, policy).await.map(|_| ())
+                        }
+                    };
+                    if is_audio_only && let Some(a_url) = streams.audio_url.as_deref() {
+                        if let Err(pe) = probe(a_url, "audio_only").await {
                             errors.push(format!("{}: {pe}", profile.client_name));
                             if fallback_muxed.is_none()
                                 && let Some(mux) = streams.muxed_url.as_deref()
+                                && probe(mux, "muxed").await.is_ok()
                             {
-                                let mux_ok = if should_probe_url(mux) {
-                                    probe_stream_url(&self.http, mux, ua, policy).await.is_ok()
-                                } else {
-                                    validate_ssrf_url_with_dns(mux, policy).await.is_ok()
-                                };
-                                if mux_ok {
-                                    fallback_muxed = Some(ResolvedYouTubeStreams {
-                                        video_url: None,
-                                        audio_url: None,
-                                        ..streams
-                                    });
-                                }
+                                fallback_muxed = Some(ResolvedYouTubeStreams {
+                                    video_url: None,
+                                    audio_url: None,
+                                    ..streams
+                                });
                             }
                             continue;
                         }
@@ -5508,41 +5520,20 @@ impl YouTubeService {
                     if has_split {
                         let v_url = streams.video_url.as_deref().unwrap_or("");
                         let a_url = streams.audio_url.as_deref().unwrap_or("");
-                        let ua = streams.user_agent.as_deref();
-                        let (v_res, a_res) = tokio::join!(
-                            async {
-                                if should_probe_url(v_url) {
-                                    probe_stream_url(&self.http, v_url, ua, policy).await
-                                } else {
-                                    validate_ssrf_url_with_dns(v_url, policy).await.map(|_| ())
-                                }
-                            },
-                            async {
-                                if should_probe_url(a_url) {
-                                    probe_stream_url(&self.http, a_url, ua, policy).await
-                                } else {
-                                    validate_ssrf_url_with_dns(a_url, policy).await.map(|_| ())
-                                }
-                            }
-                        );
+                        let (v_res, a_res) =
+                            tokio::join!(probe(v_url, "split_video"), probe(a_url, "split_audio"));
                         let split_err = v_res.err().or_else(|| a_res.err());
                         if let Some(pe) = split_err {
                             errors.push(format!("{}: {pe}", profile.client_name));
                             if fallback_muxed.is_none()
                                 && let Some(mux) = streams.muxed_url.as_deref()
+                                && probe(mux, "muxed").await.is_ok()
                             {
-                                let mux_ok = if should_probe_url(mux) {
-                                    probe_stream_url(&self.http, mux, ua, policy).await.is_ok()
-                                } else {
-                                    validate_ssrf_url_with_dns(mux, policy).await.is_ok()
-                                };
-                                if mux_ok {
-                                    fallback_muxed = Some(ResolvedYouTubeStreams {
-                                        video_url: None,
-                                        audio_url: None,
-                                        ..streams
-                                    });
-                                }
+                                fallback_muxed = Some(ResolvedYouTubeStreams {
+                                    video_url: None,
+                                    audio_url: None,
+                                    ..streams
+                                });
                             }
                             continue;
                         }
@@ -5554,18 +5545,7 @@ impl YouTubeService {
                         Self::emit_stream_resolve_telemetry(&streams, false);
                         return Ok(streams);
                     } else if let Some(mux) = streams.muxed_url.as_deref() {
-                        let mux_res = if should_probe_url(mux) {
-                            probe_stream_url(
-                                &self.http,
-                                mux,
-                                streams.user_agent.as_deref(),
-                                policy,
-                            )
-                            .await
-                        } else {
-                            validate_ssrf_url_with_dns(mux, policy).await.map(|_| ())
-                        };
-                        if let Err(pe) = mux_res {
+                        if let Err(pe) = probe(mux, "muxed").await {
                             errors.push(format!("{}: {pe}", profile.client_name));
                             continue;
                         }
@@ -7934,25 +7914,28 @@ fn music_metadata_language(query: &str) -> &'static str {
 /// Some official recordings use Latin credits even in a localized response.
 /// Borrow a localized spelling only within this result set, for a unique
 /// artist page. The title, edition, track and policy identifiers never change.
-fn localize_song_credit(rows: &mut [WebRemixCandidate], credit: &str) {
+fn localize_song_credit(rows: &mut [WebRemixCandidate], credit: &str) -> usize {
     use crate::TranscriptClass::{En, He, Ru};
     let key = crate::music::requested_artist_name(credit);
     let requested = crate::classify_transcript_script(&key.join(" "));
     if !matches!(requested, En | He | Ru) {
-        return;
+        return 0;
     }
     let mut matches = rows.iter().filter(|row| {
         row.single_artist_page
             && crate::music::unqualified_artist_name(&row.track.artist).as_ref() == Some(&key)
     });
-    let Some(first) = matches.next() else { return };
+    let Some(first) = matches.next() else {
+        return 0;
+    };
     let Some(channel) = first.track.channel_id.clone() else {
-        return;
+        return 0;
     };
     if matches.any(|row| row.track.channel_id.as_ref() != Some(&channel)) {
-        return;
+        return 0;
     }
     let label = first.track.artist.clone();
+    let mut relabelled = 0;
     for row in rows {
         if row.single_artist_page
             && row.track.channel_id.as_ref() == Some(&channel)
@@ -7961,6 +7944,70 @@ fn localize_song_credit(rows: &mut [WebRemixCandidate], credit: &str) {
             && script != requested
         {
             row.track.artist.clone_from(&label);
+            relabelled += 1;
+        }
+    }
+    relabelled
+}
+
+fn localize_separatorless_song_credit(rows: &mut [WebRemixCandidate], original: &str) {
+    use crate::TranscriptClass::{En, He, Ru};
+
+    // A literal title can cover the entire query. Never turn it into a weaker
+    // result by inventing a title/artist boundary before strict selection.
+    let tracks = rows.iter().map(|row| row.track.clone()).collect();
+    if crate::music::select_catalog_recording_quiet(original, tracks).is_some() {
+        return;
+    }
+    let query = crate::music::song_query_words(original);
+    if query.len() < 3 {
+        return;
+    }
+
+    // A sibling recording (even a live version) can prove only the spelling.
+    // Different scripts ensure the witness and the target are separate rows.
+    let artists: Vec<_> = rows
+        .iter()
+        .filter(|row| row.single_artist_page)
+        .filter_map(|row| {
+            let page = row.track.channel_id.as_deref()?;
+            let name = crate::music::unqualified_artist_name(&row.track.artist)?;
+            let script = crate::classify_transcript_script(&name.join(" "));
+            matches!(script, En | He | Ru).then_some((&row.track, page, name, script))
+        })
+        .collect();
+    let mut inferred = None;
+    for (track, page, _, script) in &artists {
+        let (clean, _) = crate::lyrics::clean_youtube_track_metadata(&track.title, &track.artist);
+        let title = crate::music::title_words(&clean);
+        if title.is_empty() || title.len() >= query.len() {
+            continue;
+        }
+        for credit in [
+            query.strip_prefix(&title[..]),
+            query.strip_suffix(&title[..]),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !artists.iter().any(|(_, other_page, name, other_script)| {
+                page == other_page && script != other_script && name.as_slice() == credit
+            }) {
+                continue;
+            }
+            let pair = (credit, *page);
+            if inferred.is_some_and(|other| other != pair) {
+                return;
+            }
+            inferred = Some(pair);
+        }
+    }
+    if let Some((credit, _)) = inferred {
+        // Check uniqueness across the entire response, including pages without a title hit.
+        let relabelled_count = localize_song_credit(rows, &credit.join(" "));
+        if relabelled_count > 0 {
+            log::info!(event = "music_artist_page_localized", mode = "separatorless",
+                relabelled_count = relabelled_count; "Localized a verified song credit");
         }
     }
 }
@@ -8095,7 +8142,7 @@ pub(crate) async fn query_web_remix_studio_tracks(
             }
             let direct_tracks: Vec<crate::music::MusicTrack> =
                 direct_atv.into_iter().map(|c| c.track).collect();
-            crate::music::select_catalog_recording(original, direct_tracks)
+            crate::music::select_catalog_recording_quiet(original, direct_tracks)
         }
     };
     let matched_song_id = direct_atv_match
@@ -8192,6 +8239,8 @@ pub(crate) async fn query_web_remix_studio_tracks(
 
     if let Some((_, _, artist)) = requested {
         localize_song_credit(&mut candidates, artist);
+    } else if songs_only {
+        localize_separatorless_song_credit(&mut candidates, original);
     }
 
     // Deduplicate by video_id: preserve earliest direct search rank while
@@ -8373,53 +8422,73 @@ fn binary_in_path(name: &str) -> bool {
 }
 
 async fn probe_stream_url(
-    client: &reqwest::Client,
+    http: &reqwest::Client,
     initial_url: &str,
     user_agent: Option<&str>,
     policy: SsrfPolicy,
+    client: &str,
+    stream_kind: &str,
 ) -> Result<(), String> {
+    let reject = |http_status: u16, reason: String| {
+        log::warn!(
+            event = "yt_stream_probe_rejected",
+            client = client,
+            stream_kind = stream_kind,
+            http_status = http_status;
+            "Rejected YouTube stream probe"
+        );
+        reason
+    };
     let mut current_url = validate_ssrf_url_with_dns(initial_url, policy)
         .await
-        .map_err(|e| format!("probe blocked URL: {e}"))?;
+        .map_err(|e| reject(0, format!("probe blocked URL: {e}")))?;
     let ua = user_agent.filter(|s| !s.is_empty()).unwrap_or("Mozilla/5.0");
 
     for hop in 0..=MAX_YOUTUBE_REDIRECTS {
-        let resp = client
+        // Match FFmpeg's opening range. A CDN may allow one byte but reject playback.
+        // Inspect only the headers and drop the response without reading the stream.
+        let resp = http
             .get(current_url.clone())
             .timeout(YOUTUBE_STREAM_PROBE_TIMEOUT)
             .header(reqwest::header::USER_AGENT, ua)
-            .header(reqwest::header::RANGE, "bytes=0-0")
+            .header(reqwest::header::RANGE, "bytes=0-")
             .send()
             .await
-            .map_err(|e| format!("probe error: {}", e.without_url()))?;
+            .map_err(|e| reject(0, format!("probe error: {}", e.without_url())))?;
 
-        if resp.status().is_redirection() {
+        let status = resp.status();
+        if status.is_redirection() {
+            let redirect_error = |reason| reject(status.as_u16(), reason);
             if hop >= MAX_YOUTUBE_REDIRECTS {
-                return Err(format!("probe exceeded {MAX_YOUTUBE_REDIRECTS} redirects"));
+                return Err(redirect_error(format!(
+                    "probe exceeded {MAX_YOUTUBE_REDIRECTS} redirects"
+                )));
             }
             let loc = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "probe redirect missing Location header".to_string())?;
+                .ok_or_else(|| redirect_error("probe redirect missing Location header".into()))?;
             let next_url = current_url
                 .join(loc)
-                .map_err(|_| "probe invalid redirect Location".to_string())?;
+                .map_err(|_| redirect_error("probe invalid redirect Location".into()))?;
+            drop(resp);
             validate_parsed_ssrf_url_with_dns(&next_url, policy)
                 .await
-                .map_err(|e| format!("probe blocked redirect target: {e}"))?;
+                .map_err(|e| redirect_error(format!("probe blocked redirect target: {e}")))?;
             current_url = next_url;
             continue;
         }
 
-        if resp.status() == reqwest::StatusCode::OK
-            || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
-        {
+        if status == reqwest::StatusCode::OK || status == reqwest::StatusCode::PARTIAL_CONTENT {
             return Ok(());
         }
-        return Err(format!("stream probe HTTP {}", resp.status()));
+        return Err(reject(
+            status.as_u16(),
+            format!("stream probe HTTP {status}"),
+        ));
     }
-    Err("probe exceeded redirect budget".into())
+    Err(reject(0, "probe exceeded redirect budget".into()))
 }
 
 #[allow(dead_code)]
@@ -10277,6 +10346,16 @@ mod tests {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
+    fn range_header(request: &str) -> Option<&str> {
+        request
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("range").then(|| value.trim())
+            })
+    }
+
     #[tokio::test]
     async fn resolve_media_streams_prefers_visionos_falls_back_through_ladder_and_prefers_audio_url()
     {
@@ -10636,7 +10715,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_media_streams_rejects_403_probe_falls_back_to_ytdlp_and_caches() {
         use std::os::unix::fs::PermissionsExt;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -10646,9 +10725,7 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = server.accept().await {
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 8192];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_full_http_request(&mut sock).await;
                     let first = req.lines().next().unwrap_or("");
                     let reply = if first.starts_with("POST /youtubei/v1/player") {
                         let body = serde_json::json!({
@@ -10670,7 +10747,7 @@ mod tests {
                             body.len()
                         )
                     } else if first.starts_with("GET /cdn-403") {
-                        assert!(req.to_ascii_lowercase().contains("range: bytes=0-"));
+                        assert_eq!(range_header(&req), Some("bytes=0-"));
                         "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_string()
                     } else if first.starts_with("GET /cdn-206") {
@@ -10689,21 +10766,12 @@ mod tests {
             .with_innertube_base_url(&base_url)
             .unwrap();
         let loopback_policy = youtube_ssrf_policy(true);
-        assert!(
-            probe_stream_url(&yt.http, &format!("{base_url}/cdn-206"), None, loopback_policy)
-                .await
-                .is_ok()
-        );
-        assert!(
-            probe_stream_url(&yt.http, &format!("{base_url}/cdn-200"), None, loopback_policy)
-                .await
-                .is_ok()
-        );
-        assert!(
-            probe_stream_url(&yt.http, &format!("{base_url}/cdn-403"), None, loopback_policy)
-                .await
-                .is_err()
-        );
+        for (status, accepted) in [(206, true), (200, true), (403, false)] {
+            let url = format!("{base_url}/cdn-{status}");
+            let probe =
+                probe_stream_url(&yt.http, &url, None, loopback_policy, "VISIONOS", "muxed");
+            assert_eq!(probe.await.is_ok(), accepted);
+        }
 
         let dir = std::env::temp_dir().join(format!("quack-ytdlp-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -11254,9 +11322,141 @@ mod tests {
         assert_eq!(yt.last_results().len(), 12);
     }
 
+    async fn check_open_range_resolution(blocked_path: Option<&str>, audio_only: bool) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(&base)
+            .unwrap();
+        let id = "qkRange0001";
+        let mut clients = Vec::new();
+        let mut ranges = Vec::new();
+        let serve = async {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let req = read_full_http_request(&mut sock).await;
+                if req.starts_with("POST /youtubei/v1/player") {
+                    let body: Value =
+                        serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    let client = body["context"]["client"]["clientName"].as_str().unwrap();
+                    assert!(yt.cached_streams_if_fresh(id).is_none());
+                    clients.push(client.to_owned());
+                    let response = serde_json::json!({
+                        "playabilityStatus": {"status": "OK"},
+                        "streamingData": {"adaptiveFormats": [
+                            {"itag": 136, "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                             "height": 720, "bitrate": 1200000, "url": format!("{base}/{client}/video")},
+                            {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                             "bitrate": 128000, "url": format!("{base}/{client}/audio")}
+                        ]}
+                    }).to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    );
+                    sock.write_all(reply.as_bytes()).await.unwrap();
+                } else {
+                    let path = req.split_whitespace().nth(1).unwrap();
+                    let range = range_header(&req).unwrap();
+                    ranges.push(range.to_owned());
+                    let reply = match range {
+                        "bytes=0-" if Some(path) == blocked_path => {
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        "bytes=0-0" | "bytes=0-" => {
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
+                        }
+                        _ => panic!("unexpected probe range"),
+                    };
+                    sock.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        };
+        let resolve =
+            yt.resolve_media_streams_with_policy_flags(id, None, None, audio_only, audio_only);
+        let streams = tokio::select! {
+            () = serve => panic!("loopback server stopped"),
+            result = resolve => result.unwrap(),
+        };
+        let expected = if blocked_path.is_some() {
+            assert_eq!(clients, ["VISIONOS", "IOS_PRODUCER"]);
+            "IOS_PRODUCER"
+        } else {
+            assert_eq!(clients, ["VISIONOS"]);
+            "VISIONOS"
+        };
+        assert_eq!(
+            ranges,
+            vec!["bytes=0-"; clients.len() * if audio_only { 1 } else { 2 }]
+        );
+        assert_eq!(streams.client_name.as_deref(), Some(expected));
+        assert_eq!(streams.audio_url, Some(format!("{base}/{expected}/audio")));
+        assert_eq!(
+            streams.video_url,
+            (!audio_only).then(|| format!("{base}/{expected}/video"))
+        );
+        assert!(streams.muxed_url.is_none());
+        assert_eq!(yt.cached_streams_if_fresh(id).unwrap(), streams);
+    }
+
+    #[tokio::test]
+    async fn open_range_rejection_on_split_video_caches_only_ios_producer() {
+        check_open_range_resolution(Some("/VISIONOS/video"), false).await;
+    }
+
+    #[tokio::test]
+    async fn open_range_rejection_on_split_audio_caches_only_ios_producer() {
+        check_open_range_resolution(Some("/VISIONOS/audio"), false).await;
+    }
+
+    #[tokio::test]
+    async fn open_range_rejection_on_audio_only_caches_only_ios_producer() {
+        check_open_range_resolution(Some("/VISIONOS/audio"), true).await;
+    }
+
+    #[tokio::test]
+    async fn healthy_open_range_keeps_visionos_first() {
+        check_open_range_resolution(None, false).await;
+    }
+
+    #[tokio::test]
+    async fn open_range_probe_returns_on_headers_while_body_stays_open() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/stream", listener.local_addr().unwrap());
+        let yt = YouTubeService::with_fixture();
+        let headers = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                range_header(&read_full_http_request(&mut sock).await),
+                Some("bytes=0-")
+            );
+            sock.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1000000\r\n\r\n")
+                .await
+                .unwrap();
+            sock // join! holds the socket open until the probe completes.
+        };
+        let probe = probe_stream_url(
+            &yt.http,
+            &url,
+            None,
+            youtube_ssrf_policy(true),
+            "VISIONOS",
+            "muxed",
+        );
+        let (_, result) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(headers, probe)
+        })
+        .await
+        .expect("stream probe waited for the body");
+        result.unwrap();
+    }
+
     #[tokio::test]
     async fn resolve_media_streams_rejects_403_split_falls_back_or_upgrades_cleanly() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -11266,9 +11466,7 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = server.accept().await {
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 8192];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = read_full_http_request(&mut sock).await;
                     let first = req.lines().next().unwrap_or("");
                     let reply = if first.starts_with("POST /youtubei/v1/player") {
                         let is_upgrade = req.contains("\"uPgRaDe720a\"");
@@ -11336,11 +11534,11 @@ mod tests {
                             body.len()
                         )
                     } else if first.starts_with("GET /cdn-403") {
-                        assert!(req.to_ascii_lowercase().contains("range: bytes=0-"));
+                        assert_eq!(range_header(&req), Some("bytes=0-"));
                         "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_string()
                     } else {
-                        assert!(req.to_ascii_lowercase().contains("range: bytes=0-"));
+                        assert_eq!(range_header(&req), Some("bytes=0-"));
                         "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
                             .to_string()
                     };
@@ -11960,6 +12158,233 @@ mod tests {
         ];
         localize_song_credit(&mut accented, "קו החוף");
         assert_eq!(accented[1].track.artist, "קו החוף");
+    }
+
+    const SONG_PAGE: &str = "UC0000000000000000000001";
+    const OTHER_PAGE: &str = "UC0000000000000000000002";
+
+    fn song_row(id: &str, title: &str, artist: &str, page: &str) -> Value {
+        serde_json::json!({"musicResponsiveListItemRenderer": {
+            "playlistItemData": {"videoId": id},
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": title}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                    {"text": "Song"},
+                    {"text": artist, "navigationEndpoint": {"browseEndpoint": {
+                        "browseId": page, "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}
+                        }
+                    }}},
+                    {"text": "3:00"}
+                ]}}}
+            ]
+        }})
+    }
+
+    fn bilingual_songs(title: &str) -> Vec<Value> {
+        vec![
+            song_row(
+                "qkLive00001",
+                &format!("{title} (Live)"),
+                "קו החוף",
+                SONG_PAGE,
+            ),
+            song_row("qkStudio001", title, "Coastline", SONG_PAGE),
+        ]
+    }
+
+    // Exercise both indexes through music.play. Only dispatch is a silent fixture.
+    async fn play_song_rows(
+        query: &str,
+        songs: Vec<Value>,
+        catalog: Vec<Value>,
+    ) -> Result<(crate::music::MusicService, crate::music::MusicTrack), crate::music::MusicError>
+    {
+        use crate::music::{
+            MusicAccountStore, MusicProviderKind, MusicService, MusicSourceConfig,
+            YouTubeMusicProvider,
+        };
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = YouTubeMusicProvider::with_innertube_base_url(
+            MusicSourceConfig {
+                kind: MusicProviderKind::YouTubeMusic,
+                ..Default::default()
+            },
+            format!("http://{}", listener.local_addr().unwrap()),
+            true,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let service = MusicService::with_providers(
+            vec![Arc::new(provider)],
+            Arc::new(MusicAccountStore::open(dir.path()).unwrap()),
+            None,
+            None,
+        );
+        let mut calls = [0, 0];
+        let serve = async {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let req = read_full_http_request(&mut sock).await;
+                assert!(req.starts_with("POST /youtubei/v1/search"));
+                let songs_only = req.contains("\"params\"");
+                calls[usize::from(songs_only)] += 1;
+                let rows = if songs_only { &songs } else { &catalog };
+                let body = serde_json::json!({"contents": rows}).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let result = tokio::select! {
+            () = serve => panic!("loopback server stopped"),
+            result = service.play(query, None, None) => result,
+        };
+        assert_eq!(calls, [1, 1]);
+        let (track, dispatch, _) = result?;
+        assert!(dispatch.started);
+        Ok((service, track))
+    }
+
+    #[tokio::test]
+    async fn separatorless_bilingual_songs_resolve_in_both_orders_after_wrappers() {
+        for title in ["אור ירוק", "עננים"] {
+            for query in [
+                format!("{title} קו החוף"),
+                format!("קו החוף {title}"),
+                format!("השיר {title} קו החוף"),
+                format!("קו החוף {title} track"),
+            ] {
+                let songs = bilingual_songs(title);
+                let (_, track) = play_song_rows(&query, songs.clone(), songs).await.unwrap();
+                assert_eq!(track.track_id, "qkStudio001");
+                assert_eq!(track.title, title);
+                assert_eq!(track.artist, "קו החוף");
+                assert_eq!(track.channel_id.as_deref(), Some(SONG_PAGE));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn separatorless_strict_four_word_title_beats_localizable_songs_pair() {
+        let query = "אור ירוק קו החוף";
+        let catalog = bilingual_songs("אור ירוק");
+        let mut songs = catalog.clone();
+        songs.push(song_row("qkStrict001", query, "North Wind", OTHER_PAGE));
+        let (_, track) = play_song_rows(query, songs, catalog).await.unwrap();
+        assert_eq!(track.track_id, "qkStrict001");
+    }
+
+    #[tokio::test]
+    async fn separatorless_strict_songs_winner_beats_localizable_general_catalog() {
+        let query = "אור ירוק קו החוף";
+        let songs = vec![song_row("qkStrict001", query, "North Wind", OTHER_PAGE)];
+        let (_, track) = play_song_rows(query, songs, bilingual_songs("אור ירוק"))
+            .await
+            .unwrap();
+        assert_eq!(track.track_id, "qkStrict001");
+    }
+
+    #[tokio::test]
+    async fn separatorless_two_words_after_wrapper_stripping_are_refused() {
+        let songs = vec![
+            song_row("qkStudio001", "עננים", "Coastline", SONG_PAGE),
+            song_row("qkOther0001", "Harbor", "החוף", SONG_PAGE),
+        ];
+        for query in ["עננים החוף", "שיר עננים החוף", "החוף עננים song"]
+        {
+            assert!(matches!(
+                play_song_rows(query, songs.clone(), songs.clone()).await,
+                Err(crate::music::MusicError::NoConfidentMatch)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn separatorless_duplicate_localized_credit_on_another_page_is_refused() {
+        let mut songs = bilingual_songs("אור ירוק");
+        songs.push(song_row("qkOther0001", "Harbor", "קו החוף", OTHER_PAGE));
+        assert!(matches!(
+            play_song_rows("אור ירוק קו החוף", songs.clone(), songs).await,
+            Err(crate::music::MusicError::NoConfidentMatch)
+        ));
+    }
+
+    #[test]
+    fn separatorless_competing_boundaries_and_unverified_spellings_leave_rows_untouched() {
+        let unchanged = |query: &str, items: Vec<Value>| {
+            let mut rows = Vec::new();
+            collect_web_remix_search_candidates_depth(
+                &Value::Array(items),
+                0,
+                &mut rows,
+                &mut vec![],
+            );
+            assert!(rows.len() >= 2);
+            let before: Vec<_> = rows.iter().map(|row| row.track.clone()).collect();
+            localize_separatorless_song_credit(&mut rows, query);
+            assert!(rows.iter().map(|row| &row.track).eq(&before));
+        };
+        let query = "אור ירוק קו החוף";
+        for page in [SONG_PAGE, OTHER_PAGE] {
+            let mut songs = bilingual_songs("אור ירוק");
+            songs.push(song_row("qkOther0001", "קו החוף", "North Wind", page));
+            songs.push(song_row("qkOther0002", "Harbor", "אור ירוק", page));
+            unchanged(query, songs);
+        }
+        for (artist, witness, page) in [
+            ("Coastline", "קו החוף", OTHER_PAGE),
+            ("Coastline", "קו החוף", "unverified"),
+            ("Coastline", "קו החוף Live", SONG_PAGE),
+            ("Coastline Karaoke", "קו החוף", SONG_PAGE),
+            ("החופים", "קו החוף", SONG_PAGE),
+        ] {
+            unchanged(
+                query,
+                vec![
+                    song_row("qkStudio001", "אור ירוק", artist, SONG_PAGE),
+                    song_row("qkOther0001", "Harbor", witness, page),
+                ],
+            );
+        }
+        unchanged("קו אור ירוק החוף", bilingual_songs("אור ירוק"));
+        unchanged(query, bilingual_songs("אור ירוק נוסף"));
+    }
+
+    #[tokio::test]
+    async fn separatorless_live_sibling_can_only_supply_the_artist_spelling() {
+        let query = "אור ירוק קו החוף";
+        let mut songs = bilingual_songs("אור ירוק");
+        let (_, track) = play_song_rows(query, songs.clone(), songs.clone())
+            .await
+            .unwrap();
+        assert_eq!(track.track_id, "qkStudio001");
+        assert_eq!(track.title, "אור ירוק");
+        songs.truncate(1);
+        assert!(matches!(
+            play_song_rows(query, songs.clone(), songs).await,
+            Err(crate::music::MusicError::NoConfidentMatch)
+        ));
+    }
+
+    #[tokio::test]
+    async fn separatorless_localized_recording_replays_from_track_memory_cache() {
+        let query = "אור ירוק קו החוף";
+        let songs = bilingual_songs("אור ירוק");
+        let (service, track) = play_song_rows(query, songs.clone(), songs).await.unwrap();
+        assert_eq!(track.track_id, "qkStudio001");
+        assert_eq!(track.artist, "קו החוף");
+        let cache = service.track_cache().unwrap();
+        assert_eq!(
+            cache.lookup(query, "youtube_music", now_unix_epoch_secs()),
+            Some(track.clone())
+        );
+        // The search listener is gone, so a second lookup cannot use either index.
+        let (repeat, dispatch, _) = service.play(query, None, None).await.unwrap();
+        assert!(dispatch.started);
+        assert_eq!(repeat, track);
     }
 
     #[test]
@@ -14079,8 +14504,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audio_only_stream_resolve_skips_video_probe_uses_single_byte_range_and_isolates_video_cache()
-    {
+    async fn audio_only_stream_resolve_uses_open_range_skips_video_and_isolates_video_cache() {
         use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
@@ -14149,13 +14573,8 @@ mod tests {
                             .await;
                     } else if first.starts_with("GET /audio-ok") {
                         ap.fetch_add(1, StdOrdering::Relaxed);
-                        if let Some(line) = req
-                            .lines()
-                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
-                        {
-                            rh.lock()
-                                .unwrap()
-                                .push(line.split_once(':').unwrap().1.trim().to_string());
+                        if let Some(range) = range_header(&req) {
+                            rh.lock().unwrap().push(range.to_string());
                         }
                         let _ = sock
                             .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX")
@@ -14179,7 +14598,7 @@ mod tests {
             "audio-only resolve must never probe video_url"
         );
         assert_eq!(audio_probes.load(StdOrdering::Relaxed), 1);
-        assert_eq!(*range_headers.lock().unwrap(), vec!["bytes=0-0".to_string()]);
+        assert_eq!(*range_headers.lock().unwrap(), ["bytes=0-"]);
 
         // Second audio-only call hits stream_cache with zero additional network probes.
         let cached =

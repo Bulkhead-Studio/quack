@@ -982,6 +982,13 @@ pub trait VoiceSession: Send + Sync {
     fn post_eos_response_timeout(&self) -> Duration {
         Duration::from_secs(8)
     }
+    /// Whether this transport emits `InputSpeechEnded` before asynchronous transcription finishes
+    /// (true for Modular, which posts audio to STT after local endpointing). Such transports keep
+    /// their full `post_eos_response_timeout` budget even when no transcript words have arrived
+    /// yet at `InputSpeechEnded`.
+    fn transcribes_after_speech_end(&self) -> bool {
+        false
+    }
     /// Speak exactly this short phrase now, in the session's own voice. The bridge asks once when a
     /// reply left a Sound Pack unannounced. `false` when this transport has no way to do it.
     async fn announce(&self, _phrase: &str) -> Result<bool, String> {

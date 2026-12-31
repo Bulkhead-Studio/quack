@@ -48,7 +48,10 @@ mod selection;
 mod request;
 pub use request::{RecordingRetry, ground_song_query};
 pub(crate) use request::{matches_requested_song, requested_pair};
-pub(crate) use selection::{requested_artist_name, unqualified_artist_name};
+pub(crate) use selection::{
+    requested_artist_name, select_catalog_recording_quiet, song_query_words, title_words,
+    unqualified_artist_name,
+};
 
 /// Final explicit selection after catalog and playback policy filtering.
 pub(crate) fn select_catalog_recording(query: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {

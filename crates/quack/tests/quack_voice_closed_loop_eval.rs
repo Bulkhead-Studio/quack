@@ -1651,6 +1651,10 @@ impl VoiceSession for ObservingLiveVoice {
         self.inner.post_eos_response_timeout()
     }
 
+    fn transcribes_after_speech_end(&self) -> bool {
+        self.inner.transcribes_after_speech_end()
+    }
+
     fn take_suppressed_meta_asr_output(&self) -> bool {
         self.inner.take_suppressed_meta_asr_output()
     }

@@ -58,8 +58,10 @@ const END_OF_TURN_SILENCE_MS: u32 = 380;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const SETUP_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long one silent connection stays ready after a conversation. Kitchen traces put more than
-/// half of all wakes within 30 s of the previous goodbye, each paying 1.6–4.6 s to reconnect.
-const STANDBY_TTL: Duration = Duration::from_secs(60);
+/// half of all wakes within 30 s of the previous goodbye, each paying 1.6–4.6 s to reconnect;
+/// periodic pings retire dead sockets before a later wake hits them.
+const STANDBY_TTL: Duration = Duration::from_secs(180);
+const STANDBY_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// A standby that cannot confirm fresh instructions this fast is worse than a new connection.
 const STANDBY_ACK_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -450,46 +452,124 @@ impl GrokStandby {
     }
 }
 
-/// Answer keepalives until a wake takes the socket, auth signs out, or its time is up.
+/// Answer keepalives and probe socket liveness until a wake takes the socket, auth signs out,
+/// a ping goes unanswered, or its time is up.
 async fn hold_grok_standby(
+    ws: WsStream,
+    taken: oneshot::Receiver<oneshot::Sender<WsStream>>,
+    ttl: Duration,
+    ping_interval: Duration,
+    auth_epoch: u64,
+) -> &'static str {
+    hold_grok_standby_with_auth_watch(
+        ws,
+        taken,
+        ttl,
+        ping_interval,
+        auth_epoch,
+        xai_auth_epoch_watch().subscribe(),
+    )
+    .await
+}
+
+async fn hold_grok_standby_with_auth_watch(
     mut ws: WsStream,
     mut taken: oneshot::Receiver<oneshot::Sender<WsStream>>,
     ttl: Duration,
+    ping_interval: Duration,
     auth_epoch: u64,
-) {
-    let mut auth_rx = xai_auth_epoch_watch().subscribe();
+    mut auth_rx: tokio::sync::watch::Receiver<u64>,
+) -> &'static str {
+    let started = Instant::now();
+    let log_close = |reason: &'static str| -> &'static str {
+        log::info!(
+            event = "xai_grok_standby_closed",
+            reason = reason,
+            age_ms = started.elapsed().as_millis() as u64;
+            "Standby Grok connection closed ({reason})"
+        );
+        reason
+    };
+
     if *auth_rx.borrow_and_update() != auth_epoch {
-        let _ = ws.close(None).await;
-        return;
+        let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
+        return log_close("auth_change");
     }
     let expiry = tokio::time::sleep(ttl);
+    let mut ping_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + ping_interval,
+        ping_interval,
+    );
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(expiry);
+    let mut awaiting_liveness = false;
     loop {
         tokio::select! {
             biased;
             changed = auth_rx.changed() => {
                 if changed.is_err() || *auth_rx.borrow_and_update() != auth_epoch {
-                    let _ = ws.close(None).await;
-                    return;
+                    let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
+                    return log_close("auth_change");
                 }
             }
             request = &mut taken => {
-                let unclaimed = match request {
-                    Ok(reply) => reply.send(ws).err(),
-                    Err(_) => Some(ws), // retired: signed out, replaced or shutting down
+                let reason = match request {
+                    Ok(reply) => {
+                        if let Err(mut ws) = reply.send(ws) {
+                            let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
+                        }
+                        "taken"
+                    }
+                    Err(_) => {
+                        // retired: signed out, replaced or shutting down
+                        let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
+                        "retired"
+                    }
                 };
-                if let Some(mut ws) = unclaimed {
-                    let _ = ws.close(None).await;
-                }
-                return;
+                return log_close(reason);
             }
             _ = &mut expiry => {
-                let _ = ws.close(None).await;
-                return;
+                let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
+                return log_close("ttl");
+            }
+            _ = ping_tick.tick() => {
+                if awaiting_liveness {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
+                    return log_close("ping_timeout");
+                }
+                match tokio::time::timeout(
+                    ping_interval,
+                    ws.send(Message::Ping(Vec::new().into())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        awaiting_liveness = true;
+                    }
+                    Ok(Err(_)) => {
+                        return log_close("error");
+                    }
+                    Err(_) => {
+                        return log_close("ping_timeout");
+                    }
+                }
             }
             frame = ws.next() => match frame {
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
-                Some(Ok(_)) => {}
+                Some(Ok(Message::Close(_))) | None => {
+                    return log_close("server_close");
+                }
+                Some(Err(_)) => {
+                    return log_close("error");
+                }
+                Some(Ok(Message::Ping(_))) => {
+                    awaiting_liveness = false;
+                    if ws.flush().await.is_err() {
+                        return log_close("error");
+                    }
+                }
+                Some(Ok(_)) => {
+                    awaiting_liveness = false;
+                }
             },
         }
     }
@@ -552,7 +632,14 @@ fn spawn_grok_standby(plan: StandbyPlan) {
         };
         if current_xai_auth_epoch() == plan.auth_epoch && plan.slot.offer(generation, ready) {
             drop(plan.slot); // The display owns the slot. This task must not keep it alive.
-            hold_grok_standby(ws, taken, STANDBY_TTL, plan.auth_epoch).await;
+            let _ = hold_grok_standby(
+                ws,
+                taken,
+                STANDBY_TTL,
+                STANDBY_PING_INTERVAL,
+                plan.auth_epoch,
+            )
+            .await;
         } else {
             let _ = ws.close(None).await;
         }
@@ -6692,6 +6779,136 @@ mod tests {
             "disconnecting mid-flight must cancel standby preparation before WebSocket auth"
         );
         assert!(slot3.0.lock().unwrap().ready.is_none());
+    }
+
+    #[tokio::test]
+    async fn standby_closes_dead_socket_with_ping_timeout_and_keeps_healthy_socket_alive_until_taken_or_ttl() {
+        assert_eq!(STANDBY_TTL, Duration::from_secs(180));
+        assert_eq!(STANDBY_PING_INTERVAL, Duration::from_secs(30));
+
+        // Use a test-local auth epoch watch so parallel tests calling
+        // `clear_cached_xai_client_secret()` cannot race this standby liveness test.
+        let (auth_tx, auth_rx) = tokio::sync::watch::channel(0u64);
+        let auth_epoch = 0u64;
+
+        // 1. Dead/half-open socket (accepts WS handshake, then never answers pings or sends frames):
+        //    must close cleanly with reason `"ping_timeout"` well before TTL.
+        let dead_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        let release_dead = Arc::new(tokio::sync::Notify::new());
+        let release_dead_srv = Arc::clone(&release_dead);
+        let dead_srv = tokio::spawn(async move {
+            let (tcp, _) = dead_listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            // Deliberately never poll or write so no Pong or server frame ever arrives.
+            release_dead_srv.notified().await;
+        });
+
+        let (dead_ws, _) = tokio_tungstenite::connect_async(format!("ws://{dead_addr}"))
+            .await
+            .unwrap();
+        let (_take_tx, take_rx) = oneshot::channel();
+        let dead_started = Instant::now();
+        let dead_reason = hold_grok_standby_with_auth_watch(
+            dead_ws,
+            take_rx,
+            Duration::from_secs(5),
+            Duration::from_millis(40),
+            auth_epoch,
+            auth_rx.clone(),
+        )
+        .await;
+        assert_eq!(dead_reason, "ping_timeout");
+        assert!(
+            dead_started.elapsed() < Duration::from_secs(2),
+            "dead socket must close on missed pong before 5 s TTL"
+        );
+        release_dead.notify_one();
+        dead_srv.await.unwrap();
+
+        // 2. Healthy socket answering Ping with Pong survives multiple ping intervals until taken.
+        let healthy_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let healthy_addr = healthy_listener.local_addr().unwrap();
+        let pings_seen = Arc::new(AtomicUsize::new(0));
+        let pings_srv = Arc::clone(&pings_seen);
+        let healthy_srv = tokio::spawn(async move {
+            while let Ok((tcp, _)) = healthy_listener.accept().await {
+                let pings = Arc::clone(&pings_srv);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                        return;
+                    };
+                    while let Some(Ok(frame)) = ws.next().await {
+                        match frame {
+                            Message::Ping(_) => {
+                                pings.fetch_add(1, Ordering::SeqCst);
+                                if ws.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let (ws_taken, _) = tokio_tungstenite::connect_async(format!("ws://{healthy_addr}"))
+            .await
+            .unwrap();
+        let (take_tx, take_rx) = oneshot::channel();
+        let hold_task = tokio::spawn(hold_grok_standby_with_auth_watch(
+            ws_taken,
+            take_rx,
+            Duration::from_secs(5),
+            Duration::from_millis(30),
+            auth_epoch,
+            auth_rx.clone(),
+        ));
+        let wait_pings = Instant::now() + Duration::from_secs(2);
+        while pings_seen.load(Ordering::SeqCst) < 3 && Instant::now() < wait_pings {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            pings_seen.load(Ordering::SeqCst) >= 3,
+            "expected healthy standby to exchange >= 3 ping/pongs before take"
+        );
+        let (reply_tx, reply_rx) = oneshot::channel();
+        take_tx.send(reply_tx).unwrap();
+        let mut reclaimed_ws = tokio::time::timeout(Duration::from_secs(1), reply_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hold_task.await.unwrap(), "taken");
+        let _ = reclaimed_ws.close(None).await;
+
+        // 3. Healthy socket answering Ping with Pong survives until TTL and closes with `"ttl"`.
+        let pings_before_ttl = pings_seen.load(Ordering::SeqCst);
+        let (ws_ttl, _) = tokio_tungstenite::connect_async(format!("ws://{healthy_addr}"))
+            .await
+            .unwrap();
+        let (_take_tx2, take_rx2) = oneshot::channel();
+        let ttl_reason = hold_grok_standby_with_auth_watch(
+            ws_ttl,
+            take_rx2,
+            Duration::from_millis(140),
+            Duration::from_millis(30),
+            auth_epoch,
+            auth_rx,
+        )
+        .await;
+        assert_eq!(ttl_reason, "ttl");
+        assert!(
+            pings_seen.load(Ordering::SeqCst) >= pings_before_ttl + 2,
+            "healthy standby should have survived multiple ping/pong cycles until TTL"
+        );
+        drop(auth_tx);
+        healthy_srv.abort();
     }
 
     #[tokio::test]

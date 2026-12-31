@@ -203,7 +203,13 @@ async fn read_bounded_bytes(resp: reqwest::Response) -> Result<Vec<u8>, XaiAuthE
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| XaiAuthError::Transport(e.without_url().to_string()))?
+        .map_err(|e| {
+            if e.is_timeout() {
+                XaiAuthError::Transport("oauth request timed out".into())
+            } else {
+                XaiAuthError::Transport(e.without_url().to_string())
+            }
+        })?
     {
         let remaining = MAX_OAUTH_RESPONSE_BYTES.saturating_sub(out.len());
         if remaining == 0 {
@@ -330,7 +336,13 @@ pub async fn discover_xai_token_endpoint(
         .header(ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|e| XaiAuthError::Transport(e.without_url().to_string()))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                XaiAuthError::Transport("oauth request timed out".into())
+            } else {
+                XaiAuthError::Transport(e.without_url().to_string())
+            }
+        })?;
     let status = resp.status().as_u16();
     let body = read_bounded_bytes(resp).await?;
     if status != 200 {
@@ -382,7 +394,13 @@ pub async fn start_xai_device_code_login(
         .body(form)
         .send()
         .await
-        .map_err(|e| XaiAuthError::Transport(e.without_url().to_string()))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                XaiAuthError::Transport("oauth request timed out".into())
+            } else {
+                XaiAuthError::Transport(e.without_url().to_string())
+            }
+        })?;
 
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());
@@ -506,7 +524,13 @@ pub async fn poll_xai_device_code_once(
         .body(form)
         .send()
         .await
-        .map_err(|e| XaiAuthError::Transport(e.without_url().to_string()))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                XaiAuthError::Transport("oauth request timed out".into())
+            } else {
+                XaiAuthError::Transport(e.without_url().to_string())
+            }
+        })?;
 
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());
@@ -562,7 +586,13 @@ pub async fn refresh_xai_tokens(
         .body(form)
         .send()
         .await
-        .map_err(|e| XaiAuthError::Transport(e.without_url().to_string()))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                XaiAuthError::Transport("oauth request timed out".into())
+            } else {
+                XaiAuthError::Transport(e.without_url().to_string())
+            }
+        })?;
 
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());

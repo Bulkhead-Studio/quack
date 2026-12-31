@@ -1594,6 +1594,10 @@ impl VoiceSession for ModularVoiceSession {
         self.shared.request_timeout.clamp(Duration::from_secs(15), Duration::from_secs(30))
     }
 
+    fn transcribes_after_speech_end(&self) -> bool {
+        true
+    }
+
     async fn interrupt(&self) -> Result<(), String> {
         if let Some(pre) = self.shared.prefetcher.read().ok().and_then(|g| g.clone()) {
             pre.reset();

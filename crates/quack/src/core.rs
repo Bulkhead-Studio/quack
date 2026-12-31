@@ -1285,6 +1285,12 @@ pub struct Core {
     last_playback_active_at: Option<Instant>,
     silent_ack_guard: SilentAckBargeInGuard,
     local_eos_grace: LocalEosIdleGrace,
+    /// Timestamp when the active live voice turn started (for slow-connect wake grace ceiling).
+    wake_voice_started_at: Option<Instant>,
+    /// First observed timestamp when `quack_voice.is_connected()` became `true` for the active turn.
+    wake_voice_connected_at: Option<Instant>,
+    /// Ensures `quack_wake_connect_grace_active` logs at most once per voice turn.
+    wake_connect_grace_logged: bool,
     sunrise_dismissed: bool,
     sunrise_activity_seq: u64,
     sunrise_last_pct: Option<u8>,
@@ -1308,6 +1314,11 @@ const PAUSED_LISTENING_RECOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const THINKING_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// What is left to speak in when a follow-up window ran out during side talk.
 const SIDE_TALK_GRACE: Duration = Duration::from_secs(4);
+/// Post-connect settle window granted to a locally-confirmed slow-connect wake before
+/// `quack_wake_no_speech_retract` can fire.
+const WAKE_CONNECT_GRACE_POST_CONNECT: Duration = Duration::from_secs(2);
+/// Hard upper ceiling on slow-connect wake grace from turn start (even if still disconnected).
+const WAKE_CONNECT_GRACE_CEILING: Duration = Duration::from_secs(8);
 /// Onset grace window before arming offline `"Stop"` during AirPlay/Music/YouTube so AEC3 settles
 /// on speaker startup transients without false-dropping the media session.
 const EXTERNAL_MEDIA_STOP_GRACE: Duration = Duration::from_millis(1_500);
@@ -1457,6 +1468,9 @@ impl Core {
             last_playback_active_at: None,
             silent_ack_guard: SilentAckBargeInGuard::default(),
             local_eos_grace: LocalEosIdleGrace::default(),
+            wake_voice_started_at: None,
+            wake_voice_connected_at: None,
+            wake_connect_grace_logged: false,
             sunrise_dismissed: false,
             sunrise_activity_seq: 0,
             sunrise_last_pct: None,
@@ -2002,6 +2016,7 @@ impl Core {
                         return;
                     }
                     let done_handle = self.quack_voice.take();
+                    self.clear_wake_connect_grace();
                     self.emit_wake_feedback_for_session(
                         done_handle.as_ref(),
                         false,
@@ -2438,12 +2453,75 @@ impl Core {
         }
     }
 
+    fn clear_wake_connect_grace(&mut self) {
+        self.wake_voice_started_at = None;
+        self.wake_voice_connected_at = None;
+        self.wake_connect_grace_logged = false;
+    }
+
+    fn begin_wake_connect_grace(&mut self, now: Instant) {
+        self.wake_voice_started_at = Some(now);
+        self.wake_voice_connected_at = None;
+        self.wake_connect_grace_logged = false;
+    }
+
+    fn observe_wake_voice_connected(&mut self, now: Instant) {
+        if self.wake_voice_connected_at.is_none()
+            && self
+                .quack_voice
+                .as_ref()
+                .is_some_and(crate::quack_bridge::LiveVoiceTurnHandle::is_connected)
+        {
+            self.wake_voice_connected_at = Some(now);
+        }
+    }
+
+    /// Defers `quack_wake_no_speech_retract` during a slow initial voice connection ONLY while:
+    /// 1. Local neural VAD confirmed sustained speech (`>= 120 ms`),
+    /// 2. The transport is still connecting or connected `< 2 s` ago, and
+    /// 3. Less than `8 s` has elapsed since the turn started.
+    fn should_defer_wake_connect_grace(&mut self, now: Instant) -> bool {
+        if !self.duplex.is_wake_no_speech_expired(now) {
+            return false;
+        }
+        let Some(handle) = self.quack_voice.as_ref() else {
+            return false;
+        };
+        if !self.listening_gate.is_locally_confirmed() {
+            return false;
+        }
+        let Some(started_at) = self.wake_voice_started_at else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(started_at);
+        if elapsed >= WAKE_CONNECT_GRACE_CEILING {
+            return false;
+        }
+        let within_connect_window = !handle.is_connected()
+            || self.wake_voice_connected_at.is_some_and(|connected_at| {
+                now.saturating_duration_since(connected_at) < WAKE_CONNECT_GRACE_POST_CONNECT
+            });
+        if !within_connect_window {
+            return false;
+        }
+        if !self.wake_connect_grace_logged {
+            self.wake_connect_grace_logged = true;
+            log::info!(
+                event = "quack_wake_connect_grace_active",
+                elapsed_ms = elapsed.as_millis() as u64;
+                "Deferring wake no-speech retract while slow voice connection settles"
+            );
+        }
+        true
+    }
+
     /// Back to waiting for the wake word.
     fn go_idle(&mut self) {
         self.mic_pause_started_at = None;
         self.thinking_started_at = None;
         self.silent_ack_guard.clear();
         self.local_eos_grace.clear();
+        self.clear_wake_connect_grace();
         self.wedged_resume_retried = false;
         self.pcm24k_dropout_retried = false;
         self.wedged_retry_audio.clear();
@@ -2494,10 +2572,12 @@ impl Core {
             Ok(handle) => {
                 handle.enable_silent_ack_local_vad_gate();
                 let replayed = handle.push_recovery_replay(&replay);
+                let started_at = Instant::now();
                 self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
                 self.quack_voice = Some(handle);
+                self.begin_wake_connect_grace(started_at);
                 self.mic_pause_started_at = None;
-                self.duplex.start_listening_for(Instant::now(), false);
+                self.duplex.start_listening_for(started_at, false);
                 self.reset_vad_for_listening();
                 self.listening_gate.reset();
                 if replayed > 0 {
@@ -3075,6 +3155,7 @@ impl Core {
             self.quack.mark_ui_dirty();
         }
         if let Some(prev) = self.quack_voice.take() {
+            self.clear_wake_connect_grace();
             prev.cancel(&self.quack);
         }
         let wake_chime_played = self.maybe_play_wake_chime(trigger, "start");
@@ -3091,13 +3172,15 @@ impl Core {
                     handle.record_voice_cue(VoiceCue::Wake);
                 }
                 handle.enable_silent_ack_local_vad_gate();
+                let started_at = Instant::now();
                 self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
                 self.quack_voice = Some(handle);
+                self.begin_wake_connect_grace(started_at);
                 self.mic_pause_started_at = None;
                 self.silent_ack_guard.clear();
                 self.local_eos_grace.clear();
                 self.duplex
-                    .start_listening_for(Instant::now(), trigger == VoiceTrigger::Wake);
+                    .start_listening_for(started_at, trigger == VoiceTrigger::Wake);
                 self.reset_vad_for_listening();
                 self.listening_gate.reset();
                 self.clear_followup_preroll();
@@ -3504,7 +3587,10 @@ impl Core {
                     // User spoke the wake word while already in Listening/follow-up state:
                     // unpause mic, refresh dead-air/idle deadline, reset silence gate, and
                     // acknowledge quietly without dropping the warm WebSocket session.
-                    self.duplex.start_listening_for(Instant::now(), true);
+                    let rewake_at = Instant::now();
+                    self.begin_wake_connect_grace(rewake_at);
+                    self.observe_wake_voice_connected(rewake_at);
+                    self.duplex.start_listening_for(rewake_at, true);
                     self.reset_vad_for_listening();
                     self.listening_gate.reset();
                     self.clear_followup_preroll();
@@ -3808,6 +3894,7 @@ impl Core {
                 }
             }
         } else if self.phase == Phase::Listening {
+            self.observe_wake_voice_connected(now);
             if wake_preroll {
                 // Buffer trailing wake audio inside `ListeningAudioGate` until real post-wake
                 // speech opens the gate — never transmit `"Quack"` tail followed by digital zeros
@@ -4472,6 +4559,7 @@ impl Core {
         now: Instant,
     ) {
         if let Some(handle) = self.quack_voice.take() {
+            self.clear_wake_connect_grace();
             self.emit_wake_feedback_for_session(Some(&handle), dead_air_retract, false, false, now);
             handle.finish_idle_with_speech_seen(&self.quack, speech_seen);
         } else if dead_air_retract {
@@ -4509,6 +4597,7 @@ impl Core {
         self.clear_followup_preroll();
         self.sync_mic_guards();
         if let Some(handle) = self.quack_voice.take() {
+            self.clear_wake_connect_grace();
             self.emit_wake_feedback_for_session(
                 Some(&handle),
                 false,
@@ -5394,6 +5483,7 @@ impl Core {
         if self.phase == Phase::Listening && self.quack.game_audio_active() {
             self.duplex.on_game_audio(now);
         }
+        self.observe_wake_voice_connected(now);
         if self.phase == Phase::Listening
             && self.duplex.is_listen_expired(now)
             && !self.local_eos_grace.should_defer_expiry(
@@ -5404,6 +5494,7 @@ impl Core {
                 self.listening_gate.is_locally_confirmed(),
                 self.duplex.is_media_origin_followup(),
             )
+            && !self.should_defer_wake_connect_grace(now)
         {
             let mut dead_air_retract = false;
             let speech_seen_without_reply = if self.duplex.is_wake_no_speech_expired(now) {
@@ -11934,7 +12025,7 @@ mod tests {
 
     #[cfg(feature = "qa")]
     #[test]
-    fn completed_turn_session_emits_confirmed_even_on_explicit_false_wake() {
+    fn completed_turn_session_ignores_stale_false_wake_and_confirms_on_stop() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
@@ -11969,57 +12060,69 @@ mod tests {
             core_tx,
         );
 
-        // 1. Multi-turn session with >= 1 completed confirmed turn: even an explicit FalseWake
-        //    event must emit Confirmed and NEVER RejectedFalseWake.
-        let voice_done = Arc::new(crate::quack_qa::ScriptedVoice::default());
-        voice_done.push(quack_agent::voice::VoiceEvent::SessionReady);
-        voice_done.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
-            "What time is it?".into(),
-        )));
-        voice_done.push(quack_agent::voice::VoiceEvent::OutputTranscript(
-            "It is noon.".into(),
-        ));
-        voice_done.push(quack_agent::voice::VoiceEvent::TurnComplete);
-        quack.inject_qa_voice(voice_done);
-        core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
-            id: "hey_quack".into(),
-            phrase: "Hey Quack".into(),
-            score: 1.50,
-            threshold: 0.543,
-            language_hint: None,
-            engine: wakeword::WakeEngineKind::WhisperWake,
-            at_samples: 0,
-            at: Duration::ZERO,
-        }));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline
-            && !core
-                .quack_voice
-                .as_ref()
-                .is_some_and(|h| h.completed_confirmed_turns() > 0)
-        {
-            while let Ok(ev) = core_rx.try_recv() {
-                core.handle(ev);
+        let run_confirmed_turn = |core: &mut Core, quack: &Arc<crate::quack_bridge::QuackApplianceController>| {
+            while core_rx.try_recv().is_ok() {}
+            let voice_done = Arc::new(crate::quack_qa::ScriptedVoice::default());
+            voice_done.push(quack_agent::voice::VoiceEvent::SessionReady);
+            voice_done.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
+                "What time is it?".into(),
+            )));
+            voice_done.push(quack_agent::voice::VoiceEvent::OutputTranscript(
+                "It is noon.".into(),
+            ));
+            voice_done.push(quack_agent::voice::VoiceEvent::TurnComplete);
+            quack.inject_qa_voice(voice_done);
+            core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                score: 1.50,
+                threshold: 0.543,
+                language_hint: None,
+                engine: wakeword::WakeEngineKind::WhisperWake,
+                at_samples: 0,
+                at: Duration::ZERO,
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline
+                && !core
+                    .quack_voice
+                    .as_ref()
+                    .is_some_and(|h| h.completed_confirmed_turns() > 0)
+            {
+                while let Ok(ev) = core_rx.try_recv() {
+                    core.handle(ev);
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            core.quack_voice
-                .as_ref()
-                .is_some_and(|h| h.completed_confirmed_turns() > 0),
-            "session must record >= 1 completed confirmed turn"
-        );
+            assert!(
+                core.quack_voice
+                    .as_ref()
+                    .is_some_and(|h| h.completed_confirmed_turns() > 0),
+                "session must record >= 1 completed confirmed turn"
+            );
+        };
+
+        // 1. Multi-turn session with >= 1 completed confirmed turn: a stale FalseWake tap must
+        //    emit neither Confirmed nor RejectedFalseWake.
+        run_confirmed_turn(&mut core, &quack);
         core.handle(CoreEvent::Ui(UiEvent::FalseWake));
-        let fb_after_confirmed = mic.take_wake_feedback();
+        assert!(
+            mic.take_wake_feedback().is_empty(),
+            "stale FalseWake tap after completed_turns > 0 must emit neither Confirmed nor RejectedFalseWake"
+        );
+
+        // 2. Multi-turn session with >= 1 completed confirmed turn: normal Stop emits Confirmed.
+        run_confirmed_turn(&mut core, &quack);
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
         assert_eq!(
-            fb_after_confirmed,
+            mic.take_wake_feedback(),
             vec![wakeword::WakeFeedback::Confirmed {
                 phrase_id: "hey_quack".into()
             }],
-            "completed_turns > 0 must always emit Confirmed even when explicit_false_wake is set"
+            "completed_turns > 0 must emit Confirmed on normal Stop"
         );
 
-        // 2. Zero completed turns + explicit FalseWake must still emit RejectedFalseWake.
+        // 3. Zero completed turns + explicit FalseWake must still emit RejectedFalseWake.
         while core_rx.try_recv().is_ok() {}
         let voice_fp = Arc::new(crate::quack_qa::ScriptedVoice::default());
         voice_fp.push(quack_agent::voice::VoiceEvent::SessionReady);
@@ -13570,5 +13673,186 @@ mod tests {
             "quiet nearby display with real measured RMS/SNR must win over noisy distant peer"
         );
         peer_handle.shutdown();
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn slow_connect_wake_grace_respects_silence_confirmation_post_connect_window_and_8s_ceiling() {
+        let wait_connected = |core: &Core| {
+            let dl = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < dl {
+                if core
+                    .quack_voice
+                    .as_ref()
+                    .is_some_and(crate::quack_bridge::LiveVoiceTurnHandle::is_connected)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                core.quack_voice
+                    .as_ref()
+                    .is_some_and(crate::quack_bridge::LiveVoiceTurnHandle::is_connected),
+                "scripted QA voice session should finish initial connect"
+            );
+        };
+
+        // 1. Silent false wake MUST still retract at exact 4.5 s even if !is_connected().
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            wait_connected(&core);
+            core.quack_voice
+                .as_ref()
+                .unwrap()
+                .set_connected_for_test(false);
+            core.wake_voice_connected_at = None;
+            let t0 = core.wake_voice_started_at.unwrap();
+            assert!(!core.listening_gate.is_locally_confirmed());
+            assert!(!core.duplex.is_wake_no_speech_expired(t0 + Duration::from_millis(4_499)));
+            assert!(core.duplex.is_wake_no_speech_expired(t0 + Duration::from_millis(4_500)));
+
+            core.tick_at(t0 + Duration::from_millis(4_499));
+            assert_eq!(core.phase, Phase::Listening);
+            core.tick_at(t0 + Duration::from_millis(4_500));
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "silent false wake must retract at exact 4.5 s even while disconnected"
+            );
+            assert!(core.quack_voice.is_none());
+            assert!(!core.wake_connect_grace_logged);
+        }
+
+        // 1b. Unconfirmed speech (`mark_speech_seen(false)` -> !is_locally_confirmed()) also retracts at 4.5 s.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            wait_connected(&core);
+            core.quack_voice
+                .as_ref()
+                .unwrap()
+                .set_connected_for_test(false);
+            core.wake_voice_connected_at = None;
+            let t0 = core.wake_voice_started_at.unwrap();
+            let _ = core.listening_gate.mark_speech_seen(false);
+            assert!(!core.listening_gate.is_locally_confirmed());
+
+            core.tick_at(t0 + Duration::from_millis(4_500));
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "unconfirmed (< 120 ms) speech must not engage slow-connect wake grace"
+            );
+        }
+
+        // 2. Locally-confirmed (>= 120 ms) slow-connect wake survives past 4.5 s while
+        //    disconnected and stays alive up to 2 s post-connect (within 8 s).
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            wait_connected(&core);
+            core.quack_voice
+                .as_ref()
+                .unwrap()
+                .set_connected_for_test(false);
+            core.wake_voice_connected_at = None;
+            let t0 = core.wake_voice_started_at.unwrap();
+            let _ = core.listening_gate.mark_speech_seen(true);
+            assert!(core.listening_gate.is_locally_confirmed());
+
+            core.tick_at(t0 + Duration::from_millis(4_500));
+            assert_eq!(
+                core.phase,
+                Phase::Listening,
+                "locally-confirmed slow-connect wake must survive past 4.5 s"
+            );
+            assert!(core.wake_connect_grace_logged);
+            assert_eq!(core.wake_voice_connected_at, None);
+
+            core.tick_at(t0 + Duration::from_millis(5_200));
+            assert_eq!(core.phase, Phase::Listening);
+            assert_eq!(core.wake_voice_connected_at, None);
+
+            // Transport finishes connecting at t0 + 5.5 s -> stays alive for < 2 s (until 7.5 s).
+            core.quack_voice
+                .as_ref()
+                .unwrap()
+                .set_connected_for_test(true);
+            core.tick_at(t0 + Duration::from_millis(5_500));
+            assert_eq!(core.phase, Phase::Listening);
+            assert_eq!(
+                core.wake_voice_connected_at,
+                Some(t0 + Duration::from_millis(5_500))
+            );
+
+            core.tick_at(t0 + Duration::from_millis(7_499));
+            assert_eq!(
+                core.phase,
+                Phase::Listening,
+                "must remain alive while < 2 s post-connect and < 8 s total"
+            );
+
+            core.tick_at(t0 + Duration::from_millis(7_500));
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "must retract once 2 s post-connect window expires"
+            );
+            assert!(core.quack_voice.is_none());
+            assert_eq!(core.wake_voice_started_at, None);
+            assert_eq!(core.wake_voice_connected_at, None);
+        }
+
+        // 3. Hard 8 s ceiling retracts at 8.0 s even if locally confirmed and still disconnected
+        //    (and even if connected at 7.0 s where 7 + 2 = 9 s would exceed 8 s).
+        for connect_at_7s in [false, true] {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            wait_connected(&core);
+            core.quack_voice
+                .as_ref()
+                .unwrap()
+                .set_connected_for_test(false);
+            core.wake_voice_connected_at = None;
+            let t0 = core.wake_voice_started_at.unwrap();
+            let _ = core.listening_gate.mark_speech_seen(true);
+
+            core.tick_at(t0 + Duration::from_millis(4_500));
+            assert_eq!(core.phase, Phase::Listening);
+            if connect_at_7s {
+                core.quack_voice
+                    .as_ref()
+                    .unwrap()
+                    .set_connected_for_test(true);
+                core.tick_at(t0 + Duration::from_millis(7_000));
+                assert_eq!(core.phase, Phase::Listening);
+            }
+            core.tick_at(t0 + Duration::from_millis(7_999));
+            assert_eq!(core.phase, Phase::Listening);
+            core.tick_at(t0 + Duration::from_millis(8_000));
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "hard 8 s ceiling must retract (connect_at_7s={connect_at_7s})"
+            );
+            assert!(core.quack_voice.is_none());
+        }
+
+        // 4. Fast-connect turn (connected at 200 ms) retracts promptly at 4.5 s without extra grace.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            wait_connected(&core);
+            let t0 = core.wake_voice_started_at.unwrap();
+            core.tick_at(t0 + Duration::from_millis(200));
+            assert_eq!(
+                core.wake_voice_connected_at,
+                Some(t0 + Duration::from_millis(200))
+            );
+            let _ = core.listening_gate.mark_speech_seen(true);
+            core.tick_at(t0 + Duration::from_millis(4_500));
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "fast-connect turn past 2 s post-connect must retract promptly at 4.5 s"
+            );
+        }
     }
 }

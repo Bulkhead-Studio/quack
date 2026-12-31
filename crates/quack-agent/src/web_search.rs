@@ -674,11 +674,11 @@ impl XaiGroundedSearchProvider {
                     return Ok((tokens.access_token, true));
                 }
                 Ok(_) => {}
-                Err(_) => {
+                Err(err) => {
                     if let Some(api_key) = self.resolve_static_key() {
                         return Ok((api_key, false));
                     }
-                    return Err("xai oauth token resolution failed [REDACTED]".to_string());
+                    return Err(format_xai_auth_error(&err));
                 }
             }
         }
@@ -776,11 +776,12 @@ impl WebSearchProvider for XaiGroundedSearchProvider {
         }
         let clean_model = self.resolve_model()?;
         let endpoint = format!("{}/responses", self.base_url);
-        let body = json!({
+        let mut body = json!({
             "model": clean_model,
             "instructions": build_search_system_instruction(lang),
             "input": [{ "role": "user", "content": clean_query }],
             "tools": [{ "type": "web_search" }],
+            "tool_choice": "required",
         });
 
         let mut resp = self.send_once(&endpoint, &token, &body).await?;
@@ -793,13 +794,19 @@ impl WebSearchProvider for XaiGroundedSearchProvider {
                 self.on_rotated_broadcast.clone(),
             )
             .await
-            .map_err(|_| "xai oauth refresh failed [REDACTED]".to_string())?;
+            .map_err(|err| format_xai_auth_error(&err))?;
             token = refreshed.access_token;
             if token.trim().is_empty() {
                 return Err("xai oauth refresh returned an empty token".to_string());
             }
             if self.cooling_down(&Self::credential_cooldown_id(&token)) {
                 return Err(SEARCH_DEPLETED.into());
+            }
+            resp = self.send_once(&endpoint, &token, &body).await?;
+        }
+        if resp.status().as_u16() == 400 {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("tool_choice");
             }
             resp = self.send_once(&endpoint, &token, &body).await?;
         }
@@ -850,6 +857,9 @@ pub struct CodexGroundedSearchProvider {
     client: reqwest::Client,
     api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
     exhausted: Mutex<HashMap<String, Instant>>,
+    relogin_cooldown: Mutex<HashMap<String, Instant>>,
+    #[cfg(test)]
+    issuer_override: Option<String>,
 }
 
 impl fmt::Debug for CodexGroundedSearchProvider {
@@ -893,12 +903,32 @@ impl CodexGroundedSearchProvider {
             client,
             api_usage: None,
             exhausted: Mutex::new(HashMap::new()),
+            relogin_cooldown: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            issuer_override: None,
         })
     }
 
     pub fn with_access_token(mut self, token: impl Into<String>) -> Self {
         self.token_override = Some(token.into());
         self
+    }
+
+    #[cfg(test)]
+    fn with_issuer_override(mut self, issuer: impl Into<String>) -> Self {
+        self.issuer_override = Some(issuer.into());
+        self
+    }
+
+    fn issuer_override_str(&self) -> Option<&str> {
+        #[cfg(test)]
+        {
+            self.issuer_override.as_deref()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
     }
 
     pub fn with_api_usage(mut self, api_usage: Arc<crate::api_usage::ApiUsageStore>) -> Self {
@@ -939,6 +969,70 @@ impl CodexGroundedSearchProvider {
         guard.insert(cred_id, now + SEARCH_RECHECK_AFTER);
     }
 
+    fn relogin_cooling_down(&self, cred_id: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self.relogin_cooldown.lock().unwrap();
+        guard.retain(|_, until| now < *until);
+        guard.contains_key(cred_id)
+    }
+
+    fn mark_relogin_required(&self, cred_id: String) {
+        let now = Instant::now();
+        let mut guard = self.relogin_cooldown.lock().unwrap();
+        guard.retain(|_, until| now < *until);
+        let already_cooling = guard.contains_key(&cred_id);
+        if guard.len() >= MAX_EXHAUSTED_ENTRIES
+            && !already_cooling
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+        guard.insert(cred_id, now + SEARCH_RECHECK_AFTER);
+        drop(guard);
+        if !already_cooling {
+            log::warn!(
+                event = "web_search_auth_relogin_required",
+                provider = "openai_codex",
+                retry_after_secs = SEARCH_RECHECK_AFTER.as_secs();
+                "Paused grounded search after OAuth relogin-required response"
+            );
+        }
+    }
+
+    fn classify_and_record_codex_auth_error(
+        &self,
+        err: crate::codex_auth::CodexAuthError,
+        pre_refresh_id: &str,
+    ) -> String {
+        match err {
+            crate::codex_auth::CodexAuthError::ReloginRequired(_) => {
+                self.mark_relogin_required(pre_refresh_id.to_string());
+                "codex oauth relogin required [REDACTED]".to_string()
+            }
+            crate::codex_auth::CodexAuthError::RateLimited { .. } => {
+                "codex oauth rate limited: HTTP 429 [REDACTED]".to_string()
+            }
+            crate::codex_auth::CodexAuthError::Http { status, .. } => {
+                format!("codex oauth refresh failed: HTTP {status} [REDACTED]")
+            }
+            crate::codex_auth::CodexAuthError::Transport(msg) => {
+                if msg.to_ascii_lowercase().contains("timed out") {
+                    "codex oauth refresh timed out [REDACTED]".to_string()
+                } else {
+                    "codex oauth transport failed [REDACTED]".to_string()
+                }
+            }
+            crate::codex_auth::CodexAuthError::OwnerUnavailable(_)
+            | crate::codex_auth::CodexAuthError::Missing
+            | crate::codex_auth::CodexAuthError::Storage(_) => {
+                "codex oauth refresh failed [REDACTED]".to_string()
+            }
+        }
+    }
+
     fn credential_cooldown_id(token: &str) -> String {
         crate::security::sha256_hex(token.as_bytes())
     }
@@ -951,17 +1045,21 @@ impl CodexGroundedSearchProvider {
             }
             return Err("codex web search token override is invalid".to_string());
         }
-        if !crate::codex_auth::has_codex_credentials(&self.data_dir) {
+        let Some(stored) = crate::codex_auth::load_codex_tokens_readonly(&self.data_dir) else {
             return Err("codex web search is not configured".to_string());
+        };
+        let pre_refresh_id = Self::credential_cooldown_id(&stored.access_token);
+        if self.relogin_cooling_down(&pre_refresh_id) {
+            return Err("codex oauth relogin required [REDACTED]".to_string());
         }
         let tokens = crate::codex_auth::resolve_codex_access_token_with_flock(
             &self.data_dir,
-            None,
+            self.issuer_override_str(),
             self.broker_from_owner.clone(),
             self.on_rotated_broadcast.clone(),
         )
         .await
-        .map_err(|_| "codex oauth token resolution failed [REDACTED]".to_string())?;
+        .map_err(|err| self.classify_and_record_codex_auth_error(err, &pre_refresh_id))?;
         if tokens.access_token.trim().is_empty() {
             return Err("codex oauth token is empty".to_string());
         }
@@ -1020,13 +1118,11 @@ impl WebSearchProvider for CodexGroundedSearchProvider {
                 && !trimmed.chars().any(char::is_control)
                 && !self.cooling_down(&Self::credential_cooldown_id(trimmed));
         }
-        if !crate::codex_auth::has_codex_credentials(&self.data_dir) {
+        let Some(tokens) = crate::codex_auth::load_codex_tokens_readonly(&self.data_dir) else {
             return false;
-        }
-        let cooled = crate::codex_auth::load_codex_tokens_readonly(&self.data_dir)
-            .map(|t| Self::credential_cooldown_id(&t.access_token))
-            .is_some_and(|id| self.cooling_down(&id));
-        !cooled
+        };
+        let cred_id = Self::credential_cooldown_id(&tokens.access_token);
+        !self.cooling_down(&cred_id) && !self.relogin_cooling_down(&cred_id)
     }
 
     fn is_depleted_cooldown(&self) -> bool {
@@ -1039,10 +1135,9 @@ impl WebSearchProvider for CodexGroundedSearchProvider {
                 && !trimmed.chars().any(char::is_control)
                 && self.cooling_down(&Self::credential_cooldown_id(trimmed));
         }
-        crate::codex_auth::has_codex_credentials(&self.data_dir)
-            && crate::codex_auth::load_codex_tokens_readonly(&self.data_dir)
-                .map(|t| Self::credential_cooldown_id(&t.access_token))
-                .is_some_and(|id| self.cooling_down(&id))
+        crate::codex_auth::load_codex_tokens_readonly(&self.data_dir)
+            .map(|t| Self::credential_cooldown_id(&t.access_token))
+            .is_some_and(|id| self.cooling_down(&id))
     }
 
     async fn search(&self, query: &str, lang: Option<&str>) -> Result<WebSearchResult, String> {
@@ -1067,6 +1162,7 @@ impl WebSearchProvider for CodexGroundedSearchProvider {
                 "content": [{ "type": "input_text", "text": clean_query }]
             }],
             "tools": [{ "type": "web_search" }],
+            "reasoning": { "effort": "low" },
             "store": false,
             "stream": true,
         });
@@ -1075,15 +1171,16 @@ impl WebSearchProvider for CodexGroundedSearchProvider {
             .send_once(&endpoint, &token, account_id.as_deref(), &body)
             .await?;
         if resp.status().as_u16() == 401 && is_oauth {
+            let pre_refresh_id = Self::credential_cooldown_id(&token);
             let refreshed = crate::codex_auth::resolve_codex_access_token_after_unauthorized(
                 &self.data_dir,
-                None,
+                self.issuer_override_str(),
                 &token,
                 self.broker_from_owner.clone(),
                 self.on_rotated_broadcast.clone(),
             )
             .await
-            .map_err(|_| "codex oauth refresh failed [REDACTED]".to_string())?;
+            .map_err(|err| self.classify_and_record_codex_auth_error(err, &pre_refresh_id))?;
             token = refreshed.access_token;
             account_id = refreshed.account_id;
             if token.trim().is_empty() {
@@ -1249,7 +1346,11 @@ impl WebSearchProvider for FallbackWebSearchProvider {
                             "Starting a grounded web search provider alongside a slow one"
                         );
                     }
-                    running.push(async move { (*name, provider.search(trimmed, lang).await) });
+                    let started_at = Instant::now();
+                    running.push(async move {
+                        let outcome = provider.search(trimmed, lang).await;
+                        (*name, started_at.elapsed().as_millis() as u64, outcome)
+                    });
                     hedge
                         .as_mut()
                         .reset(tokio::time::Instant::now() + self.hedge_after);
@@ -1260,7 +1361,7 @@ impl WebSearchProvider for FallbackWebSearchProvider {
             }
             tokio::select! {
                 biased;
-                Some((name, outcome)) = running.next() => match outcome {
+                Some((name, elapsed_ms, outcome)) = running.next() => match outcome {
                     Ok(result) => {
                         log::info!(
                             event = "web_search_completed",
@@ -1273,6 +1374,7 @@ impl WebSearchProvider for FallbackWebSearchProvider {
                     }
                     Err(err) => {
                         let is_depleted = err == SEARCH_DEPLETED;
+                        let tel = classify_web_search_error(&err);
                         if is_depleted {
                             depleted_count += 1;
                         } else {
@@ -1281,7 +1383,10 @@ impl WebSearchProvider for FallbackWebSearchProvider {
                         log::warn!(
                             event = "web_search_provider_fallback",
                             provider = name,
-                            depleted = is_depleted;
+                            depleted = is_depleted,
+                            reason = tel.reason,
+                            http_status = tel.http_status,
+                            elapsed_ms = elapsed_ms;
                             "Grounded web search provider failed; trying next configured provider"
                         );
                         last_err = Some(err);
@@ -1313,6 +1418,135 @@ impl WebSearchProvider for FallbackWebSearchProvider {
         Err(last_non_depleted_err
             .or(last_err)
             .unwrap_or_else(|| "web search failed".to_string()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WebSearchErrorTelemetry {
+    reason: &'static str,
+    http_status: u16,
+}
+
+fn format_xai_auth_error(err: &crate::xai_auth::XaiAuthError) -> String {
+    match err {
+        crate::xai_auth::XaiAuthError::ReloginRequired(_) => {
+            "xai oauth relogin required [REDACTED]".to_string()
+        }
+        crate::xai_auth::XaiAuthError::TierDenied(_) => {
+            "xai oauth tier denied: HTTP 403 [REDACTED]".to_string()
+        }
+        crate::xai_auth::XaiAuthError::RateLimited { .. } => {
+            "xai oauth rate limited: HTTP 429 [REDACTED]".to_string()
+        }
+        crate::xai_auth::XaiAuthError::Http { status, .. } => {
+            format!("xai oauth refresh failed: HTTP {status} [REDACTED]")
+        }
+        crate::xai_auth::XaiAuthError::Transport(msg) => {
+            if msg.to_ascii_lowercase().contains("timed out") {
+                "xai oauth refresh timed out [REDACTED]".to_string()
+            } else {
+                "xai oauth transport failed [REDACTED]".to_string()
+            }
+        }
+        crate::xai_auth::XaiAuthError::Missing
+        | crate::xai_auth::XaiAuthError::OwnerUnavailable(_)
+        | crate::xai_auth::XaiAuthError::Storage(_) => {
+            "xai oauth refresh failed [REDACTED]".to_string()
+        }
+    }
+}
+
+fn extract_http_status(err: &str) -> u16 {
+    let bytes = err.as_bytes();
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        if bytes[i..i + 5].eq_ignore_ascii_case(b"http ")
+            && bytes[i + 5].is_ascii_digit()
+            && bytes[i + 6].is_ascii_digit()
+            && bytes[i + 7].is_ascii_digit()
+            && bytes.get(i + 8).is_none_or(|next| !next.is_ascii_digit())
+            && let Ok(code_str) = std::str::from_utf8(&bytes[i + 5..i + 8])
+            && let Ok(code) = code_str.parse::<u16>()
+            && (100..=599).contains(&code)
+        {
+            return code;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn classify_web_search_error(err: &str) -> WebSearchErrorTelemetry {
+    if err == SEARCH_DEPLETED {
+        return WebSearchErrorTelemetry {
+            reason: "depleted_402",
+            http_status: 402,
+        };
+    }
+    if err == SEARCH_OUT_OF_TIME {
+        return WebSearchErrorTelemetry {
+            reason: "budget_exhausted",
+            http_status: 0,
+        };
+    }
+    let http_status = extract_http_status(err);
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("relogin required") {
+        return WebSearchErrorTelemetry {
+            reason: "auth_relogin",
+            http_status,
+        };
+    }
+    if http_status != 0 {
+        let reason = match http_status {
+            402 => "depleted_402",
+            401 | 403 => "auth_forbidden",
+            429 => "rate_limited_429",
+            400..=499 => "http_4xx",
+            500..=599 => "http_5xx",
+            _ => "other",
+        };
+        return WebSearchErrorTelemetry {
+            reason,
+            http_status,
+        };
+    }
+    let reason = if lower.contains("oauth") {
+        if lower.contains("timed out") || lower.contains("timeout") {
+            "timeout"
+        } else if lower.contains("transport") {
+            "transport"
+        } else {
+            "auth_refresh"
+        }
+    } else if lower.contains("ungrounded") {
+        "ungrounded"
+    } else if lower.contains("incomplete")
+        || lower.contains("truncated before completion")
+        || lower.contains("ended with status")
+    {
+        "incomplete"
+    } else if lower.contains("empty answer") || lower.contains("no candidates") {
+        "empty"
+    } else if lower.contains("json parse")
+        || lower.contains("malformed sse")
+        || lower.contains("not valid utf-8")
+        || lower.contains("missing response object")
+    {
+        "parse"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else if lower.contains("request failed")
+        || lower.contains("read failed")
+        || lower.contains("transport")
+    {
+        "transport"
+    } else {
+        "other"
+    };
+    WebSearchErrorTelemetry {
+        reason,
+        http_status: 0,
     }
 }
 
@@ -3256,5 +3490,681 @@ mod tests {
             ],
         );
         assert_eq!(depleted.search("q", None).await.unwrap_err(), SEARCH_DEPLETED);
+    }
+
+    #[tokio::test]
+    async fn xai_and_codex_request_bodies_match_spec_and_xai_400_retries_once_without_tool_choice() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. xAI sends `"tool_choice": "required"`; HTTP 400 triggers exactly ONE resend
+        //    without `"tool_choice"` and succeeds on the 2nd request.
+        let xai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let xai_addr = xai_listener.local_addr().unwrap();
+        let xai_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let xai_reqs_srv = Arc::clone(&xai_reqs);
+        let xai_srv = tokio::spawn(async move {
+            for attempt in 0..2usize {
+                let (mut stream, _) = xai_listener.accept().await.unwrap();
+                let (req_line, _headers, body) = read_http_request(&mut stream).await;
+                assert_eq!(req_line, "POST /responses HTTP/1.1");
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                xai_reqs_srv.lock().unwrap().push(parsed);
+                let reply = if attempt == 0 {
+                    let b = r#"{"error":"tool_choice required unsupported"}"#;
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        b
+                    )
+                } else {
+                    let b = json!({
+                        "model": "grok-4-1-fast-non-reasoning",
+                        "output": [
+                            { "type": "web_search_call", "status": "completed" },
+                            {
+                                "type": "message",
+                                "content": [{
+                                    "type": "output_text",
+                                    "text": "Recovered without tool_choice.",
+                                    "annotations": [{
+                                        "type": "url_citation",
+                                        "title": "Example",
+                                        "url": "https://example.org/recovered"
+                                    }]
+                                }]
+                            }
+                        ]
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        b
+                    )
+                };
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), xai_listener.accept())
+                    .await
+                    .is_err(),
+                "xAI must not send a 3rd request after succeeding on the 2nd"
+            );
+        });
+
+        let xai = XaiGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{xai_addr}")),
+            true,
+            dir.path(),
+        )
+        .unwrap()
+        .with_api_key("fixture-xai-400");
+        let res = xai
+            .search("What is the weather in Rome?", Some("en"))
+            .await
+            .unwrap();
+        xai_srv.await.unwrap();
+        assert_eq!(res.answer, "Recovered without tool_choice.");
+
+        let seen = xai_reqs.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["tool_choice"], json!("required"));
+        assert_eq!(seen[0]["tools"], json!([{ "type": "web_search" }]));
+        assert_eq!(seen[0]["model"], json!(DEFAULT_XAI_WEB_SEARCH_MODEL));
+        assert!(
+            seen[1].get("tool_choice").is_none(),
+            "2nd xAI request after HTTP 400 must omit tool_choice: {}",
+            seen[1]
+        );
+        assert_eq!(seen[1]["tools"], json!([{ "type": "web_search" }]));
+
+        // 2. xAI double HTTP 400 stops after exactly 1 resend (2 requests total),
+        //    and ungrounded 200 answers NEVER retry (1 request total).
+        let xai_400_twice = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let xai_400_addr = xai_400_twice.local_addr().unwrap();
+        let xai_400_hits = Arc::new(AtomicUsize::new(0));
+        let xai_400_hits_srv = Arc::clone(&xai_400_hits);
+        let xai_400_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = xai_400_twice.accept().await.unwrap();
+                let _ = read_http_request(&mut stream).await;
+                xai_400_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let b = r#"{"error":"bad request"}"#;
+                let reply = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b.len(),
+                    b
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), xai_400_twice.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let xai2 = XaiGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{xai_400_addr}")),
+            true,
+            dir.path(),
+        )
+        .unwrap()
+        .with_api_key("fixture-xai-400-twice");
+        let err = xai2.search("q", Some("en")).await.unwrap_err();
+        xai_400_srv.await.unwrap();
+        assert!(err.contains("HTTP 400"), "unexpected error: {err}");
+        assert_eq!(xai_400_hits.load(Ordering::SeqCst), 2);
+
+        let xai_ungrounded = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let xai_ug_addr = xai_ungrounded.local_addr().unwrap();
+        let xai_ug_hits = Arc::new(AtomicUsize::new(0));
+        let xai_ug_hits_srv = Arc::clone(&xai_ug_hits);
+        let xai_ug_srv = tokio::spawn(async move {
+            let (mut stream, _) = xai_ungrounded.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            xai_ug_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let b = json!({
+                "model": "grok-4-1-fast-non-reasoning",
+                "output": [{
+                    "type": "message",
+                    "content": [{ "type": "output_text", "text": "Memory guess." }]
+                }]
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                b.len(),
+                b
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), xai_ungrounded.accept())
+                    .await
+                    .is_err(),
+                "ungrounded xAI response must never retry"
+            );
+        });
+        let xai3 = XaiGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{xai_ug_addr}")),
+            true,
+            dir.path(),
+        )
+        .unwrap()
+        .with_api_key("fixture-xai-ug");
+        let ug_err = xai3.search("q", Some("en")).await.unwrap_err();
+        xai_ug_srv.await.unwrap();
+        assert!(ug_err.contains("ungrounded"), "unexpected error: {ug_err}");
+        assert_eq!(xai_ug_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Codex sends `"reasoning": { "effort": "low" }` and MUST NOT send `"tool_choice"`.
+        let codex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let codex_addr = codex_listener.local_addr().unwrap();
+        let codex_req: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let codex_req_srv = Arc::clone(&codex_req);
+        let codex_srv = tokio::spawn(async move {
+            let (mut stream, _) = codex_listener.accept().await.unwrap();
+            let (req_line, _headers, body) = read_http_request(&mut stream).await;
+            assert_eq!(req_line, "POST /responses HTTP/1.1");
+            *codex_req_srv.lock().unwrap() = Some(serde_json::from_slice(&body).unwrap());
+            let sse = concat!(
+                "data: {\"type\":\"response.web_search_call.completed\"}\n\n",
+                "data: {\"type\":\"response.output_text.done\",\"text\":\"Rome is sunny.\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"gpt-6.2-sol\"}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let codex = CodexGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{codex_addr}")),
+            true,
+            dir.path(),
+        )
+        .unwrap()
+        .with_access_token("fixture-codex-body");
+        let codex_res = codex.search("Weather in Rome", Some("en")).await.unwrap();
+        codex_srv.await.unwrap();
+        assert_eq!(codex_res.answer, "Rome is sunny.");
+        let req_json = codex_req.lock().unwrap().clone().unwrap();
+        assert_eq!(req_json["reasoning"], json!({ "effort": "low" }));
+        assert!(
+            req_json.get("tool_choice").is_none(),
+            "Codex must NOT send tool_choice: {req_json}"
+        );
+        assert_eq!(req_json["tools"], json!([{ "type": "web_search" }]));
+        assert_eq!(req_json["store"], json!(false));
+        assert_eq!(req_json["stream"], json!(true));
+    }
+
+    /// Serializes tests that assert exact counts of process-wide `web_search_auth_relogin_required` logs.
+    static RELOGIN_LOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn codex_relogin_required_cooldown_skips_without_depleted_recovers_on_new_token_and_never_caches_transient_errors() {
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+        let _relogin_log_turn = RELOGIN_LOG_TEST_LOCK.lock().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let future_exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+
+        // Loopback OAuth server returning configurable HTTP status (400 -> ReloginRequired, 503 -> Http).
+        let oauth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oauth_addr = oauth_listener.local_addr().unwrap();
+        let oauth_hits = Arc::new(AtomicUsize::new(0));
+        let oauth_status = Arc::new(AtomicU16::new(400));
+        let oauth_hits_srv = Arc::clone(&oauth_hits);
+        let oauth_status_srv = Arc::clone(&oauth_status);
+        let oauth_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = oauth_listener.accept().await {
+                let _ = read_http_request(&mut stream).await;
+                oauth_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let code = oauth_status_srv.load(Ordering::SeqCst);
+                let b = r#"{"error":"invalid_grant"}"#;
+                let reply = format!(
+                    "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b.len(),
+                    b
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        // Loopback Codex search server for post-relogin recovery check.
+        let search_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let search_addr = search_listener.local_addr().unwrap();
+        let search_srv = tokio::spawn(async move {
+            let (mut stream, _) = search_listener.accept().await.unwrap();
+            let (_req_line, headers, _body) = read_http_request(&mut stream).await;
+            assert_eq!(
+                headers.get("authorization").map(String::as_str),
+                Some("Bearer fresh-tok-2")
+            );
+            let sse = concat!(
+                "data: {\"type\":\"response.web_search_call.completed\"}\n\n",
+                "data: {\"type\":\"response.output_text.done\",\"text\":\"Recovered after relogin.\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"gpt-6.2-sol\"}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        // 1. Expired token whose refresh returns HTTP 400 -> CodexAuthError::ReloginRequired.
+        crate::codex_auth::save_codex_tokens(
+            dir.path(),
+            &crate::codex_auth::CodexOAuthTokens {
+                access_token: "codex-revoked-token-1".into(),
+                refresh_token: Some("codex-revoked-refresh-1".into()),
+                expires_at: Some(1),
+                account_id: None,
+                residency: None,
+                owner_unit_id: None,
+            },
+        )
+        .unwrap();
+
+        let codex = Arc::new(
+            CodexGroundedSearchProvider::new(
+                true,
+                10,
+                Some(&format!("http://{search_addr}")),
+                true,
+                dir.path(),
+            )
+            .unwrap()
+            .with_issuer_override(format!("http://{oauth_addr}")),
+        );
+        assert!(codex.is_configured());
+        assert!(!codex.is_depleted_cooldown());
+
+        let first_err = codex.search("query 1", Some("en")).await.unwrap_err();
+        assert_ne!(first_err, SEARCH_DEPLETED);
+        assert_eq!(classify_web_search_error(&first_err).reason, "auth_relogin");
+        assert_eq!(oauth_hits.load(Ordering::SeqCst), 1);
+
+        // Now in relogin cooldown: skipped immediately, NEVER reported as depleted credits.
+        assert!(!codex.is_configured());
+        assert!(
+            !codex.is_depleted_cooldown(),
+            "ReloginRequired cooldown must never report is_depleted_cooldown=true"
+        );
+        let second_err = codex.search("query 2", Some("en")).await.unwrap_err();
+        assert_eq!(classify_web_search_error(&second_err).reason, "auth_relogin");
+        assert_eq!(
+            oauth_hits.load(Ordering::SeqCst),
+            1,
+            "second search during relogin cooldown must not hit OAuth refresh again"
+        );
+
+        let chain = FallbackWebSearchProvider::new(vec![("openai_codex", codex.clone())]);
+        assert!(!chain.is_configured());
+        assert!(!chain.is_depleted_cooldown());
+        let chain_err = chain.search("query 3", Some("en")).await.unwrap_err();
+        assert_ne!(
+            chain_err, SEARCH_DEPLETED,
+            "relogin-cooled Codex must not surface SEARCH_DEPLETED"
+        );
+        assert_eq!(oauth_hits.load(Ordering::SeqCst), 1);
+
+        // Writing a newly signed-in access token immediately clears the block.
+        crate::codex_auth::save_codex_tokens(
+            dir.path(),
+            &crate::codex_auth::CodexOAuthTokens {
+                access_token: "fresh-tok-2".into(),
+                refresh_token: Some("codex-fresh-refresh".into()),
+                expires_at: Some(future_exp),
+                account_id: None,
+                residency: None,
+                owner_unit_id: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            codex.is_configured(),
+            "saving a new Codex access token must immediately restore is_configured()"
+        );
+        let recovered = codex.search("query 4", Some("en")).await.unwrap();
+        search_srv.await.unwrap();
+        assert_eq!(recovered.answer, "Recovered after relogin.");
+
+        // 2. OwnerUnavailable MUST NOT be cached in relogin cooldown.
+        let owner_dir = tempfile::tempdir().unwrap();
+        crate::codex_auth::save_codex_tokens(
+            owner_dir.path(),
+            &crate::codex_auth::CodexOAuthTokens {
+                access_token: "codex-owner-unavailable-tok".into(),
+                refresh_token: Some("ref-owner".into()),
+                expires_at: Some(1),
+                account_id: None,
+                residency: None,
+                owner_unit_id: Some("owner-unit-1".into()),
+            },
+        )
+        .unwrap();
+        let broker_hits = Arc::new(AtomicUsize::new(0));
+        let broker_hits_cb = Arc::clone(&broker_hits);
+        let broker: crate::codex_auth::CodexFlockRefreshHook =
+            Arc::new(move |_state_dir, _force, _failed| {
+                let hits = Arc::clone(&broker_hits_cb);
+                Box::pin(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    crate::ai_auth_store::FlockRefreshOutcome::OwnerUnavailable(
+                        "owner offline".into(),
+                    )
+                })
+            });
+        let codex_owner = CodexGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{search_addr}")),
+            true,
+            owner_dir.path(),
+        )
+        .unwrap()
+        .with_flock_hooks(Some(broker), None);
+        let owner_err1 = codex_owner.search("q", None).await.unwrap_err();
+        assert_eq!(classify_web_search_error(&owner_err1).reason, "auth_refresh");
+        assert!(
+            codex_owner.is_configured(),
+            "OwnerUnavailable must NEVER enter relogin cooldown"
+        );
+        let _ = codex_owner.search("q", None).await.unwrap_err();
+        assert_eq!(broker_hits.load(Ordering::SeqCst), 2);
+
+        // 3. HTTP 5xx during OAuth refresh MUST NOT be cached in relogin cooldown.
+        oauth_status.store(503, Ordering::SeqCst);
+        let hits_before_503 = oauth_hits.load(Ordering::SeqCst);
+        let err5xx_dir = tempfile::tempdir().unwrap();
+        crate::codex_auth::save_codex_tokens(
+            err5xx_dir.path(),
+            &crate::codex_auth::CodexOAuthTokens {
+                access_token: "codex-503-tok".into(),
+                refresh_token: Some("ref-503".into()),
+                expires_at: Some(1),
+                account_id: None,
+                residency: None,
+                owner_unit_id: None,
+            },
+        )
+        .unwrap();
+        let codex_503 = CodexGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{search_addr}")),
+            true,
+            err5xx_dir.path(),
+        )
+        .unwrap()
+        .with_issuer_override(format!("http://{oauth_addr}"));
+        let err_503 = codex_503.search("q", None).await.unwrap_err();
+        let tel_503 = classify_web_search_error(&err_503);
+        assert_eq!(tel_503.reason, "http_5xx");
+        assert_eq!(tel_503.http_status, 503);
+        assert!(
+            codex_503.is_configured(),
+            "HTTP 5xx refresh error must NEVER enter relogin cooldown"
+        );
+        let _ = codex_503.search("q", None).await.unwrap_err();
+        assert_eq!(oauth_hits.load(Ordering::SeqCst), hits_before_503 + 2);
+
+        oauth_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn web_search_error_classifier_and_fallback_telemetry_cover_all_reasons_with_zero_pii() {
+        use std::sync::OnceLock;
+        let _relogin_log_turn = RELOGIN_LOG_TEST_LOCK.lock().await;
+
+        // 1. Exhaustive closed-tag classifier coverage.
+        let cases: &[(&str, &str, u16)] = &[
+            (SEARCH_DEPLETED, "depleted_402", 402),
+            ("codex oauth relogin required [REDACTED]", "auth_relogin", 0),
+            ("xai oauth refresh failed [REDACTED]", "auth_refresh", 0),
+            (
+                "web search failed: HTTP 401 Unauthorized [REDACTED]",
+                "auth_forbidden",
+                401,
+            ),
+            (
+                "web search failed: HTTP 403 Forbidden [REDACTED]",
+                "auth_forbidden",
+                403,
+            ),
+            (
+                "web search failed: HTTP 429 Too Many Requests [REDACTED]",
+                "rate_limited_429",
+                429,
+            ),
+            (
+                "xai web search failed: HTTP 400 Bad Request [REDACTED]",
+                "http_4xx",
+                400,
+            ),
+            (
+                "web search failed: HTTP 502 Bad Gateway [REDACTED]",
+                "http_5xx",
+                502,
+            ),
+            ("web search returned an ungrounded answer", "ungrounded", 0),
+            (
+                "codex web search stream truncated before completion",
+                "incomplete",
+                0,
+            ),
+            ("web search returned an empty answer", "empty", 0),
+            (
+                "web search response JSON parse failed: unexpected eof",
+                "parse",
+                0,
+            ),
+            ("web search timed out: deadline elapsed", "timeout", 0),
+            ("web search request failed: connection reset", "transport", 0),
+            (SEARCH_OUT_OF_TIME, "budget_exhausted", 0),
+            ("web search is disabled", "other", 0),
+        ];
+        for &(msg, expected_reason, expected_status) in cases {
+            let tel = classify_web_search_error(msg);
+            assert_eq!(
+                (tel.reason, tel.http_status),
+                (expected_reason, expected_status),
+                "classifier mismatch for {msg:?}"
+            );
+        }
+
+        // 2. Capture live `web_search_provider_fallback` log::kv records and verify exact
+        //    structured fields plus strict zero-PII (no query string or secret token).
+        #[derive(Clone)]
+        struct CapturedLog {
+            msg: String,
+            kvs: Vec<(String, String)>,
+        }
+        struct KvCollect(Vec<(String, String)>);
+        impl<'kvs> log::kv::VisitSource<'kvs> for KvCollect {
+            fn visit_pair(
+                &mut self,
+                key: log::kv::Key<'kvs>,
+                value: log::kv::Value<'kvs>,
+            ) -> Result<(), log::kv::Error> {
+                self.0.push((key.as_str().to_string(), value.to_string()));
+                Ok(())
+            }
+        }
+        struct WebSearchTestLogger;
+        static CAPTURED: OnceLock<Mutex<Vec<CapturedLog>>> = OnceLock::new();
+        static LOGGER: WebSearchTestLogger = WebSearchTestLogger;
+        impl log::Log for WebSearchTestLogger {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() <= log::Level::Info
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if !self.enabled(record.metadata()) {
+                    return;
+                }
+                let mut kv = KvCollect(Vec::new());
+                let _ = record.key_values().visit(&mut kv);
+                if let Ok(mut g) = CAPTURED.get_or_init(|| Mutex::new(Vec::new())).lock() {
+                    g.push(CapturedLog {
+                        msg: record.args().to_string(),
+                        kvs: kv.0,
+                    });
+                }
+            }
+            fn flush(&self) {}
+        }
+
+        let logger_installed = log::set_logger(&LOGGER).is_ok();
+        if logger_installed {
+            log::set_max_level(log::LevelFilter::Info);
+        }
+        let store = CAPTURED.get_or_init(|| Mutex::new(Vec::new()));
+        let start_idx = store.lock().unwrap().len();
+
+        let secret_query = "private-household-query-9911";
+        let secret_token = "TopSecretTokenValue887766";
+
+        struct TaggedFailStub(&'static str);
+        #[async_trait]
+        impl WebSearchProvider for TaggedFailStub {
+            fn is_configured(&self) -> bool {
+                true
+            }
+            async fn search(&self, _q: &str, _: Option<&str>) -> Result<WebSearchResult, String> {
+                Err(self.0.to_string())
+            }
+        }
+
+        let chain = FallbackWebSearchProvider::new(vec![
+            ("test_prov_402", Arc::new(TaggedFailStub(SEARCH_DEPLETED))),
+            (
+                "test_prov_relogin",
+                Arc::new(TaggedFailStub("codex oauth relogin required [REDACTED]")),
+            ),
+            (
+                "test_prov_502",
+                Arc::new(TaggedFailStub(
+                    "web search failed: HTTP 502 Bad Gateway [REDACTED]",
+                )),
+            ),
+            (
+                "test_prov_ug",
+                Arc::new(TaggedFailStub(
+                    "web search returned an ungrounded answer",
+                )),
+            ),
+            (
+                "test_prov_ok",
+                Arc::new(FixtureWebSearchProvider::single("Answer.", vec![])),
+            ),
+        ]);
+        let res = chain.search(secret_query, Some("en")).await.unwrap();
+        assert_eq!(res.answer, "Answer.");
+
+        // Also check that `web_search_auth_relogin_required` fires once per credential hash.
+        let dir = tempfile::tempdir().unwrap();
+        let codex = CodexGroundedSearchProvider::new(
+            true,
+            10,
+            Some("http://127.0.0.1:9"),
+            true,
+            dir.path(),
+        )
+        .unwrap();
+        let cred_id = CodexGroundedSearchProvider::credential_cooldown_id(secret_token);
+        codex.mark_relogin_required(cred_id.clone());
+        codex.mark_relogin_required(cred_id);
+
+        if logger_installed {
+            let captured: Vec<CapturedLog> = store.lock().unwrap()[start_idx..].to_vec();
+            let kv_of = |rec: &CapturedLog, key: &str| -> Option<String> {
+                rec.kvs
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            };
+            let fallbacks: Vec<&CapturedLog> = captured
+                .iter()
+                .filter(|r| kv_of(r, "event").as_deref() == Some("web_search_provider_fallback"))
+                .filter(|r| {
+                    kv_of(r, "provider")
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with("test_prov_"))
+                })
+                .collect();
+            assert_eq!(fallbacks.len(), 4, "expected 4 fallback log events");
+
+            let expected = [
+                ("test_prov_402", "true", "depleted_402", "402"),
+                ("test_prov_relogin", "false", "auth_relogin", "0"),
+                ("test_prov_502", "false", "http_5xx", "502"),
+                ("test_prov_ug", "false", "ungrounded", "0"),
+            ];
+            for (prov, dep, reason, status) in expected {
+                let rec = fallbacks
+                    .iter()
+                    .find(|r| kv_of(r, "provider").as_deref() == Some(prov))
+                    .unwrap_or_else(|| panic!("missing fallback log for {prov}"));
+                assert_eq!(kv_of(rec, "depleted").as_deref(), Some(dep));
+                assert_eq!(kv_of(rec, "reason").as_deref(), Some(reason));
+                assert_eq!(kv_of(rec, "http_status").as_deref(), Some(status));
+                assert!(
+                    kv_of(rec, "elapsed_ms")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .is_some(),
+                    "elapsed_ms must be numeric u64"
+                );
+            }
+
+            let relogin_logs: Vec<&CapturedLog> = captured
+                .iter()
+                .filter(|r| {
+                    kv_of(r, "event").as_deref() == Some("web_search_auth_relogin_required")
+                })
+                .collect();
+            assert_eq!(
+                relogin_logs.len(),
+                1,
+                "web_search_auth_relogin_required must log once when entering cooldown"
+            );
+            assert_eq!(
+                kv_of(relogin_logs[0], "provider").as_deref(),
+                Some("openai_codex")
+            );
+            assert_eq!(
+                kv_of(relogin_logs[0], "retry_after_secs").as_deref(),
+                Some("900")
+            );
+
+            for rec in &captured {
+                assert!(!rec.msg.contains(secret_query), "query leaked in log message");
+                assert!(!rec.msg.contains(secret_token), "secret leaked in log message");
+                for (k, v) in &rec.kvs {
+                    assert!(!v.contains(secret_query), "query leaked in kv {k}");
+                    assert!(!v.contains(secret_token), "secret leaked in kv {k}");
+                }
+            }
+        }
     }
 }

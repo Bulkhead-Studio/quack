@@ -248,6 +248,30 @@ pub(crate) fn live_voice_trace_status(
     }
 }
 
+const EMPTY_POST_EOS_TIMEOUT: Duration = Duration::from_secs(5);
+const POST_EOS_DEADLINE_CAP_HEADROOM: Duration = Duration::from_secs(3);
+
+/// Arm or slide `post_eos_response_deadline` while clamping to a single per-turn hard ceiling
+/// (`provider_timeout + 3 s` from first arm). When no user speech words have arrived yet, uses
+/// `EMPTY_POST_EOS_TIMEOUT.min(provider_timeout)` (`5 s` in production) and extends normally
+/// (still clamped by `cap`) once transcript or live-snapshot words arrive before expiry.
+fn arm_or_slide_post_eos_deadline(
+    deadline: &mut Option<tokio::time::Instant>,
+    cap: &mut Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+    provider_timeout: Duration,
+    has_user_words: bool,
+) {
+    let ceiling =
+        *cap.get_or_insert_with(|| now + provider_timeout + POST_EOS_DEADLINE_CAP_HEADROOM);
+    let step = if has_user_words {
+        provider_timeout
+    } else {
+        EMPTY_POST_EOS_TIMEOUT.min(provider_timeout)
+    };
+    *deadline = Some((now + step).min(ceiling));
+}
+
 fn voice_sound_owning_speaker(
     runtime: &QuackRuntime,
     pending_sound: Option<u64>,
@@ -1749,10 +1773,21 @@ pub struct LiveVoiceTurnHandle {
     local_vad_eos_fallback: Arc<Mutex<LocalVadEosFallback>>,
     silent_ack_fence: SilentAckCloseFence,
     in_flight_tool_active: Arc<AtomicBool>,
+    ws_connected: Arc<AtomicBool>,
     pub(super) turn_id: u64,
 }
 
 impl LiveVoiceTurnHandle {
+    /// True once the underlying live voice transport has finished connecting (`mark_ws_ready`).
+    pub(crate) fn is_connected(&self) -> bool {
+        self.ws_connected.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, feature = "qa"))]
+    pub(crate) fn set_connected_for_test(&self, connected: bool) {
+        self.ws_connected.store(connected, Ordering::Release);
+    }
+
     /// Ignore provisional endpoints with no local or transcribed speech and closing turns.
     pub(crate) fn awaiting_reply(&self) -> bool {
         (self.local_speech_confirmed.load(Ordering::Acquire)
@@ -2757,6 +2792,8 @@ impl QuackApplianceController {
         let silent_ack_fence_bg = silent_ack_fence.clone();
         let in_flight_tool_active = Arc::new(AtomicBool::new(false));
         let in_flight_tool_active_bg = Arc::clone(&in_flight_tool_active);
+        let ws_connected = Arc::new(AtomicBool::new(false));
+        let ws_connected_bg = Arc::clone(&ws_connected);
         let preserve_resume_bg = Arc::clone(&preserve_resume);
         let speech_seen_before_idle_bg = Arc::clone(&speech_seen_before_idle);
         let stream_bg = Arc::clone(&voice_stream);
@@ -3716,6 +3753,7 @@ impl QuackApplianceController {
                 }
             };
             timer.mark_ws_ready();
+            ws_connected_bg.store(true, Ordering::Release);
             runtime.ctx.sessions.mark_connected();
 
             // Subscribe and push initial resumed silent context + Screen Eyes BEFORE spawning
@@ -4083,12 +4121,14 @@ impl QuackApplianceController {
             let mut local_barge_in_suppress_output = false;
             let mut not_addressed_closed = false;
             let mut idle_timeout_closed = false;
+            let mut empty_post_eos_closed = false;
             let mut outcome_ok = true;
             let mut post_connect_billing_depleted = false;
             let session_resumed_from_token = timer.trace.resumed;
             was_resumed_bg.store(session_resumed_from_token, Ordering::Release);
             let mut provider_responded_in_turn = false;
             let mut saw_user_input_transcript = false;
+            let mut saw_live_snapshot_words = false;
             let mut spurious_pre_output_interrupt = false;
             let mut resume_temporarily_unavailable = false;
             let mut pcm24k_zero_dropout_triggered = false;
@@ -4116,6 +4156,7 @@ impl QuackApplianceController {
             let mut consecutive_zero_pcm_bytes = 0usize;
             let mut silent_ack_close_deadline: Option<tokio::time::Instant> = None;
             let mut post_eos_response_deadline: Option<tokio::time::Instant> = None;
+            let mut post_eos_deadline_cap: Option<tokio::time::Instant> = None;
             let finish_dialogue = |heard: String,
                                    answer: String,
                                    playback_pending,
@@ -5043,6 +5084,7 @@ impl QuackApplianceController {
                             last_input_transcript_at = None;
                             pending_recognition.close_after_playback = Some(reason);
                             post_eos_response_deadline = None;
+                            post_eos_deadline_cap = None;
                             continue;
                         }
                         timer.trace.unrecognized_reply_blocked = true;
@@ -5079,10 +5121,29 @@ impl QuackApplianceController {
                     }
                     LoopAction::PostEosTimeout => {
                         post_eos_response_deadline = None;
+                        post_eos_deadline_cap = None;
                         let no_response = !provider_responded_in_turn
                             && !succeeded_domain_tool_in_turn
                             && in_flight_tools.is_empty();
                         if no_response && !self_echo_suppressed_in_turn {
+                            if !saw_user_input_transcript
+                                && !saw_live_snapshot_words
+                                && !session.transcribes_after_speech_end()
+                                && !resume_temporarily_unavailable
+                                && !(session_resumed_from_token && spurious_pre_output_interrupt)
+                            {
+                                idle_timeout_closed = true;
+                                empty_post_eos_closed = true;
+                                outcome_ok = true;
+                                log::info!(
+                                    event = "quack_voice_empty_post_eos_closed",
+                                    turn_id = turn_id,
+                                    provider = active_usage_provider,
+                                    elapsed_ms = timer.elapsed_ms();
+                                    "Closed empty voice turn quietly after post-EOS deadline with no transcript words"
+                                );
+                                break;
+                            }
                             timer.trace.error_kind = Some("post_eos_timeout".to_string());
                             log::warn!(
                                 event = "quack_voice_post_eos_timeout",
@@ -5269,6 +5330,7 @@ impl QuackApplianceController {
                         flush_draining_barge_in_vad();
                         silent_ack_close_deadline = None;
                         post_eos_response_deadline = None;
+                        post_eos_deadline_cap = None;
                         prefetch_deadline = None;
                         prefetcher.reset();
                         post_tool_stray_fence.start_window(Instant::now());
@@ -6012,6 +6074,18 @@ impl QuackApplianceController {
                             let langs = runtime.ctx.locale().spoken_languages;
                             let clean = quack_agent::sanitize_input_transcript(&text, &langs)
                                 .unwrap_or_default();
+                            if !clean.trim().is_empty() {
+                                saw_live_snapshot_words = true;
+                                if post_eos_response_deadline.is_some() {
+                                    arm_or_slide_post_eos_deadline(
+                                        &mut post_eos_response_deadline,
+                                        &mut post_eos_deadline_cap,
+                                        tokio::time::Instant::now(),
+                                        session.post_eos_response_timeout(),
+                                        true,
+                                    );
+                                }
+                            }
                             prefetcher.on_partial_transcript(&clean, Instant::now());
                             prefetch_deadline = Some(tokio::time::Instant::now()
                                 + super::prefetch::PREFETCH_DEBOUNCE);
@@ -6028,16 +6102,23 @@ impl QuackApplianceController {
                                 native_revision_cap = None;
                                 last_input_transcript_at = None;
                             }
-                            if post_eos_response_deadline.is_some() {
-                                post_eos_response_deadline = Some(
-                                    tokio::time::Instant::now()
-                                        + session.post_eos_response_timeout(),
-                                );
-                            }
                             let spoken_langs = runtime.ctx.locale().spoken_languages;
                             let delta_safe =
                                 quack_agent::sanitize_input_transcript(&delta, &spoken_langs)
                                     .unwrap_or_default();
+                            if post_eos_response_deadline.is_some()
+                                && (saw_user_input_transcript
+                                    || saw_live_snapshot_words
+                                    || !delta_safe.trim().is_empty())
+                            {
+                                arm_or_slide_post_eos_deadline(
+                                    &mut post_eos_response_deadline,
+                                    &mut post_eos_deadline_cap,
+                                    tokio::time::Instant::now(),
+                                    session.post_eos_response_timeout(),
+                                    true,
+                                );
+                            }
                             let trailing_same_utterance = !silent_ack_uttr_finalized
                                 && (media_stop_succeeded_turn == Some(provider_turn)
                                     || silent_ack_request_end.is_some());
@@ -6088,10 +6169,12 @@ impl QuackApplianceController {
                                     }
                                     self_echo_suppressed_in_turn = true;
                                     post_eos_response_deadline = None;
+                                    post_eos_deadline_cap = None;
                                     native_revision_until = None;
                                     native_revision_cap = None;
                                     last_input_transcript_at = None;
                                     saw_user_input_transcript = false;
+                                    saw_live_snapshot_words = false;
                                     saw_input_transcript_bg.store(false, Ordering::Release);
                                     opening_guard.suppress_as_meta_asr();
                                     answer.clear();
@@ -6183,6 +6266,7 @@ impl QuackApplianceController {
                                     thinking_notified = false;
                                     thinking_from_provisional_eos = false;
                                     post_eos_response_deadline = None;
+                                    post_eos_deadline_cap = None;
                                     {
                                         let _fence = outbound_fence_bg.lock().unwrap();
                                         local_eos_armed_gen_bg.store(0, Ordering::Release);
@@ -6249,9 +6333,14 @@ impl QuackApplianceController {
                                     && !succeeded_domain_tool_in_turn
                                     && in_flight_tools.is_empty()
                                 {
-                                    post_eos_response_deadline = Some(
-                                        tokio::time::Instant::now()
-                                            + session.post_eos_response_timeout(),
+                                    arm_or_slide_post_eos_deadline(
+                                        &mut post_eos_response_deadline,
+                                        &mut post_eos_deadline_cap,
+                                        tokio::time::Instant::now(),
+                                        session.post_eos_response_timeout(),
+                                        saw_user_input_transcript
+                                            || saw_live_snapshot_words
+                                            || session.transcribes_after_speech_end(),
                                     );
                                 }
                             }
@@ -6405,10 +6494,12 @@ impl QuackApplianceController {
                                     }
                                     self_echo_suppressed_in_turn = true;
                                     post_eos_response_deadline = None;
+                                    post_eos_deadline_cap = None;
                                     native_revision_until = None;
                                     native_revision_cap = None;
                                     last_input_transcript_at = None;
                                     saw_user_input_transcript = false;
+                                    saw_live_snapshot_words = false;
                                     saw_input_transcript_bg.store(false, Ordering::Release);
                                     opening_guard.suppress_as_meta_asr();
                                     answer.clear();
@@ -6497,6 +6588,7 @@ impl QuackApplianceController {
                                         }
                                         pending_recognition.started.get_or_insert_with(tokio::time::Instant::now);
                                         post_eos_response_deadline = None;
+                                        post_eos_deadline_cap = None;
                                         if thinking_from_provisional_eos && thinking_notified && !speaking_notified {
                                             thinking_notified = false;
                                             thinking_from_provisional_eos = false;
@@ -6516,6 +6608,7 @@ impl QuackApplianceController {
                                         last_input_transcript_at = None;
                                         heard.clear();
                                         saw_user_input_transcript = false;
+                                        saw_live_snapshot_words = false;
                                         saw_input_transcript_bg.store(false, Ordering::Release);
                                         dialogue(DialogueUpdate::Heard(String::new()));
                                     }
@@ -6526,10 +6619,15 @@ impl QuackApplianceController {
                                 memory_request.cancel();
                                 continue;
                             }
-                            if post_eos_response_deadline.is_some() {
-                                post_eos_response_deadline = Some(
-                                    tokio::time::Instant::now()
-                                        + session.post_eos_response_timeout(),
+                            if post_eos_response_deadline.is_some()
+                                && (saw_user_input_transcript || saw_live_snapshot_words)
+                            {
+                                arm_or_slide_post_eos_deadline(
+                                    &mut post_eos_response_deadline,
+                                    &mut post_eos_deadline_cap,
+                                    tokio::time::Instant::now(),
+                                    session.post_eos_response_timeout(),
+                                    true,
                                 );
                             }
                             if saw_user_input_transcript {
@@ -6600,6 +6698,7 @@ impl QuackApplianceController {
                                     tool_completed_in_turn = true;
                                     silent_tool_turn_complete_skipped = true;
                                     post_eos_response_deadline = None;
+                                    post_eos_deadline_cap = None;
                                     activity_completed_locally = true;
                                     pending_interrupted_turn_complete = false;
                                     prefetcher.reset();
@@ -6611,6 +6710,7 @@ impl QuackApplianceController {
                         Ok(Some(event)) if event.spoken_caption_delta().is_some() => {
                             ignore_next_stale_side_talk_turn_complete = false;
                             post_eos_response_deadline = None;
+                            post_eos_deadline_cap = None;
                             if !finalized_input {
                                 capture_bg.lock().unwrap().seal_before_input_final(
                                     audio_drain_rx.is_some() || turn_complete_pending,
@@ -6788,6 +6888,7 @@ impl QuackApplianceController {
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
                             ignore_next_stale_side_talk_turn_complete = false;
                             post_eos_response_deadline = None;
+                            post_eos_deadline_cap = None;
                             if !finalized_input {
                                 capture_bg.lock().unwrap().seal_before_input_final(
                                     audio_drain_rx.is_some() || turn_complete_pending,
@@ -6938,6 +7039,7 @@ impl QuackApplianceController {
                         })) => {
                             ignore_next_stale_side_talk_turn_complete = false;
                             post_eos_response_deadline = None;
+                            post_eos_deadline_cap = None;
                             mark_setup_ready();
                             if cancel_bg.load(Ordering::Acquire)
                                 || !runtime.ctx.sessions.is_turn_current(turn_id)
@@ -7696,6 +7798,7 @@ impl QuackApplianceController {
                                 !session.drops_aborted_output_internally()
                                     && (!is_local_barge_in || !interrupted_playback);
                             post_eos_response_deadline = None;
+                            post_eos_deadline_cap = None;
                             prefetch_deadline = None;
                             prefetcher.reset();
                             silent_ack_request_end = None;
@@ -7730,6 +7833,7 @@ impl QuackApplianceController {
                                 || !in_flight_tools.is_empty();
                             if is_local_barge_in {
                                 saw_user_input_transcript = false;
+                                saw_live_snapshot_words = false;
                                 saw_input_transcript_bg.store(false, Ordering::Release);
                             }
                             if !provider_responded_in_turn {
@@ -7738,6 +7842,7 @@ impl QuackApplianceController {
                             } else {
                                 provider_responded_in_turn = false;
                                 saw_user_input_transcript = false;
+                                saw_live_snapshot_words = false;
                                 saw_input_transcript_bg.store(false, Ordering::Release);
                                 spurious_pre_output_interrupt = false;
                                 wedged_signal_bg
@@ -7979,6 +8084,7 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::TurnComplete)) => {
                             post_eos_response_deadline = None;
+                            post_eos_deadline_cap = None;
                             if std::mem::take(&mut pending_interrupted_turn_complete)
                                 && !provider_responded_in_turn && in_flight_tools.is_empty()
                                 && audio_feeder.is_none() && answer.is_empty()
@@ -8343,6 +8449,7 @@ impl QuackApplianceController {
                             proactive_prompt_sent_in_turn = false;
                             unprompted_followup_logged_in_turn = false;
                             saw_user_input_transcript = false;
+                            saw_live_snapshot_words = false;
                             saw_input_transcript_bg.store(false, Ordering::Release);
                             barge_in_fence_until_input = preserve_barge_in_fence;
                             silent_ack_request_end = None;
@@ -8666,6 +8773,7 @@ impl QuackApplianceController {
                 && !cancel_bg.load(Ordering::Acquire)
                 && !go_away_rotated
                 && !not_addressed_closed
+                && !empty_post_eos_closed
                 && !closed_for_terminal_action
                 && !closed_for_silent_ack
                 && !self_echo_suppressed_in_turn
@@ -8685,6 +8793,7 @@ impl QuackApplianceController {
                 && !cancel_bg.load(Ordering::Acquire)
                 && !go_away_rotated
                 && !not_addressed_closed
+                && !empty_post_eos_closed
                 && !closed_for_terminal_action
                 && !closed_for_silent_ack
                 && !self_echo_suppressed_in_turn
@@ -8724,6 +8833,7 @@ impl QuackApplianceController {
             let wedged = !go_away_rotated
                 && timer.trace.error_kind.as_deref() != Some("billing_depleted")
                 && !not_addressed_closed
+                && !empty_post_eos_closed
                 && !closed_for_terminal_action
                 && !closed_for_silent_ack
                 && !pcm24k_zero_dropout_triggered
@@ -8983,6 +9093,7 @@ impl QuackApplianceController {
             local_vad_eos_fallback,
             silent_ack_fence,
             in_flight_tool_active,
+            ws_connected,
             turn_id: initial_turn_id,
         })
     }
@@ -11643,6 +11754,8 @@ mod capture_tests {
         explicit_barge_in_interrupt: bool,
         drops_aborted_internally: bool,
         interrupt_calls: std::sync::atomic::AtomicUsize,
+        post_eos_timeout: Option<Duration>,
+        transcribes_after_speech_end: bool,
     }
 
     #[cfg(feature = "qa")]
@@ -11666,7 +11779,19 @@ mod capture_tests {
                 explicit_barge_in_interrupt: false,
                 drops_aborted_internally: false,
                 interrupt_calls: std::sync::atomic::AtomicUsize::new(0),
+                post_eos_timeout: None,
+                transcribes_after_speech_end: false,
             }
+        }
+
+        fn with_post_eos_timeout(mut self, timeout: Duration) -> Self {
+            self.post_eos_timeout = Some(timeout);
+            self
+        }
+
+        fn with_transcribes_after_speech_end(mut self) -> Self {
+            self.transcribes_after_speech_end = true;
+            self
         }
 
         fn with_explicit_barge_in_interrupt(mut self) -> Self {
@@ -11788,6 +11913,13 @@ mod capture_tests {
         }
         fn drops_aborted_output_internally(&self) -> bool {
             self.drops_aborted_internally
+        }
+        fn post_eos_response_timeout(&self) -> Duration {
+            self.post_eos_timeout
+                .unwrap_or_else(|| Duration::from_secs(8))
+        }
+        fn transcribes_after_speech_end(&self) -> bool {
+            self.transcribes_after_speech_end
         }
         async fn interrupt(&self) -> Result<(), String> {
             self.interrupt_calls.fetch_add(1, Ordering::AcqRel);
@@ -19036,6 +19168,472 @@ mod capture_tests {
             "InputTranscriptRevised must not abort active assistant playback"
         );
         handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn post_eos_deadline_cap_holds_under_repeated_resets_preserves_provider_budgets_and_suppressed_output_clears_it() {
+        // 1. Pure cap & provider-budget invariants:
+        //    Grok (8 s -> cap 11 s < 15 s), Codex (10 s -> cap 13 s), Modular (15..30 s -> cap 18..33 s).
+        let base = tokio::time::Instant::now();
+        {
+            let (mut dl, mut cap) = (None, None);
+            arm_or_slide_post_eos_deadline(&mut dl, &mut cap, base, Duration::from_secs(8), true);
+            assert_eq!(dl, Some(base + Duration::from_secs(8)));
+            assert_eq!(cap, Some(base + Duration::from_secs(11)));
+            // Repeated finals / EOS resets clamp at base + 11 s.
+            for secs in [5u64, 9, 10, 12] {
+                arm_or_slide_post_eos_deadline(
+                    &mut dl,
+                    &mut cap,
+                    base + Duration::from_secs(secs),
+                    Duration::from_secs(8),
+                    true,
+                );
+                assert_eq!(dl, Some(base + Duration::from_secs(11)));
+            }
+        }
+        for (provider_timeout, expected_cap) in [
+            (Duration::from_secs(10), Duration::from_secs(13)), // Codex
+            (Duration::from_secs(15), Duration::from_secs(18)), // Modular min
+            (Duration::from_secs(30), Duration::from_secs(33)), // Modular max
+        ] {
+            let (mut dl, mut cap) = (None, None);
+            arm_or_slide_post_eos_deadline(&mut dl, &mut cap, base, provider_timeout, true);
+            assert_eq!(dl, Some(base + provider_timeout));
+            assert_eq!(cap, Some(base + expected_cap));
+        }
+        // Empty turn arms at 5 s (capped by provider_timeout) and extends to cap if words arrive.
+        {
+            let (mut dl, mut cap) = (None, None);
+            arm_or_slide_post_eos_deadline(&mut dl, &mut cap, base, Duration::from_secs(8), false);
+            assert_eq!(dl, Some(base + Duration::from_secs(5)));
+            assert_eq!(cap, Some(base + Duration::from_secs(11)));
+            arm_or_slide_post_eos_deadline(
+                &mut dl,
+                &mut cap,
+                base + Duration::from_secs(2),
+                Duration::from_secs(8),
+                true,
+            );
+            assert_eq!(dl, Some(base + Duration::from_secs(10)));
+            arm_or_slide_post_eos_deadline(
+                &mut dl,
+                &mut cap,
+                base + Duration::from_secs(7),
+                Duration::from_secs(8),
+                true,
+            );
+            assert_eq!(dl, Some(base + Duration::from_secs(11)));
+        }
+        {
+            let (mut dl, mut cap) = (None, None);
+            arm_or_slide_post_eos_deadline(
+                &mut dl,
+                &mut cap,
+                base,
+                Duration::from_millis(200),
+                false,
+            );
+            assert_eq!(
+                dl,
+                Some(base + Duration::from_millis(200)),
+                "empty timeout must never lengthen shorter provider timeouts"
+            );
+        }
+
+        // 2. Live loop: repeated InputTranscript/InputTranscriptComplete/InputSpeechEnded resets
+        //    cannot push post_eos_response_deadline past `timeout + 3 s`.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(
+            ScriptedResultVoiceSession::new().with_post_eos_timeout(Duration::from_millis(150)),
+        );
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("hello".into()));
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        let stop_spam = Arc::new(AtomicBool::new(false));
+        let stop_spam_bg = Arc::clone(&stop_spam);
+        let spam_session = Arc::clone(&session);
+        let spammer = std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop_spam_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(75));
+                n += 1;
+                if n % 2 == 0 {
+                    spam_session.push_ok(VoiceEvent::InputTranscriptComplete(Some(format!(
+                        "hello {n}"
+                    ))));
+                } else {
+                    spam_session.push_ok(VoiceEvent::InputSpeechEnded);
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let mut done_ok = None;
+        let wait_deadline = started + Duration::from_secs(6);
+        while Instant::now() < wait_deadline && done_ok.is_none() {
+            if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) =
+                core_rx.recv_timeout(Duration::from_millis(50))
+            {
+                done_ok = Some(ok);
+            }
+        }
+        stop_spam.store(true, Ordering::Release);
+        let _ = spammer.join();
+
+        assert_eq!(done_ok, Some(false), "capped post-EOS timeout must fire despite repeated resets");
+        assert!(
+            started.elapsed() >= Duration::from_millis(2_900),
+            "cap should allow timeout + 3 s headroom before firing (elapsed={:?})",
+            started.elapsed()
+        );
+        let trace = controller
+            .runtime
+            .ctx
+            .traces
+            .recent(4)
+            .into_iter()
+            .next()
+            .expect("expected post_eos_timeout trace");
+        assert_eq!(trace.error_kind.as_deref(), Some("post_eos_timeout"));
+
+        // 3. Muted/suppressed output (meta-ASR suppressed audio & blank output caption) clears
+        //    post_eos_response_deadline immediately and NEVER triggers post_eos_timeout.
+        let (core_tx2, core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(
+            ScriptedResultVoiceSession::new().with_post_eos_timeout(Duration::from_millis(120)),
+        );
+        session2.mark_transport_meta_asr_only();
+        session2.push_ok(VoiceEvent::SessionReady);
+        session2.push_ok(VoiceEvent::InputTranscript("hello".into()));
+        session2.push_ok(VoiceEvent::InputSpeechEnded);
+        // Suppressed AudioPcm24k (opening_guard drops it due to meta-ASR flag) + blank caption.
+        session2.push_ok(VoiceEvent::AudioPcm24k(vec![12u8; 4_800]));
+        session2.push_ok(VoiceEvent::OutputTranscript("   ".into()));
+        controller.inject_qa_voice(session2.clone());
+        let handle2 = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx2, ui_tx2, None)
+            .unwrap();
+
+        // Wait well past 120 ms timeout; turn must remain open with zero post_eos_timeout.
+        let wait_quiet = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < wait_quiet {
+            if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) =
+                core_rx2.recv_timeout(Duration::from_millis(25))
+            {
+                panic!("suppressed output must clear post_eos_response_deadline (done ok={ok})");
+            }
+        }
+        session2.push_ok(VoiceEvent::TurnComplete);
+        std::thread::sleep(Duration::from_millis(60));
+        handle2.cancel(&controller);
+        let suppressed_trace = controller
+            .runtime
+            .ctx
+            .traces
+            .recent(4)
+            .into_iter()
+            .find(|t| t.turn_id == handle2.turn_id())
+            .expect("expected trace for suppressed turn");
+        assert_ne!(
+            suppressed_trace.error_kind.as_deref(),
+            Some("post_eos_timeout"),
+            "deliberately suppressed output must never fire post_eos_timeout"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn empty_post_eos_timeout_closes_quietly_at_5s_and_snapshot_only_turn_still_errors() {
+        // 1. Empty-input post-EOS timeout closes quietly at 5 s (not 8 s) with zero chime
+        //    (`QuackVoiceDone { ok: true }`), zero error_kind, zero cooldown, zero RejectedFp.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller
+            .runtime
+            .ctx
+            .sessions
+            .set_resume_token("keep-on-empty-post-eos");
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let empty_session = Arc::new(ScriptedResultVoiceSession::new()); // default 8 s timeout
+        empty_session.push_ok(VoiceEvent::SessionReady);
+        empty_session.push_ok(VoiceEvent::InputSpeechEnded);
+        controller.inject_qa_voice(empty_session);
+        let started = Instant::now();
+        let empty_handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        let mut done_ok = None;
+        let deadline = started + Duration::from_secs(7);
+        while Instant::now() < deadline && done_ok.is_none() {
+            if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) =
+                core_rx.recv_timeout(Duration::from_millis(50))
+            {
+                done_ok = Some(ok);
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(
+            done_ok,
+            Some(true),
+            "empty post-EOS timeout must close quietly (ok=true, zero error chime)"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(4_800) && elapsed < Duration::from_secs(7),
+            "empty post-EOS timeout must close around 5 s, not 8 s (elapsed={elapsed:?})"
+        );
+        let empty_trace = controller
+            .runtime
+            .ctx
+            .traces
+            .recent(4)
+            .into_iter()
+            .find(|t| t.turn_id == empty_handle.turn_id())
+            .expect("expected trace for empty post-EOS close");
+        assert_eq!(empty_trace.status, "idle_timeout");
+        assert_eq!(empty_trace.error_kind, None);
+        assert_eq!(
+            empty_trace.wake_feedback, None,
+            "empty post-EOS close must NOT falsely record RejectedFp"
+        );
+        assert_eq!(empty_handle.wake_outcome(), 0);
+        assert!(
+            controller.voice_provider_cooldowns.lock().unwrap().is_empty(),
+            "empty post-EOS close must NOT trigger provider cooldown"
+        );
+        assert_eq!(
+            controller.runtime.ctx.sessions.resume_token().as_deref(),
+            Some("keep-on-empty-post-eos"),
+            "empty post-EOS close must preserve ResumeToken"
+        );
+
+        // 2. Snapshot-only turn (visible words via InputTranscriptSnapshot, no delta/final)
+        //    is NEVER treated as empty and STILL errors normally with post_eos_timeout + cooldown.
+        let (core_tx2, core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let snap_session = Arc::new(
+            ScriptedResultVoiceSession::new().with_post_eos_timeout(Duration::from_millis(200)),
+        );
+        snap_session.push_ok(VoiceEvent::SessionReady);
+        snap_session.push_ok(VoiceEvent::InputTranscriptSnapshot(
+            "What is the weather?".into(),
+        ));
+        snap_session.push_ok(VoiceEvent::InputSpeechEnded);
+        controller.inject_qa_voice(snap_session);
+        let snap_handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx2, ui_tx2, None)
+            .unwrap();
+
+        let mut snap_done_ok = None;
+        let snap_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < snap_deadline && snap_done_ok.is_none() {
+            if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) =
+                core_rx2.recv_timeout(Duration::from_millis(25))
+            {
+                snap_done_ok = Some(ok);
+            }
+        }
+        assert_eq!(
+            snap_done_ok,
+            Some(false),
+            "snapshot-only turn with visible words must still fail on post_eos_timeout"
+        );
+        let snap_trace = controller
+            .runtime
+            .ctx
+            .traces
+            .recent(4)
+            .into_iter()
+            .find(|t| t.turn_id == snap_handle.turn_id())
+            .expect("expected trace for snapshot-only post-EOS timeout");
+        assert_eq!(snap_trace.status, "error");
+        assert_eq!(snap_trace.error_kind.as_deref(), Some("post_eos_timeout"));
+        assert_eq!(
+            QuackApplianceController::post_connect_failure_cooldown(
+                snap_trace.error_kind.as_deref(),
+                true,
+            ),
+            Some(Duration::from_secs(60)),
+            "snapshot-only post_eos_timeout must keep normal 60 s cooldown"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn modular_transcribes_after_speech_end_keeps_full_budget_and_errors_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        // 1. A post-EOS-transcribing provider (Modular) with a 7 s budget must stay open past
+        //    the 5 s empty-EOS threshold while STT is still running, then succeed when words land.
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let slow_stt = Arc::new(
+            ScriptedResultVoiceSession::new()
+                .with_post_eos_timeout(Duration::from_secs(7))
+                .with_transcribes_after_speech_end(),
+        );
+        slow_stt.push_ok(VoiceEvent::SessionReady);
+        slow_stt.push_ok(VoiceEvent::InputSpeechEnded);
+        controller.inject_qa_voice(slow_stt.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        let started = Instant::now();
+        let slow_stt_bg = slow_stt.clone();
+        let stt_reply = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5_300));
+            slow_stt_bg.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+                "What time is it?".into(),
+            )));
+            slow_stt_bg.push_ok(VoiceEvent::OutputTranscript("It is noon.".into()));
+            slow_stt_bg.push_ok(VoiceEvent::TurnComplete);
+        });
+
+        let wait_deadline = started + Duration::from_secs(7);
+        while Instant::now() < wait_deadline && handle.completed_confirmed_turns() == 0 {
+            if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) =
+                core_rx.recv_timeout(Duration::from_millis(50))
+            {
+                panic!(
+                    "transcribes_after_speech_end session closed prematurely at {:?} (ok={ok})",
+                    started.elapsed()
+                );
+            }
+        }
+        stt_reply.join().unwrap();
+        assert_eq!(
+            handle.completed_confirmed_turns(),
+            1,
+            "slow STT reply at 5.3 s must complete normally without 5 s empty-EOS close"
+        );
+        handle.cancel(&controller);
+
+        // 2. When a post-EOS-transcribing provider actually exceeds its full timeout with zero
+        //    transcript, it must surface post_eos_timeout (error + failover cooldown), never ok=true.
+        let (core_tx2, core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let hung_stt = Arc::new(
+            ScriptedResultVoiceSession::new()
+                .with_post_eos_timeout(Duration::from_millis(200))
+                .with_transcribes_after_speech_end(),
+        );
+        hung_stt.push_ok(VoiceEvent::SessionReady);
+        hung_stt.push_ok(VoiceEvent::InputSpeechEnded);
+        controller.inject_qa_voice(hung_stt);
+        let hung_handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx2, ui_tx2, None)
+            .unwrap();
+
+        let mut hung_ok = None;
+        let hung_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < hung_deadline && hung_ok.is_none() {
+            if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) =
+                core_rx2.recv_timeout(Duration::from_millis(25))
+            {
+                hung_ok = Some(ok);
+            }
+        }
+        assert_eq!(
+            hung_ok,
+            Some(false),
+            "hung transcribes_after_speech_end session must fail with error"
+        );
+        let hung_trace = controller
+            .runtime
+            .ctx
+            .traces
+            .recent(4)
+            .into_iter()
+            .find(|t| t.turn_id == hung_handle.turn_id())
+            .expect("expected trace for hung Modular post-EOS timeout");
+        assert_eq!(hung_trace.status, "error");
+        assert_eq!(hung_trace.error_kind.as_deref(), Some("post_eos_timeout"));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn wedged_resumed_session_recovers_after_empty_post_eos_timeout_for_interrupt_and_resume_unavailable() {
+        for (label, evidence) in [
+            ("spurious_interrupt", VoiceEvent::Interrupted),
+            ("resume_unavailable", VoiceEvent::ResumeUnavailable),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.paths.state_dir = dir.path().display().to_string();
+            let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+            let controller =
+                QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+            controller
+                .runtime()
+                .ctx
+                .sessions
+                .set_resume_token("wedged-empty-eos-token");
+
+            let (core_tx, core_rx) = std::sync::mpsc::channel();
+            let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+            let session = Arc::new(
+                ScriptedResultVoiceSession::new()
+                    .with_post_eos_timeout(Duration::from_millis(200)),
+            );
+            session.push_ok(VoiceEvent::SessionReady);
+            session.push_ok(evidence);
+            session.push_ok(VoiceEvent::InputSpeechEnded);
+            controller.inject_qa_voice(session);
+
+            let handle = controller
+                .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+                .unwrap();
+            let mut done_ok = None;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && done_ok.is_none() {
+                if let Ok(CoreEvent::QuackVoiceDone { ok, .. }) =
+                    core_rx.recv_timeout(Duration::from_millis(25))
+                {
+                    done_ok = Some(ok);
+                }
+            }
+            assert_eq!(
+                done_ok,
+                Some(false),
+                "{label}: wedged resumed session must fail rather than quietly closing"
+            );
+            assert!(
+                handle.wedged_resume_detected(),
+                "{label}: wedged resumed session must trigger auto-recovery"
+            );
+            assert!(
+                controller.runtime().ctx.sessions.resume_token().is_none(),
+                "{label}: wedged resumed session must clear the bad resume token"
+            );
+        }
     }
 
     #[cfg(feature = "qa")]

@@ -190,7 +190,13 @@ async fn read_bounded_bytes(resp: reqwest::Response) -> Result<Vec<u8>, CodexAut
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| CodexAuthError::Transport(e.without_url().to_string()))?
+        .map_err(|e| {
+            if e.is_timeout() {
+                CodexAuthError::Transport("oauth request timed out".into())
+            } else {
+                CodexAuthError::Transport(e.without_url().to_string())
+            }
+        })?
     {
         let remaining = MAX_OAUTH_RESPONSE_BYTES.saturating_sub(out.len());
         if remaining == 0 {
@@ -344,7 +350,13 @@ pub async fn start_device_code_login(
         .json(&json!({ "client_id": CODEX_OAUTH_CLIENT_ID }))
         .send()
         .await
-        .map_err(|e| CodexAuthError::Transport(e.without_url().to_string()))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                CodexAuthError::Transport("oauth request timed out".into())
+            } else {
+                CodexAuthError::Transport(e.without_url().to_string())
+            }
+        })?;
 
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());
@@ -414,7 +426,13 @@ pub async fn poll_device_code_once(
         }))
         .send()
         .await
-        .map_err(|e| CodexAuthError::Transport(e.without_url().to_string()))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                CodexAuthError::Transport("oauth request timed out".into())
+            } else {
+                CodexAuthError::Transport(e.without_url().to_string())
+            }
+        })?;
 
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());
@@ -527,7 +545,13 @@ pub async fn exchange_device_authorization_code(
         .body(form)
         .send()
         .await
-        .map_err(|e| CodexAuthError::Transport(e.without_url().to_string()))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                CodexAuthError::Transport("oauth request timed out".into())
+            } else {
+                CodexAuthError::Transport(e.without_url().to_string())
+            }
+        })?;
 
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());
@@ -567,7 +591,13 @@ pub async fn refresh_codex_tokens(
         .body(form)
         .send()
         .await
-        .map_err(|e| CodexAuthError::Transport(e.without_url().to_string()))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                CodexAuthError::Transport("oauth request timed out".into())
+            } else {
+                CodexAuthError::Transport(e.without_url().to_string())
+            }
+        })?;
 
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());
