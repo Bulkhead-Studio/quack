@@ -263,7 +263,8 @@ impl Player {
         self.play_repeated_on_rail(clip, 1, Duration::ZERO, rail)
     }
 
-    /// Queues a feedback cue only if no source is scheduled, active, or draining to the speaker.
+    /// Queues a short, interruptible feedback cue only if nothing is scheduled, active or
+    /// draining. It yields the next period to any new source and leaves mic capture open.
     pub fn play_if_idle(&self, clip: &Arc<Clip>) -> Option<SourceId> {
         self.0.add_idle_clip(self.at_mixer_rate(clip))
     }
@@ -431,6 +432,11 @@ impl Player {
         self.0.output_level()
     }
 
+    /// Speaker level for speech detection, excluding interruptible idle feedback.
+    pub fn vad_output_rms_dbfs(&self) -> f32 {
+        self.0.vad_output_rms_dbfs()
+    }
+
     /// RMS dBFS of the [`AudioRail::Voice`] rail alone in the last mixed period (after master
     /// volume and mute), isolated from concurrent [`AudioRail::Media`] or earcon playback.
     pub fn voice_output_rms_dbfs(&self) -> f32 {
@@ -438,7 +444,7 @@ impl Player {
     }
 
     /// RMS dBFS of non-media playback (`Voice`, `Earcon`, `Alarm`) in the last mixed period,
-    /// isolated from background [`AudioRail::Media`] playback.
+    /// excluding background media and interruptible [`Self::play_if_idle`] feedback.
     pub fn non_media_output_rms_dbfs(&self) -> f32 {
         self.0.non_media_output_rms_dbfs()
     }
@@ -920,6 +926,25 @@ mod tests {
         stream.abort();
         mixer.render(&mut [0; 480], 1);
         assert!(player.play_if_idle(&tick).is_some());
+    }
+
+    #[test]
+    fn idle_feedback_yields_the_first_frame_to_a_reply() {
+        let mixer = Arc::new(MixBus::new(48_000, 1.0));
+        let player = Player::new(mixer.clone());
+        let clip = Arc::new(Clip { samples: vec![3000; 4800] });
+        let id = player.play_if_idle(&clip).unwrap();
+        let mut buf = [0; 480];
+        mixer.render(&mut buf, 1);
+        assert!(player.output_level().rms_dbfs > -55.0);
+        assert!(player.vad_output_rms_dbfs() < -100.0);
+        assert!(player.non_media_output_rms_dbfs() < -100.0);
+        player.play_on_rail(&clip, AudioRail::Voice);
+        let rendered = mixer.render(&mut buf, 1);
+        assert_eq!(rendered.stopped, [id]);
+        assert!(buf.iter().all(|&s| s == 3000));
+        assert_eq!(player.vad_output_rms_dbfs(), player.output_level().rms_dbfs);
+        assert!(player.non_media_output_rms_dbfs() > -55.0);
     }
 
     #[test]

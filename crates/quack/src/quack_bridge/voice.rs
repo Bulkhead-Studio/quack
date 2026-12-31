@@ -10,7 +10,7 @@ use quack_agent::health::{
 };
 use quack_agent::jobs::JobEvent;
 use quack_agent::trace::{
-    BargeInSource, BargeInVadTelemetry, TranscriptClass, TurnTrace, WakeFeedbackKind,
+    BargeInSource, BargeInVadTelemetry, TranscriptClass, TurnTrace, VoiceCue, WakeFeedbackKind,
 };
 use quack_agent::voice::VoiceToolCallIds;
 use quack_agent::voice_memory::VoiceMemoryRequest;
@@ -1525,6 +1525,7 @@ struct PlaybackTail {
 /// Keep the echo measurement and barge-in frames with the turn that owns the speaker.
 #[derive(Debug)]
 pub(super) struct BargeInVadWindowState {
+    voice_cues: Vec<VoiceCue>,
     next_epoch: u64,
     active_epoch: u64,
     owner: Option<BargeInVadOwner>,
@@ -1535,6 +1536,7 @@ pub(super) struct BargeInVadWindowState {
 impl BargeInVadWindowState {
     fn new(player: &audio::Player) -> Self {
         Self {
+            voice_cues: Vec::new(),
             next_epoch: 2,
             active_epoch: 1,
             owner: Some(BargeInVadOwner::CurrentTurn),
@@ -1751,6 +1753,19 @@ pub struct LiveVoiceTurnHandle {
 }
 
 impl LiveVoiceTurnHandle {
+    /// Ignore provisional endpoints with no local or transcribed speech and closing turns.
+    pub(crate) fn awaiting_reply(&self) -> bool {
+        (self.local_speech_confirmed.load(Ordering::Acquire)
+            || self.saw_input_transcript.load(Ordering::Acquire))
+            && !self.cancel.load(Ordering::Acquire)
+            && !self.is_silent_ack_closing()
+            && !self.is_silent_ack_closed()
+    }
+
+    pub(crate) fn record_voice_cue(&self, cue: VoiceCue) {
+        self.barge_in_vad.lock().unwrap().voice_cues.push(cue);
+    }
+
     /// Returns the recorded post-turn wake outcome (`1` = confirmed addressed, `2` = false wake).
     pub fn wake_outcome(&self) -> u8 {
         self.wake_outcome.load(Ordering::Acquire)
@@ -2995,6 +3010,7 @@ impl QuackApplianceController {
                     }
                     let barge_in_vad = {
                         let mut state = barge_in_vad_bg.lock().unwrap();
+                        trace.voice_cues.append(&mut state.voice_cues);
                         let (active, erle) = if state.owner == Some(BargeInVadOwner::CurrentTurn) {
                             state.echo.read()
                         } else {

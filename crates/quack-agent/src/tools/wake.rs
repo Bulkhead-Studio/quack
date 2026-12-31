@@ -22,7 +22,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "wake.list",
-            "List installed wake words across all engines, active concurrent slots (up to 4), and sensitivity.",
+            "List installed wake words across all engines, active concurrent slots (up to 4), sensitivity, and voice feedback sounds.",
             move |_tctx, _args| {
                 let c = c.clone();
                 async move {
@@ -53,6 +53,8 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "custom_phrases": s.custom_wake_phrases,
                         "sensitivity": s.wake_sensitivity,
                         "wake_chime": s.wake_chime,
+                        "thinking_chime": s.thinking_chime,
+                        "conversation_end_chime": s.conversation_end_chime,
                         "models": models,
                     }))
                 }

@@ -127,6 +127,8 @@ pub fn classify_setting_key(key: &str) -> SyncScope {
         | "airplay_name"
         | "wake_sensitivity"
         | "wake_chime"
+        | "thinking_chime"
+        | "conversation_end_chime"
         | "casa_home_button"
         | "alarms"
         | "timers" => SyncScope::DeviceLocal,
@@ -4772,6 +4774,8 @@ mod tests {
             "screensaver_idle_seconds",
             "wake_sensitivity",
             "wake_chime",
+            "thinking_chime",
+            "conversation_end_chime",
             "device_name",
             "room_name",
             "unknown_future_room_knob",

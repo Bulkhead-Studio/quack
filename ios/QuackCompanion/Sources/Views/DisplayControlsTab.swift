@@ -274,19 +274,6 @@ struct RoomVoiceSettingsView: View {
                                 }
                             }
 
-                            Divider().overlay(palette.ruleTop.color)
-
-                            Toggle(isOn: binding(\.wakeChime, key: "wake_chime")) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Wake sound")
-                                        .font(QuackFont.body())
-                                    Text("Soft chime when Quack wakes up")
-                                        .font(QuackFont.caption())
-                                        .foregroundStyle(palette.idleInk.color)
-                                }
-                            }
-                            .tint(palette.butter.color)
-
                             if let models = state?.wake.models, !models.isEmpty {
                                 let activeCount = models.filter(\.active).count
                                 Divider().overlay(palette.ruleTop.color)
@@ -309,6 +296,25 @@ struct RoomVoiceSettingsView: View {
                                 }
                             }
                         }
+                    }
+
+                    QuackBentoCard(role: .panel) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            QuackSectionEyebrow(title: "Voice feedback")
+                            feedbackToggle(
+                                "Wake sound", detail: "When Quack hears the wake word",
+                                isOn: binding(\.wakeChime, key: "wake_chime")
+                            )
+                            feedbackToggle(
+                                "Thinking sound", detail: "When a reply takes a moment",
+                                isOn: binding(\.thinkingChime, key: "thinking_chime")
+                            )
+                            feedbackToggle(
+                                "Conversation ended", detail: "When Quack stops listening for a follow-up",
+                                isOn: binding(\.conversationEndChime, key: "conversation_end_chime")
+                            )
+                        }
+                        .tint(palette.butter.color)
                     }
 
                     // Presence & Orientation
@@ -575,6 +581,17 @@ struct RoomVoiceSettingsView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private func feedbackToggle(_ title: LocalizedStringKey, detail: LocalizedStringKey, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(QuackFont.body())
+                Text(detail)
+                    .font(QuackFont.caption())
+                    .foregroundStyle(palette.idleInk.color)
             }
         }
     }

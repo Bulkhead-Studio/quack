@@ -576,6 +576,8 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
             }
             if case .string(let v) = args["wake_sensitivity"] { state.settings.settings.wakeSensitivity = v }
             if case .bool(let v) = args["wake_chime"] { state.settings.settings.wakeChime = v }
+            if case .bool(let v) = args["thinking_chime"] { state.settings.settings.thinkingChime = v }
+            if case .bool(let v) = args["conversation_end_chime"] { state.settings.settings.conversationEndChime = v }
             if case .string(let lang) = args["add_spoken_language"] {
                 if !state.settings.settings.locale.spokenLanguages.contains(lang) {
                     state.settings.settings.locale.spokenLanguages.append(lang)

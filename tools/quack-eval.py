@@ -108,8 +108,10 @@ CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = (
     "mixer::tests::",
     "capture::tests::echo_windows_",
     "player::tests::clip_with_max_duration_",
+    "player::tests::idle_feedback_",
 )
-ECHO_CANCELLER_FILTERS = ("aec_shadow::tests::", "vad::tests::", "capture::tests::capture_loop_")
+ECHO_CANCELLER_FILTERS = ("aec_shadow::tests::", "vad::tests::", "capture::tests::capture_loop_",
+                          "apm::tests::warm_thinking_chime_rejects_echo_and_preserves_stop")
 ROOM_VOICE_PREFIXES = ("room_vad::", "quack_bridge::voice::capture_tests::kitchen_replay_",
                        "quack_bridge::voice::capture_tests::household_replay::",
                        "quack_bridge::voice::capture_tests::playback_tail_barge_in_vad_", "core::evening_regressions::",
@@ -144,6 +146,20 @@ FAMILY_CASES = {
         "voice_openai_codex::tests::ga_live_direct_reply_finalizes_within_bridge_deadline_and_recovers_after_barge_in",
         "voice::spoken::tests::spoken_stories_do_not_launch_the_subject_of_the_story",
         "tools::tests::conversation_end_clears_resume_token_clock_now_and_sounds_v2_tools",
+    ),
+    "voice-feedback": (
+        "state::tests::voice_feedback_settings_load_legacy_defaults_and_persist_independently",
+        "tools::tests::wake_tools_enforce_four_slot_cap_sensitivity_undo_and_language_hint",
+        "quack_bridge::wake::tests::pending_voice_feedback_is_applied_once_and_rejects_unrelated_settings",
+        "quack_bridge::tests::wave2_bridge_tests::wake_chime_touch_toggle_updates_settings_and_projects_back_to_screen",
+        "cues::tests::voice_feedback_is_brief_quiet_and_distinct",
+        "core::tests::thinking_chime_waits_for_silence_and_repeats_only_once",
+        "core::tests::thinking_chime_skips_fast_replies_and_resumed_speech",
+        "core::tests::thinking_chime_stays_silent_if_speech_begins_before_the_deadline",
+        "core::tests::thinking_chime_keeps_the_entire_stop_command_on_the_uplink",
+        "core::evening_regressions::in_flight_tool_in_thinking_holds_clinks_and_noise_locally_while_real_speech_barges_in_cleanly",
+        "core::tests::voice_feedback_suppresses_quiet_modes_media_and_unconfirmed_wakes",
+        "core::tests::conversation_end_chime_follows_the_last_listening_window_and_is_traced_separately",
     ),
     "listening": (
         "core::tests::listening_gate_marks_local_vad_eos_after_100ms_before_350ms_server_vad",
@@ -274,7 +290,8 @@ FAMILY_CASES = {
 }
 VOICE_REGRESSIONS = {
     suite: tuple(name for cases in FAMILY_CASES.values() for name in cases
-                 if name.startswith((_CAPTURE, "core::tests::", "listening_gate::", "quack_bridge::", "wake_thread::")) == room)
+                 if name.startswith((_CAPTURE, "core::tests::", "core::evening_regressions::", "cues::tests::",
+                                     "listening_gate::", "quack_bridge::", "wake_thread::")) == room)
     for suite, room in (("quack-agent-core-lib", False), ("room-voice-replays", True))
 }
 CORE_LIB_AGENT_MODULES += tuple(name for name in VOICE_REGRESSIONS["quack-agent-core-lib"]

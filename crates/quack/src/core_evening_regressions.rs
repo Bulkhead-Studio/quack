@@ -1698,7 +1698,7 @@ fn in_flight_tool_in_thinking_holds_clinks_and_noise_locally_while_real_speech_b
     // 2. Working neighbor: genuine human speech confirmed by local RoomVad during an in-flight
     //    tool MUST still barge in cleanly, invoke `session.interrupt()`, switch to
     //    `Phase::Listening`, and replay the speech onset strictly after `interrupt()` completes.
-    {
+    let interrupt_at = |speech: &[i16], with_feedback: bool| {
         let started = Arc::new(AtomicBool::new(false));
         let (_dir, mut core, _core_rx, _ui_rx) =
             spawn_with_slow_youtube(Duration::from_secs(3), Arc::clone(&started));
@@ -1727,11 +1727,24 @@ fn in_flight_tool_in_thinking_holds_clinks_and_noise_locally_while_real_speech_b
             "slow youtube.play must be actively in flight"
         );
 
-        let speech = load_wav_16k("e2e-okay-alfred-what-time.wav");
+        core.d.player.render_frames(48_000, 1); // drain wake feedback
+        core.d.player.render_frames(960, 1); // first quiet period
+        let onset = speech.iter().position(|s| s.unsigned_abs() > 500).unwrap() / 320;
         let mut idx = 100u64;
-        for chunk in speech.chunks(320) {
+        let mut silenced = false;
+        for (i, chunk) in speech.chunks(320).enumerate() {
             if core.phase == Phase::Listening {
                 break;
+            }
+            if with_feedback && i >= onset {
+                if i == onset {
+                    core.tick_thinking_chime(Instant::now() + Duration::from_millis(1_501));
+                    assert!(core.thinking_chime_source.is_some());
+                }
+                let rendered = core.d.player.render_frames(960, 1);
+                if i == onset {
+                    assert!(rendered.iter().any(|&s| s != 0));
+                }
             }
             let mut frame = chunk.to_vec();
             frame.resize(320, 0);
@@ -1740,12 +1753,19 @@ fn in_flight_tool_in_thinking_holds_clinks_and_noise_locally_while_real_speech_b
                 wake_preroll: false,
             });
             idx += 1;
+            if with_feedback && i >= onset {
+                assert!(core.last_playback_active_at.is_none(), "cue must not arm media VAD");
+                if core.vad.followup_candidate() && i < onset + 12 {
+                    assert!(core.thinking_chime_source.is_none());
+                    assert!(core.thinking_chime_due.is_none());
+                    silenced = true;
+                }
+            }
         }
-        assert_eq!(
-            core.phase,
-            Phase::Listening,
-            "confirmed human speech during in-flight tool must switch back to Listening"
-        );
+        assert!(!with_feedback || silenced, "speech must stop feedback promptly");
+        if core.phase != Phase::Listening {
+            return None;
+        }
         assert!(
             wait_until_core(Duration::from_secs(2), || {
                 session.interrupt_count.load(Ordering::Acquire) >= 1
@@ -1753,5 +1773,20 @@ fn in_flight_tool_in_thinking_holds_clinks_and_noise_locally_while_real_speech_b
             }),
             "local barge-in during in-flight tool must complete interrupt() and replay speech onset"
         );
-    }
+        Some(idx)
+    };
+    let question = load_wav_16k("e2e-okay-alfred-what-time.wav");
+    assert!(interrupt_at(&question, false).is_some());
+    let stop = load_wav_16k("e2e-stop-en.wav");
+    let baseline = interrupt_at(&stop, false);
+    assert!(baseline.is_some(), "stop must interrupt the lookup");
+    assert_eq!(interrupt_at(&stop, true), baseline);
+
+    // If capture starts mid-command, only the guard can decide whether there is
+    // enough speech to interrupt a tool. Feedback must never change that decision.
+    let onset = stop.iter().position(|s| s.unsigned_abs() > 500).unwrap();
+    let clipped = &stop[onset - 320..];
+    let cold = interrupt_at(clipped, false);
+    eprintln!("short command interrupt frame: full={baseline:?}, clipped={cold:?}");
+    assert_eq!(interrupt_at(clipped, true), cold);
 }

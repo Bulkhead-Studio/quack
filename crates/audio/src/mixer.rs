@@ -181,6 +181,8 @@ enum Done {
 struct Voice {
     id: SourceId,
     rail: AudioRail,
+    /// Brief UI feedback may play only while the mixer is otherwise empty.
+    idle_feedback: bool,
     kind: Kind,
     /// Absolute output frame of its first sample (it starts at once if already past).
     start_at: u64,
@@ -223,10 +225,11 @@ impl Default for State {
 }
 
 impl State {
-    fn add(&mut self, id: SourceId, rail: AudioRail, kind: Kind, at: Option<u64>) {
+    fn add(&mut self, id: SourceId, rail: AudioRail, kind: Kind, at: Option<u64>, idle_feedback: bool) {
         self.voices.push(Voice {
             id,
             rail,
+            idle_feedback,
             kind,
             start_at: at.unwrap_or(self.pos),
             fade: None,
@@ -281,6 +284,7 @@ pub(crate) struct MixBus {
     voice_media_duck_gain: AtomicU32,
     out_rms: AtomicU32,
     out_peak: AtomicU32,
+    vad_rms: AtomicU32,
     voice_rms: AtomicU32,
     non_media_rms: AtomicU32,
     next_id: AtomicU64,
@@ -312,6 +316,7 @@ impl MixBus {
             voice_media_duck_gain: AtomicU32::new(1f32.to_bits()),
             out_rms: AtomicU32::new((-120f32).to_bits()),
             out_peak: AtomicU32::new(0f32.to_bits()),
+            vad_rms: AtomicU32::new((-120f32).to_bits()),
             voice_rms: AtomicU32::new((-120f32).to_bits()),
             non_media_rms: AtomicU32::new((-120f32).to_bits()),
             next_id: AtomicU64::new(1),
@@ -350,6 +355,7 @@ impl MixBus {
             }
             self.out_rms.store((-120f32).to_bits(), Ordering::Relaxed);
             self.out_peak.store(0f32.to_bits(), Ordering::Relaxed);
+            self.vad_rms.store((-120f32).to_bits(), Ordering::Relaxed);
             self.voice_rms.store((-120f32).to_bits(), Ordering::Relaxed);
             self.non_media_rms.store((-120f32).to_bits(), Ordering::Relaxed);
             {
@@ -492,6 +498,10 @@ impl MixBus {
         }
     }
 
+    pub fn vad_output_rms_dbfs(&self) -> f32 {
+        f32::from_bits(self.vad_rms.load(Ordering::Relaxed))
+    }
+
     pub fn voice_output_rms_dbfs(&self) -> f32 {
         f32::from_bits(self.voice_rms.load(Ordering::Relaxed))
     }
@@ -558,6 +568,7 @@ impl MixBus {
                 gap_left: 0,
             },
             None,
+            true,
         );
         drop(st);
         self.cond.notify_all();
@@ -636,7 +647,7 @@ impl MixBus {
                 }
             }
         }
-        st.add(id, rail, kind, at);
+        st.add(id, rail, kind, at, false);
         drop(st);
         self.cond.notify_all();
     }
@@ -817,7 +828,15 @@ impl MixBus {
         let mut non_media_other_sum = 0f64;
         let mut alarm_sum = 0f64;
 
+        let competing_source = voices.len() > 1;
+        let feedback_only = matches!(voices.as_slice(), [v] if v.idle_feedback);
         for v in voices.iter_mut() {
+            // A reply, alarm or other sound may arrive after play_if_idle accepted a cue.
+            // Give the entire next period to that source, even before the UI changes phase.
+            if v.idle_feedback && competing_source {
+                v.done = Some(Done::Stopped);
+                continue;
+            }
             if v.fade.is_some_and(|f| !f.log) && v.first.is_none() {
                 // Stopped before it made a sound: nothing to fade.
                 v.done = Some(Done::Stopped);
@@ -858,7 +877,9 @@ impl MixBus {
             let is_media_rail = v.rail == AudioRail::Media;
             let is_voice_rail = v.rail == AudioRail::Voice;
             let is_alarm_rail = v.rail == AudioRail::Alarm;
-            let is_non_media_other = !is_media_rail && !is_alarm_rail;
+            // Keep feedback in the echo reference and output meter, but never let it
+            // gate the microphone like an assistant reply or a Sound Pack.
+            let is_non_media_other = !is_media_rail && !is_alarm_rail && !v.idle_feedback;
             let dst = if is_alarm_rail {
                 &mut acc_alarm[first..first + n]
             } else {
@@ -974,10 +995,12 @@ impl MixBus {
         if let Some(us) = &self.ultrasonic {
             us.mix_period(out, channels, self.rate, silent || muted, normal_busy);
         }
-        self.out_rms.store(
-            (crate::stats::dbfs(sum, frames as u64) as f32).to_bits(),
-            Ordering::Relaxed,
-        );
+        let out_dbfs = crate::stats::dbfs(sum, frames as u64) as f32;
+        self.out_rms.store(out_dbfs.to_bits(), Ordering::Relaxed);
+        // Feedback is exclusive, so it can be removed from VAD without subtracting
+        // samples from the physical output or the echo canceller's reference.
+        let vad_dbfs = if feedback_only { -120.0 } else { out_dbfs };
+        self.vad_rms.store(vad_dbfs.to_bits(), Ordering::Relaxed);
         self.out_peak.store(
             (peak as f32 / 32768.0).min(1.0).to_bits(),
             Ordering::Relaxed,

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use audio::{AudioEvent, CaptureFrame, Player, SourceId};
 use quack_agent::tools::{SpeakerVolumeAction, SpeakerVolumeReply, SpeakerVolumeState};
+use quack_agent::trace::VoiceCue;
 
 use crate::alarms::{Alarm, Alarms};
 use crate::cues::Cues;
@@ -1273,6 +1274,9 @@ pub struct Core {
     /// Timestamp when `Phase::Thinking` was entered (or refreshed on tool progress).
     thinking_started_at: Option<Instant>,
     thinking_render_started_at: Option<Instant>,
+    /// (Deadline, is the final pulse). Tool progress refreshes the stall watchdog independently.
+    thinking_chime_due: Option<(Instant, bool)>,
+    thinking_chime_source: Option<SourceId>,
     /// Active barge-in VAD telemetry window epoch synced from `voice.rs` (`0` = closed).
     barge_in_vad_epoch: u64,
     /// Last timestamp when mixer speaker output exceeded `-55 dBFS`, used to freeze downward
@@ -1447,6 +1451,8 @@ impl Core {
             mic_pause_started_at: None,
             thinking_started_at: None,
             thinking_render_started_at: None,
+            thinking_chime_due: None,
+            thinking_chime_source: None,
             barge_in_vad_epoch: 0,
             last_playback_active_at: None,
             silent_ack_guard: SilentAckBargeInGuard::default(),
@@ -1621,6 +1627,9 @@ impl Core {
             }
             CoreEvent::QuackFocus(mode) => {
                 self.focus_mode = mode;
+                if mode.is_quiet() || mode.is_sleep() {
+                    self.stop_thinking_chime();
+                }
                 if mode.is_sleep() {
                     self.sunrise_last_pct = None;
                 }
@@ -1817,6 +1826,7 @@ impl Core {
                 }
             }
             CoreEvent::QuackVoicePauseMic => {
+                self.stop_thinking_chime();
                 if self.quack_voice.is_some() {
                     self.duplex.on_pause_mic();
                     self.vad.reset();
@@ -2033,6 +2043,7 @@ impl Core {
                 }
             }
             CoreEvent::QuackVoiceChimeAck => {
+                self.stop_thinking_chime();
                 if self.quack_voice.is_some() {
                     self.mic_pause_started_at = None;
                     self.cue("success");
@@ -2098,6 +2109,13 @@ impl Core {
         });
         if p != self.phase {
             log::info!(event = "phase", phase = p.name(), from = self.phase.name(); "phase {} -> {}", self.phase.name(), p.name());
+            self.stop_thinking_chime();
+            if let Some(start) = self.thinking_started_at
+                && self.cfg.aec_enabled
+                && self.quack.runtime().ctx.settings.get().thinking_chime
+            {
+                self.thinking_chime_due = Some((start + Duration::from_millis(1_500), false));
+            }
             self.phase = p;
             self.thinking_render_started_at = None;
             self.speaking_barge_in_preroll.clear();
@@ -2721,7 +2739,7 @@ impl Core {
             .try_lock()
             .ok()
             .and_then(|guard| guard.as_ref().map(audio::Audio::is_aec_converged))
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     fn wake_chime_decision(&self, trigger: VoiceTrigger) -> (bool, &'static str) {
@@ -2753,6 +2771,9 @@ impl Core {
         let (play, reason) = self.wake_chime_decision(trigger);
         if play {
             self.cue("wake");
+            if let Some(handle) = &self.quack_voice {
+                handle.record_voice_cue(VoiceCue::Wake);
+            }
         }
         log::info!(
             event = "wake_chime",
@@ -2798,6 +2819,88 @@ impl Core {
             .as_ref()
             .map(|_| ())
             .ok_or_else(|| "could not start scripted voice".into())
+    }
+
+    /// Optional feedback always yields to other playback, including replies queued between ticks.
+    fn play_voice_feedback(&mut self, cue: VoiceCue) -> Option<SourceId> {
+        let settings = self.quack.runtime().ctx.settings.get();
+        let (name, clip, enabled) = match cue {
+            VoiceCue::Wake => unreachable!("wake uses its own admission policy"),
+            VoiceCue::Thinking => ("thinking", &self.cues.thinking, settings.thinking_chime),
+            VoiceCue::ConversationEnd => (
+                "conversation_end",
+                &self.cues.conversation_end,
+                settings.conversation_end_chime,
+            ),
+        };
+        let mut source = None;
+        let reason = if !enabled {
+            "disabled"
+        } else if self.dnd()
+            || self.night()
+            || self.d.player.is_speaker_muted()
+            || self.d.player.volume() == 0.0
+        {
+            "quiet"
+        } else if self.external_media_playing()
+            || self.quack.game_audio_active()
+            || self.duplex.is_media_playing()
+            || self.quack.is_voice_audio_playing()
+        {
+            "playback"
+        } else if cue == VoiceCue::Thinking && (!self.cfg.aec_enabled || !self.is_aec_converged()) {
+            "aec_unavailable"
+        } else if let Some(id) = self
+            .d
+            .player
+            .play_if_idle(&clip.with_max_duration(Duration::from_millis(300)))
+        {
+            self.summary.cues.push(name);
+            if let Some(handle) = &self.quack_voice {
+                handle.record_voice_cue(cue);
+            }
+            source = Some(id);
+            "queued"
+        } else {
+            "busy"
+        };
+        log::info!(
+            event = "voice_feedback", cue = name, reason = reason, queued = source.is_some();
+            "Voice feedback {name}: {reason}"
+        );
+        source
+    }
+
+    fn stop_thinking_chime(&mut self) {
+        self.thinking_chime_due = None;
+        if let Some(id) = self.thinking_chime_source.take() {
+            self.d.player.stop(id);
+        }
+    }
+
+    fn tick_thinking_chime(&mut self, now: Instant) {
+        let Some((due, repeat)) = self.thinking_chime_due else {
+            return;
+        };
+        if now < due {
+            return;
+        }
+        self.thinking_chime_due = None;
+        if self.phase != Phase::Thinking
+            || self.duplex.is_mic_paused()
+            || !self
+                .quack_voice
+                .as_ref()
+                .is_some_and(|h| h.awaiting_reply())
+        {
+            return;
+        }
+        if let Some(id) = self.play_voice_feedback(VoiceCue::Thinking) {
+            self.thinking_chime_source = Some(id);
+            if !repeat {
+                self.thinking_chime_due = Some((now + Duration::from_secs(4), true));
+            }
+        }
     }
 
     /// A cue by its name, recorded in the summary.
@@ -2984,6 +3087,9 @@ impl Core {
             self.last_wake_mode,
         ) {
             Ok(handle) => {
+                if wake_chime_played {
+                    handle.record_voice_cue(VoiceCue::Wake);
+                }
                 handle.enable_silent_ack_local_vad_gate();
                 self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
                 self.quack_voice = Some(handle);
@@ -3550,7 +3656,7 @@ impl Core {
         let unconfirmed_followup = self.phase == Phase::Listening
             && self.duplex.is_followup()
             && !self.duplex.is_followup_speech_confirmed();
-        let speaker_audible = self.d.player.output_level().rms_dbfs > -55.0;
+        let speaker_audible = self.d.player.vad_output_rms_dbfs() > -55.0;
         let voice_audible = self.d.player.voice_output_rms_dbfs() > -40.0;
         let non_media_audible = self.d.player.non_media_output_rms_dbfs() > -55.0;
         if speaker_audible {
@@ -3809,6 +3915,13 @@ impl Core {
         {
             let was_closing = handle.is_silent_ack_closing();
             let was_tool_in_flight = handle.is_tool_in_flight();
+            if self.thinking_chime_source.is_some_and(|id| !self.d.player.is_active(id)) {
+                self.thinking_chime_source = None;
+            }
+            let watch_speech = self.thinking_chime_source.is_some()
+                || self.thinking_chime_due.is_some_and(|(due, _)| {
+                    due.saturating_duration_since(now) <= Duration::from_millis(300)
+                });
             if self.phase == Phase::Thinking && (was_closing || was_tool_in_flight) {
                 let media_active = aec_playback_active || self.external_media_playing();
                 if let Some((update, replay_frames)) = self.silent_ack_guard.evaluate(
@@ -3859,7 +3972,15 @@ impl Core {
                 }
             } else {
                 self.silent_ack_guard.disarm_if_needed(&mut self.vad);
+                // Leave every syllable on the uplink. The tool guard above already
+                // scores its own frames and preserves the onset for replay.
+                if watch_speech {
+                    self.vad.feed_during_playback(&f.samples);
+                }
                 handle.push_capture_frame(&f, true);
+            }
+            if watch_speech && self.vad.followup_candidate() {
+                self.stop_thinking_chime();
             }
         }
         if !quack_bg_stream {
@@ -5248,6 +5369,7 @@ impl Core {
             self.duplex.on_voice_done();
             self.go_idle();
         }
+        self.tick_thinking_chime(now);
         // Keep UI voice phase strictly synced with live session state so the voice bar is never
         // invisible while a live voice session is active.
         if self.quack_voice.is_some()
@@ -5308,7 +5430,7 @@ impl Core {
                     peak_prob = self.followup_peak_prob as f64,
                     peak_rms_dbfs = self.followup_peak_rms_dbfs as f64,
                     noise_floor_dbfs = self.vad.noise_floor_dbfs() as f64;
-                    "Quack multi-turn follow-up timed out quietly (peak_ms={}, peak_prob={:.2}, peak_rms={:.1}dBFS, floor={:.1}dBFS)",
+                    "Quack multi-turn follow-up timed out (peak_ms={}, peak_prob={:.2}, peak_rms={:.1}dBFS, floor={:.1}dBFS)",
                     self.followup_peak_sustained_ms,
                     self.followup_peak_prob,
                     self.followup_peak_rms_dbfs,
@@ -5317,7 +5439,17 @@ impl Core {
                 self.followup_peak_sustained_ms = 0;
                 self.followup_peak_prob = 0.0;
                 self.followup_peak_rms_dbfs = f32::NEG_INFINITY;
-                !self.duplex.is_followup() || self.listening_gate.is_speech_seen()
+                let speech_seen = !self.duplex.is_followup() || self.listening_gate.is_speech_seen();
+                // Only a completed exchange with an unanswered follow-up window gets a cue.
+                // Retractions, failed wakes, cancellations and terminal actions stay quiet.
+                if !speech_seen
+                    && !self.duplex.is_followup_speech_confirmed()
+                    && !self.duplex.is_mic_paused()
+                    && self.quack_voice.as_ref().is_some_and(|h| h.completed_confirmed_turns() > 0)
+                {
+                    self.play_voice_feedback(VoiceCue::ConversationEnd);
+                }
+                speech_seen
             };
             let should_auto_recover = speech_seen_without_reply
                 && !self.wedged_resume_retried
@@ -9185,6 +9317,229 @@ mod tests {
 
     #[cfg(feature = "qa")]
     #[test]
+    fn thinking_chime_waits_for_silence_and_repeats_only_once() {
+        let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+        core.quack_voice.as_ref().unwrap().mark_local_vad_eos();
+        core.handle(CoreEvent::QuackVoiceThinking);
+        let start = core.thinking_started_at.unwrap();
+        let mut advance = |ms, expected| {
+            core.tick_at(start + Duration::from_millis(ms));
+            let output = core.d.player.render_frames(14_400, 1);
+            assert_eq!(output.iter().any(|&s| s != 0), expected, "at {ms} ms");
+        };
+        advance(1_499, false);
+        advance(1_500, true);
+        advance(5_499, false);
+        advance(5_500, true);
+        advance(10_000, false);
+        assert_eq!(core.summary.cues, ["thinking", "thinking"]);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn thinking_chime_skips_fast_replies_and_resumed_speech() {
+        for event in [
+            CoreEvent::QuackVoiceSpeaking,
+            CoreEvent::QuackVoiceSpeechResumed,
+        ] {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            core.quack_voice.as_ref().unwrap().mark_local_vad_eos();
+            core.handle(CoreEvent::QuackVoiceThinking);
+            core.handle(event);
+            core.tick_at(Instant::now() + Duration::from_secs(2));
+            assert!(
+                core.d
+                    .player
+                    .render_frames(14_400, 1)
+                    .iter()
+                    .all(|&s| s == 0)
+            );
+            assert!(core.summary.cues.is_empty());
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn thinking_chime_stays_silent_if_speech_begins_before_the_deadline() {
+        let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+        core.quack_voice.as_ref().unwrap().mark_local_vad_eos();
+        core.handle(CoreEvent::QuackVoiceThinking);
+        let due = Instant::now() + Duration::from_millis(200);
+        core.thinking_chime_due = Some((due, false));
+        let stop =
+            audio::Clip::decode_for_speech(include_bytes!("../fixtures/e2e-stop-en.wav")).unwrap();
+        let start = stop.iter().position(|s| s.unsigned_abs() > 500).unwrap();
+        for (index, samples) in stop[start..].chunks_exact(320).take(10).enumerate() {
+            core.on_mic(
+                CaptureFrame {
+                    index: index as u64,
+                    samples: samples.to_vec().into(),
+                    level: audio::Level::of(samples),
+                },
+                false,
+            );
+        }
+        core.tick_at(due);
+        assert!(core.summary.cues.is_empty());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn thinking_chime_keeps_the_entire_stop_command_on_the_uplink() {
+        let (_dir, mut core, voice) = spawn_pcm_tap_core_with_chime(false);
+        core.quack_voice.as_ref().unwrap().mark_local_vad_eos();
+        core.handle(CoreEvent::QuackVoiceThinking);
+        core.tick_at(Instant::now() + Duration::from_millis(1_501));
+        let stop =
+            audio::Clip::decode_for_speech(include_bytes!("../fixtures/e2e-stop-en.wav")).unwrap();
+        let start = stop.iter().position(|s| s.unsigned_abs() > 500).unwrap() - 320;
+        let speech = &stop[start..start + 20 * 320];
+        for (index, samples) in speech.chunks_exact(320).enumerate() {
+            let rendered = core.d.player.render_frames(960, 1);
+            if index == 0 {
+                assert!(
+                    rendered.iter().any(|&s| s != 0),
+                    "cue must already be audible"
+                );
+            }
+            core.on_mic(
+                CaptureFrame {
+                    index: index as u64,
+                    samples: samples.to_vec().into(),
+                    level: audio::Level::of(samples),
+                },
+                false,
+            );
+        }
+        let expected: Vec<_> = speech.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while voice.pcm_bytes().len() < expected.len() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            voice.pcm_bytes() == expected,
+            "lost speech while the cue was playing"
+        );
+        core.tick_at(Instant::now() + Duration::from_secs(6));
+        assert_eq!(core.summary.cues, ["thinking"], "speech cancels the repeat");
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn voice_feedback_suppresses_quiet_modes_media_and_unconfirmed_wakes() {
+        use quack_agent::state::{FocusMode, SettingsPatch};
+        let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+        core.quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(SettingsPatch {
+                conversation_end_chime: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        core.handle(CoreEvent::QuackVoiceThinking);
+        core.tick_at(Instant::now() + Duration::from_secs(2));
+        assert!(core.summary.cues.is_empty(), "no actual speech after wake");
+        for cue in [VoiceCue::Thinking, VoiceCue::ConversationEnd] {
+            for quiet in [FocusMode::Sleep, FocusMode::DoNotDisturb] {
+                core.handle(CoreEvent::QuackFocus(quiet));
+                assert!(core.play_voice_feedback(cue).is_none());
+            }
+            core.handle(CoreEvent::QuackFocus(FocusMode::Off));
+            core.d.player.set_speaker_muted(true);
+            assert!(core.play_voice_feedback(cue).is_none());
+            core.d.player.set_speaker_muted(false);
+            core.handle(CoreEvent::QuackMediaPlaying(true));
+            assert!(core.play_voice_feedback(cue).is_none());
+            core.handle(CoreEvent::QuackMediaPlaying(false));
+        }
+        core.quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(SettingsPatch {
+                thinking_chime: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(core.play_voice_feedback(VoiceCue::Thinking).is_none());
+        core.handle(CoreEvent::QuackVoiceResumeListening);
+        core.tick_at(Instant::now() + Duration::from_secs(8));
+        assert_eq!(core.phase, Phase::Home);
+        assert!(core.summary.cues.is_empty());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn conversation_end_chime_follows_the_last_listening_window_and_is_traced_separately() {
+        use quack_agent::voice::VoiceEvent;
+        for enabled in [true, false] {
+            let (_dir, mut core, voice) = spawn_pcm_tap_core_with_chime(false);
+            if enabled {
+                core.quack
+                    .runtime()
+                    .ctx
+                    .settings
+                    .patch(quack_agent::state::SettingsPatch {
+                        conversation_end_chime: Some(true),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            let ctx = Arc::clone(&core.quack.runtime().ctx);
+            core.quack_voice.as_ref().unwrap().mark_local_vad_eos();
+            core.handle(CoreEvent::QuackVoiceThinking);
+            core.tick_at(Instant::now() + Duration::from_millis(1_501));
+            core.d.player.render_frames(14_400, 1);
+            voice
+                .tx
+                .send(VoiceEvent::InputTranscriptComplete(Some(
+                    "Two plus two?".into(),
+                )))
+                .unwrap();
+            voice
+                .tx
+                .send(VoiceEvent::OutputTranscript("Four.".into()))
+                .unwrap();
+            voice.tx.send(VoiceEvent::TurnComplete).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while ctx.traces.recent(1).is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let first = ctx.traces.recent(1).pop().unwrap();
+            assert_eq!(first.voice_cues, [VoiceCue::Thinking]);
+            assert!(
+                first.first_audio_ms.is_none(),
+                "feedback is not spoken audio"
+            );
+            core.handle(CoreEvent::QuackVoiceResumeListening);
+            let end = core.duplex.listen_deadline().unwrap();
+            core.tick_at(end - Duration::from_millis(1));
+            assert_eq!(core.phase, Phase::Listening);
+            assert_eq!(core.summary.cues, ["thinking"]);
+            core.tick_at(end + Duration::from_millis(1));
+            assert_eq!(core.phase, Phase::Home);
+            let audio = core.d.player.render_frames(14_400, 1);
+            assert_eq!(audio.iter().any(|&s| s != 0), enabled);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while ctx.traces.recent(2).len() < 2 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let diag = ctx.traces.snapshot(2);
+            assert_eq!(diag.recent_turns.len(), 2);
+            assert_eq!(
+                diag.recent_turns[0].voice_cues,
+                enabled
+                    .then_some(VoiceCue::ConversationEnd)
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
     fn thinking_streams_speech_over_background_media_while_holding_voice_or_earcon_render() {
         for aec_enabled in [false, true] {
             let (_dir, mut core, voice) = spawn_pcm_tap_core_with_chime(false);
@@ -11922,6 +12277,11 @@ mod tests {
         // Cold AEC3 must suppress hands-free Wake chime with reason="aec_cold", while Talk chimes.
         assert_eq!(core.wake_chime_decision(VoiceTrigger::Wake), (false, "aec_cold"));
         assert_eq!(core.wake_chime_decision(VoiceTrigger::Talk), (true, "talk"));
+        assert!(core.play_voice_feedback(VoiceCue::Thinking).is_none());
+        {
+            let _busy = audio_arc.lock().unwrap();
+            assert!(core.play_voice_feedback(VoiceCue::Thinking).is_none());
+        }
 
         // Post-AGC2 noise floor takes precedence over pre-AGC2 floor in reset_vad_for_listening().
         mic.set_ambient_noise_floor_dbfs(-60.0);

@@ -246,22 +246,51 @@ struct APIClientTests {
         #expect(state.isOwner == true)
     }
 
-    @Test("DeviceSettingsSnapshot decodes wake_chime and defaults to true when omitted")
-    func deviceSettingsWakeChimeDecoding() throws {
+    @Test("Voice feedback settings preserve defaults on older displays and round-trip independently")
+    func voiceFeedbackCoding() throws {
         let omitted = try JSONDecoder().decode(DeviceSettingsSnapshot.self, from: Data("{}".utf8))
         #expect(omitted.wakeChime == true)
+        #expect(omitted.thinkingChime == true)
+        #expect(omitted.conversationEndChime == false)
 
-        let off = try JSONDecoder().decode(
+        let legacy = try JSONDecoder().decode(
             DeviceSettingsSnapshot.self,
             from: Data(#"{"wake_chime": false}"#.utf8)
         )
-        #expect(off.wakeChime == false)
+        #expect(legacy.wakeChime == false)
+        #expect(legacy.thinkingChime == true)
+        #expect(legacy.conversationEndChime == false)
 
-        let on = try JSONDecoder().decode(
+        let settings = try JSONDecoder().decode(
             DeviceSettingsSnapshot.self,
-            from: Data(#"{"wake_chime": true}"#.utf8)
+            from: Data(#"{"wake_chime": true, "thinking_chime": false, "conversation_end_chime": true}"#.utf8)
         )
-        #expect(on.wakeChime == true)
+        #expect(settings.wakeChime == true)
+        #expect(settings.thinkingChime == false)
+        #expect(settings.conversationEndChime == true)
+        let fields = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(settings))
+        #expect(fields["wake_chime"] == .bool(true))
+        #expect(fields["thinking_chime"] == .bool(false))
+        #expect(fields["conversation_end_chime"] == .bool(true))
+    }
+
+    @Test("Changing voice feedback on one display leaves its wake sound and other displays alone")
+    func voiceFeedbackPatch() async throws {
+        let demo = DemoQuackAPIClient()
+        let otherURL = URL(string: "http://192.0.2.11:8080/")!
+        var expected = try await demo.fetchState(baseURL: baseURL, bearerToken: "demo").settings.settings
+        let other = try await demo.fetchState(baseURL: otherURL, bearerToken: "demo").settings.settings
+        _ = try await demo.invokeTool(
+            baseURL: baseURL, bearerToken: "demo", tool: "settings.patch",
+            args: ["thinking_chime": .bool(false), "conversation_end_chime": .bool(true)]
+        )
+        expected.thinkingChime = false
+        expected.conversationEndChime = true
+        expected.revision += 1
+        let updated = try await demo.fetchState(baseURL: baseURL, bearerToken: "demo")
+        let sibling = try await demo.fetchState(baseURL: otherURL, bearerToken: "demo")
+        #expect(updated.settings.settings == expected)
+        #expect(sibling.settings.settings == other)
     }
 
     @Test("Music rows offer account linking only when the provider supports it")

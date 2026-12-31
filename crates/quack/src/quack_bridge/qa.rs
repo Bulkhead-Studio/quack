@@ -237,6 +237,8 @@ impl QuackUiDriver {
                 "presence_empty_sleep_secs": s.presence_empty_sleep_secs,
                 "morning_weather_enabled": s.morning_weather_enabled,
                 "wake_chime": s.wake_chime,
+                "thinking_chime": s.thinking_chime,
+                "conversation_end_chime": s.conversation_end_chime,
             }),
         );
         self.invoke_qa_restore(

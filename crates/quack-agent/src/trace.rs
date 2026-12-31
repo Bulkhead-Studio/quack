@@ -179,6 +179,15 @@ pub enum WakeFeedbackKind {
     NotAddressedFollowup,
 }
 
+/// Feedback admitted to the local mixer, separate from the assistant's first audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceCue {
+    Wake,
+    Thinking,
+    ConversationEnd,
+}
+
 /// Summary of one tool call inside a turn trace (sanitized registered name + non-PII summary).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolTraceEntry {
@@ -408,6 +417,8 @@ pub struct TurnTrace {
     pub wake_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_feedback: Option<WakeFeedbackKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voice_cues: Vec<VoiceCue>,
 
     // --- Zero-PII quality & acoustic fields (NO raw speech text ever stored) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -652,6 +663,7 @@ impl ActiveTurnTimer {
                 wake_threshold: None,
                 wake_mode: None,
                 wake_feedback: None,
+                voice_cues: Vec::new(),
                 self_echo_ratio: None,
                 duplicate_tts_phrase: false,
                 repeated_unprompted_reply: false,

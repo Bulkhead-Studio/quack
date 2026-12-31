@@ -1410,18 +1410,9 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     render_wake_words(w, &out_dir, false);
 }
 
-fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
-    let save = |landscape_name, portrait_name| {
-        let (name, size) = if portrait {
-            (portrait_name, (800, 1280))
-        } else {
-            (landscape_name, (1280, 800))
-        };
-        render_and_save_at_size(w, out_dir, name, size)
-    };
-
+fn wake_words_fixture() -> WakeWordsPageView {
     // Wake Words manager with three active phrases across three languages.
-    w.set_wake_words_page(&WakeWordsPageView {
+    WakeWordsPageView {
         items: vec![
             WakeWordItemView {
                 id: "quack_he".into(),
@@ -1461,11 +1452,74 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
             },
         ],
         active_count: 3,
-        max_active: 4,
-        sensitivity: "normal".into(),
-        wake_chime: true,
-        toast: String::new(),
-    });
+        ..Default::default()
+    }
+}
+
+#[test]
+fn render_voice_feedback() {
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let fb = prepared.fb_window().unwrap();
+    let w = &prepared.screen;
+    w.set_still(true);
+    Screen::set_state(w, "home");
+    Screen::set_page(w, "wake-words");
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = |name: &'static str| {
+        let events = events.clone();
+        move |on| events.borrow_mut().push((name, on))
+    };
+    w.on_wake_chime_toggled(record("wake"));
+    w.on_thinking_chime_toggled(record("thinking"));
+    w.on_conversation_end_chime_toggled(record("end"));
+
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        fb.set_size(slint::PhysicalSize::new(size.0, size.1));
+        let mut page = wake_words_fixture();
+        for (lang, labels) in [
+            ("en", ["Wake sound", "Thinking sound", "Conversation ended"]),
+            ("he", ["צליל התעוררות", "צליל חשיבה", "סיום שיחה"]),
+            ("ru", ["Звук пробуждения", "Звук ожидания", "Конец разговора"]),
+        ] {
+            Screen::set_ui_language(w, lang);
+            w.set_wake_words_page(&page);
+            slint::platform::update_timers_and_animations();
+            let suffix = if lang == "en" { String::new() } else { format!("-{lang}") };
+            let filename = format!("voice-feedback-{orientation}{suffix}.png");
+            render_and_save_at_size(w, &out, &filename, size);
+            for label in labels {
+                let (x, y) = accessible_center(w, label, "Checkbox");
+                lane_b_dispatch_tap(w.window(), x, y);
+            }
+            assert_eq!(
+                events.take(),
+                [
+                    ("wake", !page.wake_chime),
+                    ("thinking", !page.thinking_chime),
+                    ("end", !page.conversation_end_chime),
+                ],
+                "{orientation} {lang}"
+            );
+            page.wake_chime = false;
+            page.thinking_chime = !page.thinking_chime;
+            page.conversation_end_chime = true;
+        }
+    }
+}
+
+fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
+    let save = |landscape_name, portrait_name| {
+        let (name, size) = if portrait {
+            (portrait_name, (800, 1280))
+        } else {
+            (landscape_name, (1280, 800))
+        };
+        render_and_save_at_size(w, out_dir, name, size)
+    };
+
+    w.set_wake_words_page(&wake_words_fixture());
     w.set_wake_enroll(&WakeEnrollView::default());
     w.set_page("wake-words");
     let page = save("29-wake-words-page.png", "33-portrait-wake-words.png");
@@ -1479,14 +1533,7 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
     }
 
     // 29a. Empty Wake Words page (no legacy third-party built-in wake words)
-    w.set_wake_words_page(&WakeWordsPageView {
-        items: vec![],
-        active_count: 0,
-        max_active: 4,
-        sensitivity: "normal".into(),
-        wake_chime: true,
-        toast: String::new(),
-    });
+    w.set_wake_words_page(&WakeWordsPageView::default());
     w.set_wake_enroll(&WakeEnrollView::default());
     w.set_page("wake-words");
     let empty_page = save("29b-wake-words-empty.png", "33b-portrait-wake-words-empty.png");

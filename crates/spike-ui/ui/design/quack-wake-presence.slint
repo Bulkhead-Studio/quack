@@ -189,12 +189,71 @@ component WakeWordCard inherits Rectangle {
     }
 }
 
+component VoiceFeedbackToggle inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> checked;
+    in property <bool> rtl;
+    in property <bool> still;
+    callback toggled(bool);
+
+    height: 72px;
+    border-radius: 12px;
+    background: row-touch.pressed ? Theme.raised-bg : transparent;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-description: root.hint;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggled(!root.checked); }
+
+    VerticalLayout {
+        x: root.rtl ? 92px : 20px;
+        width: parent.width - 112px;
+        height: parent.height;
+        spacing: 4px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-size: 20px;
+            font-weight: 600;
+            color: Theme.ink-white;
+            horizontal-alignment: root.rtl ? right : left;
+            overflow: elide;
+        }
+        Text {
+            text: root.hint;
+            font-size: 14px;
+            font-weight: 500;
+            color: root.checked ? Theme.panel-accent : Theme.idle-ink;
+            horizontal-alignment: root.rtl ? right : left;
+            overflow: elide;
+        }
+    }
+
+    row-touch := TouchArea {
+        clicked => {
+            Feedback.tap();
+            root.toggled(!root.checked);
+        }
+    }
+    QuackToggleSwitch {
+        x: root.rtl ? 20px : parent.width - self.width - 20px;
+        y: (parent.height - self.height) / 2;
+        checked: root.checked;
+        still: root.still;
+        toggled(on) => { root.toggled(on); }
+    }
+}
+
 export component QuackWakeWordsPage inherits Rectangle {
     in property <[WakeWordRow]> items: [];
     in property <int> active-count: 1;
     in property <int> max-active: 4;
     in property <string> sensitivity: "normal";
     in property <bool> wake-chime: true;
+    in property <bool> thinking-chime: true;
+    in property <bool> conversation-end-chime: false;
     in property <string> ui-lang: "en";
     in property <string> toast: "";
     in property <bool> still: Feedback.reduced-motion;
@@ -204,6 +263,8 @@ export component QuackWakeWordsPage inherits Rectangle {
     callback delete-clicked(string);
     callback sensitivity-changed(string);
     callback wake-chime-toggled(bool);
+    callback thinking-chime-toggled(bool);
+    callback conversation-end-chime-toggled(bool);
     callback record-new-clicked();
     callback back();
     callback talk-clicked();
@@ -213,13 +274,9 @@ export component QuackWakeWordsPage inherits Rectangle {
     property <bool> is-rtl: root.ui-lang == "he";
     property <length> pad-x: root.width >= 900px ? 48px : 32px;
     property <length> content-w: root.width - root.pad-x * 2;
-    property <length> bottom-dock-h: root.cols >= 2 ? 132px : 226px;
+    property <length> bottom-dock-h: root.height - voice-feedback.y + 16px;
     out property <length> record-button-x: root.width - 24px - record-button.width;
 
-    property <string> lbl-wake-sound: root.ui-lang == "he" ? "צליל התעוררות"
-        : root.ui-lang == "ru" ? "Звук пробуждения" : "Wake Sound";
-    property <string> lbl-wake-sound-sub: root.ui-lang == "he" ? "צליל עדין בעת האזנה"
-        : root.ui-lang == "ru" ? "Мягкий сигнал при активации" : "Soft chime when listening";
     property <string> lbl-sensitivity: root.ui-lang == "he" ? "רגישות"
         : root.ui-lang == "ru" ? "ЧУВСТВИТЕЛЬНОСТЬ" : "SENSITIVITY";
     property <string> lbl-less: root.ui-lang == "he" ? "פחות"
@@ -353,76 +410,70 @@ export component QuackWakeWordsPage inherits Rectangle {
         }
     }
 
-    // Bottom Wake Sound toggle card (symmetrical 2-column row with Sensitivity in landscape, stacked in portrait).
-    wake-chime-card := Rectangle {
-        width: root.cols >= 2 ? (root.content-w - 20px) / 2 : root.content-w;
-        height: root.cols >= 2 ? 92px : 82px;
-        x: root.cols >= 2
-            ? (root.is-rtl ? (root.pad-x + root.content-w - self.width) : root.pad-x)
-            : root.pad-x;
-        y: root.cols >= 2 ? (parent.height - 116px) : (parent.height - 210px);
+    voice-feedback := Rectangle {
+        x: root.pad-x;
+        y: sensitivity-card.y - self.height - 16px;
+        width: root.content-w;
+        height: 36px + wake-sound.height * (self.stacked ? 3 : 1);
         border-radius: 16px;
-        background: wake-chime-touch.pressed ? Theme.raised-bg : Theme.panel;
-        border-width: 0px;
+        background: Theme.panel;
+        property <bool> stacked: root.cols == 1;
+        property <length> item-w: self.width / (self.stacked ? 1 : 3);
 
-        wake-chime-touch := TouchArea {
-            accessible-role: checkbox;
-            accessible-label: root.lbl-wake-sound;
-            accessible-checked: root.wake-chime;
-            accessible-action-default => {
-                Feedback.tap();
-                root.wake-chime-toggled(!root.wake-chime);
-            }
-            clicked => {
-                Feedback.tap();
-                root.wake-chime-toggled(!root.wake-chime);
-            }
+        Text {
+            x: 20px;
+            y: 12px;
+            width: parent.width - 40px;
+            text: root.is-rtl ? "צלילי משוב" : root.ui-lang == "ru" ? "ЗВУКОВЫЕ СИГНАЛЫ" : "VOICE FEEDBACK";
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 1.2px;
+            color: Theme.idle-ink;
+            horizontal-alignment: root.is-rtl ? right : left;
         }
 
-        VerticalLayout {
-            x: root.is-rtl ? 92px : 20px;
-            width: parent.width - 112px;
-            height: parent.height;
-            spacing: 4px;
-            alignment: center;
-
-            Text {
-                text: root.lbl-wake-sound;
-                font-size: 20px;
-                font-weight: 600;
-                color: Theme.ink-white;
-                horizontal-alignment: root.is-rtl ? right : left;
-                overflow: elide;
-            }
-
-            Text {
-                text: root.lbl-wake-sound-sub;
-                font-size: 14px;
-                font-weight: 500;
-                color: root.wake-chime ? Theme.panel-accent : Theme.idle-ink;
-                horizontal-alignment: root.is-rtl ? right : left;
-                overflow: elide;
-            }
-        }
-
-        QuackToggleSwitch {
-            x: root.is-rtl ? 20px : (parent.width - 20px - 56px);
-            y: (parent.height - 32px) / 2;
-            checked: root.wake-chime;
+        wake-sound := VoiceFeedbackToggle {
+            x: root.is-rtl ? parent.width - self.width : 0px;
+            y: 32px;
+            width: parent.item-w;
+            rtl: root.is-rtl;
             still: root.still;
-            toggled(on) => {
-                root.wake-chime-toggled(on);
-            }
+            label: root.is-rtl ? "צליל התעוררות" : root.ui-lang == "ru" ? "Звук пробуждения" : "Wake sound";
+            hint: root.is-rtl ? "כשקוואק שומע את מילת ההפעלה"
+                : root.ui-lang == "ru" ? "Когда Квак слышит своё имя" : "When Quack hears the wake word";
+            checked: root.wake-chime;
+            toggled(on) => { root.wake-chime-toggled(on); }
+        }
+        thinking-sound := VoiceFeedbackToggle {
+            x: parent.stacked ? 0px : parent.item-w;
+            y: wake-sound.y + (parent.stacked ? self.height : 0px);
+            width: parent.item-w;
+            rtl: root.is-rtl;
+            still: root.still;
+            label: root.is-rtl ? "צליל חשיבה" : root.ui-lang == "ru" ? "Звук ожидания" : "Thinking sound";
+            hint: root.is-rtl ? "כשהתשובה מתעכבת"
+                : root.ui-lang == "ru" ? "Если ответ задерживается" : "When a reply takes a moment";
+            checked: root.thinking-chime;
+            toggled(on) => { root.thinking-chime-toggled(on); }
+        }
+        VoiceFeedbackToggle {
+            x: root.is-rtl ? 0px : parent.width - self.width;
+            y: thinking-sound.y + (parent.stacked ? self.height : 0px);
+            width: parent.item-w;
+            rtl: root.is-rtl;
+            still: root.still;
+            label: root.is-rtl ? "סיום שיחה" : root.ui-lang == "ru" ? "Конец разговора" : "Conversation ended";
+            hint: root.is-rtl ? "בתום ההמתנה לשאלת המשך"
+                : root.ui-lang == "ru" ? "Когда Квак перестаёт слушать" : "When follow-up listening ends";
+            checked: root.conversation-end-chime;
+            toggled(on) => { root.conversation-end-chime-toggled(on); }
         }
     }
 
-    // Bottom Sensitivity bar (side-by-side with Wake Sound in landscape, full-width below in portrait).
-    Rectangle {
-        width: root.cols >= 2 ? (root.content-w - wake-chime-card.width - 20px) : root.content-w;
+    sensitivity-card := Rectangle {
+        width: root.content-w;
         height: 92px;
-        x: root.cols >= 2
-            ? (root.is-rtl ? root.pad-x : (root.pad-x + wake-chime-card.width + 20px))
-            : root.pad-x;
+        x: root.pad-x;
         y: parent.height - 116px;
         border-radius: 16px;
         background: Theme.panel;

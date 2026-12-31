@@ -780,6 +780,12 @@ pub struct DeviceSettings {
     /// `[quack.wake].wake_chime` in `quack.toml` acts as the install default until overridden.
     #[serde(default)]
     pub wake_chime_explicit: bool,
+    /// Play a soft cue when a voice response takes a moment.
+    #[serde(default = "default_true")]
+    pub thinking_chime: bool,
+    /// Play a closing cue when Quack stops listening for a follow-up.
+    #[serde(default)]
+    pub conversation_end_chime: bool,
     #[serde(default)]
     pub screensaver_enabled: bool,
     #[serde(default = "default_screensaver_idle_seconds")]
@@ -961,6 +967,8 @@ impl Default for DeviceSettings {
             wake_sensitivity: default_wake_sensitivity(),
             wake_chime: true,
             wake_chime_explicit: false,
+            thinking_chime: true,
+            conversation_end_chime: false,
             screensaver_enabled: false,
             screensaver_idle_seconds: default_screensaver_idle_seconds(),
             screensaver_slide_seconds: default_screensaver_slide_seconds(),
@@ -1038,6 +1046,8 @@ pub struct SettingsPatch {
     pub wake_sensitivity: Option<String>,
     /// Toggle the soft audible wake chime on hands-free wake-word detection.
     pub wake_chime: Option<bool>,
+    pub thinking_chime: Option<bool>,
+    pub conversation_end_chime: Option<bool>,
     pub screensaver_enabled: Option<bool>,
     pub screensaver_idle_seconds: Option<u32>,
     pub screensaver_slide_seconds: Option<u32>,
@@ -1856,6 +1866,12 @@ impl SettingsStore {
             if let Some(v) = patch.wake_chime {
                 cur.wake_chime = v;
                 cur.wake_chime_explicit = true;
+            }
+            if let Some(v) = patch.thinking_chime {
+                cur.thinking_chime = v;
+            }
+            if let Some(v) = patch.conversation_end_chime {
+                cur.conversation_end_chime = v;
             }
             if let Some(v) = patch.screensaver_enabled {
                 cur.screensaver_enabled = v;
@@ -6765,6 +6781,43 @@ path = "take-2.wav"
             .play_pack_entry_with_options(101, single_entry, "en", "clock", true)
             .unwrap();
         assert_eq!((p_single_2.image_index, p_single_2.take_index), (0, 0));
+    }
+
+    #[test]
+    fn voice_feedback_settings_load_legacy_defaults_and_persist_independently() {
+        let mut legacy = serde_json::to_value(DeviceSettings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("thinking_chime");
+        legacy.as_object_mut().unwrap().remove("conversation_end_chime");
+        let parsed: DeviceSettings = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.thinking_chime);
+        assert!(!parsed.conversation_end_chime);
+
+        let dir = tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        let patched = store
+            .patch(SettingsPatch {
+                thinking_chime: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!patched.thinking_chime);
+        assert!(!patched.conversation_end_chime);
+        store
+            .patch(SettingsPatch {
+                conversation_end_chime: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let reloaded = SettingsStore::open(dir.path()).unwrap();
+        let current = reloaded.get();
+        assert!(!current.thinking_chime);
+        assert!(current.conversation_end_chime);
+        assert!(current.wake_chime);
+        assert!(!current.wake_chime_explicit);
+        let undone = reloaded.undo().unwrap();
+        assert!(!undone.thinking_chime);
+        assert!(!undone.conversation_end_chime);
+        assert!(reloaded.undo().unwrap().thinking_chime);
     }
 
     #[test]

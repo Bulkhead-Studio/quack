@@ -7,6 +7,46 @@
 use super::*;
 use crate::wake_models::WakeWordModelInfo;
 
+/// A display can opt in before upgrading. Older builds rewrite settings.json without
+/// unknown keys, so keep the request separate until the running app can persist it.
+pub(super) fn apply_pending_voice_feedback(
+    dir: &Path,
+    settings: &quack_agent::state::SettingsStore,
+) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Feedback {
+        wake_chime: bool,
+        thinking_chime: bool,
+        conversation_end_chime: bool,
+    }
+
+    let path = dir.join("pending-voice-feedback.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let request: Feedback = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let current = settings.get();
+    if !current.wake_chime_explicit
+        || current.wake_chime != request.wake_chime
+        || current.thinking_chime != request.thinking_chime
+        || current.conversation_end_chime != request.conversation_end_chime
+    {
+        settings.patch(SettingsPatch {
+            expected_revision: Some(current.revision),
+            wake_chime: Some(request.wake_chime),
+            thinking_chime: Some(request.thinking_chime),
+            conversation_end_chime: Some(request.conversation_end_chime),
+            ..Default::default()
+        })?;
+    }
+    std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    log::info!(event = "voice_feedback_applied"; "Applied pending voice feedback preferences");
+    Ok(())
+}
+
 // Background discovery can change the base list without a reload. Re-enrollment
 // can change probe contents without changing the paths. Both invalidate the view.
 #[derive(PartialEq)]
@@ -512,6 +552,34 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_voice_feedback_is_applied_once_and_rejects_unrelated_settings() {
+        use quack_agent::state::SettingsStore;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending-voice-feedback.json");
+        let settings = SettingsStore::open(dir.path()).unwrap();
+        let mut request = json!({
+            "wake_chime": true, "thinking_chime": true, "conversation_end_chime": true,
+            "muted": false,
+        });
+        std::fs::write(&path, request.to_string()).unwrap();
+        assert!(apply_pending_voice_feedback(dir.path(), &settings).is_err());
+        assert!(path.exists());
+        assert_eq!(settings.undo_depth(), 0);
+
+        request.as_object_mut().unwrap().remove("muted");
+        std::fs::write(&path, request.to_string()).unwrap();
+        apply_pending_voice_feedback(dir.path(), &settings).unwrap();
+        assert!(!path.exists());
+        let store = SettingsStore::open(dir.path()).unwrap();
+        let on = store.get();
+        assert!(on.wake_chime && on.thinking_chime && on.conversation_end_chime);
+        assert_eq!(store.undo_depth(), 1);
+        store.undo().unwrap();
+        apply_pending_voice_feedback(dir.path(), &store).unwrap();
+        assert!(!store.get().conversation_end_chime);
+    }
 
     fn test_probe(id: &str, phrase: &str) -> wakeword::WhisperPhraseProbe {
         wakeword::WhisperPhraseProbe {

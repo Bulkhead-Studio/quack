@@ -11409,6 +11409,16 @@ mod wave2_bridge_tests {
         driver.sync_now(screen);
         assert!(controller.wake_chime());
         assert!(screen.get_wake_words_chime());
+        assert!(screen.get_thinking_chime());
+        assert!(!screen.get_conversation_end_chime());
+
+        screen.invoke_thinking_chime_toggled(false);
+        screen.invoke_conversation_end_chime_toggled(true);
+        controller.flush_touch_queue();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(screen.get_wake_words_chime());
+        assert!(!screen.get_thinking_chime());
+        assert!(screen.get_conversation_end_chime());
 
         // Toggling OFF via device touchscreen callback persists and projects wake_chime=false.
         screen.invoke_wake_chime_toggled(false);
@@ -11419,15 +11429,17 @@ mod wave2_bridge_tests {
         assert!(controller.runtime.ctx.settings.get().wake_chime_explicit);
         assert!(!screen.get_wake_words_chime());
 
-        // Toggling ON via Companion/settings.patch projects wake_chime=true immediately.
+        // Companion settings project all three preferences immediately.
         let patched = controller.invoke_sync(
             CallerPrincipal::TouchUi,
             "settings.patch",
-            json!({ "wake_chime": true }),
+            json!({ "wake_chime": true, "thinking_chime": true, "conversation_end_chime": true }),
         );
         assert!(patched.ok, "{:?}", patched.output);
         driver.poll(screen, crate::core::Phase::Home);
         assert!(controller.wake_chime());
         assert!(screen.get_wake_words_chime());
+        assert!(screen.get_thinking_chime());
+        assert!(screen.get_conversation_end_chime());
     }
 }

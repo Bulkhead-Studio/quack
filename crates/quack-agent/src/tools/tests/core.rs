@@ -474,18 +474,30 @@ async fn wake_tools_enforce_four_slot_cap_sensitivity_undo_and_language_hint() {
     assert_eq!(listed.output["models"].as_array().unwrap().len(), 2);
     assert_eq!(listed.output["active"], json!(["hey_quack", "quack_he"]));
     assert_eq!(listed.output["wake_chime"], json!(true));
+    assert_eq!(listed.output["thinking_chime"], true);
+    assert_eq!(listed.output["conversation_end_chime"], false);
 
-    // Toggle wake_chime via settings.patch + verify wake.list & settings.undo.
-    let disabled = rt
-        .invoke(CallerPrincipal::TouchUi, "settings.patch", json!({ "wake_chime": false }))
+    // All three feedback settings are visible in wake.list and undo as a single patch.
+    let patched = rt
+        .invoke(
+            CallerPrincipal::TouchUi,
+            "settings.patch",
+            json!({ "wake_chime": false, "thinking_chime": false, "conversation_end_chime": true }),
+        )
         .await;
-    assert!(disabled.ok);
-    assert_eq!(disabled.output["settings"]["wake_chime"], json!(false));
-    let listed_off = rt.invoke(CallerPrincipal::ExternalMcp, "wake.list", json!({})).await;
-    assert_eq!(listed_off.output["wake_chime"], json!(false));
+    assert!(patched.ok);
+    let updated = rt.invoke(CallerPrincipal::ExternalMcp, "wake.list", json!({})).await;
+    for settings in [&patched.output["settings"], &updated.output] {
+        assert_eq!(settings["wake_chime"], false);
+        assert_eq!(settings["thinking_chime"], false);
+        assert_eq!(settings["conversation_end_chime"], true);
+    }
     let undone_chime = rt.invoke(CallerPrincipal::TouchUi, "settings.undo", json!({})).await;
     assert!(undone_chime.ok);
-    assert!(rt.ctx.settings.get().wake_chime);
+    let restored = rt.ctx.settings.get();
+    assert!(restored.wake_chime);
+    assert!(restored.thinking_chime);
+    assert!(!restored.conversation_end_chime);
 
     // Even if persisted settings contain a stale/unavailable ID (split-brain), wake.list
     // aligns `active` with the backend's actual active models.

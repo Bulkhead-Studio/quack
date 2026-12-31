@@ -577,12 +577,16 @@ export component CompanionWindow inherits Window {
     in property <int> wake-words-max-active: 4;
     in property <string> wake-words-sensitivity: "normal";
     in property <bool> wake-words-chime: true;
+    in property <bool> thinking-chime: true;
+    in property <bool> conversation-end-chime: false;
     in property <string> wake-words-toast: "";
     callback wake-word-toggled(string, bool);
     callback wake-word-add-voice-clicked(string);
     callback wake-word-deleted(string);
     callback wake-sensitivity-selected(string);
     callback wake-chime-toggled(bool);
+    callback thinking-chime-toggled(bool);
+    callback conversation-end-chime-toggled(bool);
     callback wake-record-new-clicked();
     in property <bool> wake-enroll-open: false;
     in property <int> wake-enroll-step: 1;
@@ -3760,6 +3764,8 @@ export component CompanionWindow inherits Window {
             max-active: root.wake-words-max-active;
             sensitivity: root.wake-words-sensitivity;
             wake-chime: root.wake-words-chime;
+            thinking-chime: root.thinking-chime;
+            conversation-end-chime: root.conversation-end-chime;
             ui-lang: root.ui-lang;
             toast: root.wake-words-toast;
             still: root.quiet-motion;
@@ -3769,6 +3775,8 @@ export component CompanionWindow inherits Window {
             delete-clicked(id) => { root.wake-word-deleted(id); }
             sensitivity-changed(level) => { root.wake-sensitivity-selected(level); }
             wake-chime-toggled(on) => { root.wake-chime-toggled(on); }
+            thinking-chime-toggled(on) => { root.thinking-chime-toggled(on); }
+            conversation-end-chime-toggled(on) => { root.conversation-end-chime-toggled(on); }
             record-new-clicked => { root.wake-record-new-clicked(); }
             back => { root.move-shell(-1); }
             talk-clicked => { root.talk-clicked(); }

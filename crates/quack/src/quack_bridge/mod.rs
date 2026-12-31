@@ -354,6 +354,11 @@ impl QuackApplianceController {
             .ctx
             .settings
             .seed_wake_chime_default(cfg.quack.wake.wake_chime);
+        if production
+            && apply_pending_voice_feedback(&runtime.ctx.data_dir, &runtime.ctx.settings).is_err()
+        {
+            log::warn!(event = "voice_feedback_pending"; "Could not apply pending voice feedback preferences");
+        }
         let initial_packs_fp = media::packs_dir_fingerprint(&packs_dir);
         discover_local_sound_packs(&packs_dir, &runtime);
         #[cfg(feature = "qa")]

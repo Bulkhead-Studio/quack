@@ -2080,6 +2080,63 @@ mod tests {
 
     #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
     #[test]
+    fn warm_thinking_chime_rejects_echo_and_preserves_stop() {
+        use crate::virtual_room::{
+            Downmixer48To16, VirtualRoomProfile, double_talk_correlation_and_retention, erle_db,
+            synth_speech_band_16k,
+        };
+        use crate::{ChannelPick, Clip, FRAME_SAMPLES, Level};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quack");
+        let cue = Clip::from_wav(&root.join("assets/system-cues/thinking.wav")).unwrap();
+        let (stop, rate) =
+            crate::wav::read_mono(&root.join("fixtures/e2e-stop-en.wav"), ChannelPick::Average)
+                .unwrap();
+        assert_eq!(rate, CAPTURE_RATE);
+        let second = rate as usize;
+        // Warm AEC3 with a reply, then replay both pulses of the thinking cue after a
+        // quiet gap. Only the repeat four seconds later overlaps the spoken command.
+        let mut far = synth_speech_band_16k(3 * second, 0xCAFE_5555, 0.55);
+        let first = far.len() + 3 * second / 2;
+        let repeat = first + 4 * second;
+        for at in [first, repeat] {
+            far.resize(at, 0);
+            Downmixer48To16::new().push_interleaved(&cue.samples, 1, &mut far);
+        }
+        let window = second / 2; // Include the delayed echo and speech tail.
+        far.resize(repeat + window, 0);
+        let onset = stop.iter().position(|s| s.unsigned_abs() > 500).unwrap();
+        let start = onset.saturating_sub(FRAME_SAMPLES);
+        let mut near = vec![0; repeat];
+        near.extend(stop[start..start + window].iter().map(|s| s / 2));
+        let (raw, out, _) = run_virtual_room_aec3(
+            VirtualRoomProfile::thinksmart_75pct(),
+            &far,
+            &near,
+            Some(40),
+            false,
+        );
+
+        let echo = &out[first..first + window];
+        let erle = erle_db(&raw[first..first + window], echo);
+        let residual = Level::of(echo).rms_dbfs;
+        let (corr, retention) =
+            double_talk_correlation_and_retention(&near[repeat..], &out[repeat..]);
+        eprintln!(
+            "thinking cue ERLE={erle:.1} dB, residual={residual:.1} dBFS, stop correlation={corr:.3}, retention={retention:.3}"
+        );
+        assert!(
+            erle >= 10.0 && residual < -45.0,
+            "thinking cue leaked into the mic"
+        );
+        assert!(
+            corr >= 0.70 && retention >= 0.50,
+            "thinking cue masked the spoken stop"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
     fn cold_aec3_breath_gate_suppresses_turn1_without_losing_double_talk() {
         use crate::virtual_room::{
             VirtualAcousticRoom, VirtualRoomProfile, synth_speech_band_16k,

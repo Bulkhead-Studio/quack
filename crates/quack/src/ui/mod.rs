@@ -401,6 +401,8 @@ pub struct WakeWordsPageView {
     pub max_active: i32,
     pub sensitivity: String,
     pub wake_chime: bool,
+    pub thinking_chime: bool,
+    pub conversation_end_chime: bool,
     pub toast: String,
 }
 
@@ -412,6 +414,8 @@ impl Default for WakeWordsPageView {
             max_active: 4,
             sensitivity: "normal".into(),
             wake_chime: true,
+            thinking_chime: true,
+            conversation_end_chime: false,
             toast: String::new(),
         }
     }
@@ -995,6 +999,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_wake_word_deleted(&self, f: impl Fn(String) + 'static);
     fn on_wake_sensitivity_selected(&self, f: impl Fn(String) + 'static);
     fn on_wake_chime_toggled(&self, f: impl Fn(bool) + 'static);
+    fn on_thinking_chime_toggled(&self, f: impl Fn(bool) + 'static);
+    fn on_conversation_end_chime_toggled(&self, f: impl Fn(bool) + 'static);
     fn on_wake_record_new_clicked(&self, f: impl Fn() + 'static);
     fn on_wake_enroll_preset_selected(&self, f: impl Fn(i32) + 'static);
     fn on_wake_enroll_custom_clicked(&self, f: impl Fn() + 'static);
@@ -1538,6 +1544,8 @@ macro_rules! impl_screen {
                     obj.insert("presence_ultrasonic_pet_pause".into(), serde_json::json!(self.get_quack_presence_ultrasonic_pet_pause()));
                     obj.insert("presence_empty_sleep_secs".into(), serde_json::json!(self.get_quack_presence_empty_sleep_secs()));
                     obj.insert("wake_chime".into(), serde_json::json!(self.get_wake_words_chime()));
+                    obj.insert("thinking_chime".into(), serde_json::json!(self.get_thinking_chime()));
+                    obj.insert("conversation_end_chime".into(), serde_json::json!(self.get_conversation_end_chime()));
                     obj.insert("companion_open".into(), serde_json::json!(self.get_quack_companion_open()));
                     obj.insert("companion_qr_ready".into(), serde_json::json!(self.get_quack_companion_qr_image().size().width > 0));
                     obj.insert("companion_address".into(), serde_json::json!(self.get_quack_companion_address().as_str()));
@@ -3493,6 +3501,8 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_wake_words_max_active(self, v.max_active);
                 $m::CompanionWindow::set_wake_words_sensitivity(self, v.sensitivity.as_str().into());
                 $m::CompanionWindow::set_wake_words_chime(self, v.wake_chime);
+                $m::CompanionWindow::set_thinking_chime(self, v.thinking_chime);
+                $m::CompanionWindow::set_conversation_end_chime(self, v.conversation_end_chime);
                 $m::CompanionWindow::set_wake_words_toast(self, v.toast.as_str().into());
             }
             fn set_wake_enroll(&self, v: &WakeEnrollView) {
@@ -3568,6 +3578,12 @@ macro_rules! impl_screen {
             }
             fn on_wake_chime_toggled(&self, f: impl Fn(bool) + 'static) {
                 $m::CompanionWindow::on_wake_chime_toggled(self, f)
+            }
+            fn on_thinking_chime_toggled(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_thinking_chime_toggled(self, f)
+            }
+            fn on_conversation_end_chime_toggled(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_conversation_end_chime_toggled(self, f)
             }
             fn on_wake_record_new_clicked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_wake_record_new_clicked(self, f)
@@ -4816,10 +4832,7 @@ mod tests {
                 read_only: true,
             }],
             active_count: 1,
-            max_active: 4,
-            sensitivity: "normal".into(),
-            wake_chime: true,
-            toast: String::new(),
+            ..Default::default()
         };
         let settings = QuackSettingsView {
             clock_face: "minimal".into(),

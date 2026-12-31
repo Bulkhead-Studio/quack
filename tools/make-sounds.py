@@ -4,7 +4,7 @@
 """Synthesizes a character's sounds into <dir>/*.wav (48 kHz, 16-bit mono).
 
 Soft, short sounds made of a few partials with a gentle attack and an exponential decay
-(marimba- and bell-like), a little low-pass and a short room tail, all at the same peak level.
+(marimba- and bell-like), a little low-pass and a short room tail, with per-cue peak levels.
 The body plays <character>/sounds/<name>.wav when the file is there and its own plain tones
 otherwise, so any file can be replaced by hand (same name, any rate, mono or stereo).
 
@@ -126,7 +126,7 @@ def soften(buf):
 
 
 def soften_short(buf):
-    """Gentle 4.5 kHz low-pass and a brief airy room tail (~140 ms) for the wake chime."""
+    """Gentle 4.5 kHz low-pass and a brief airy room tail (~140 ms) for voice feedback."""
     a = math.exp(-2 * math.pi * 4500 / RATE)
     y, out = 0.0, []
     for v in buf:
@@ -140,7 +140,10 @@ def soften_short(buf):
     return out
 
 
-GAIN = {"wake": 0.78, "tap": 0.8, "home": 0.7, "reminder": 1.25, "tick": 0.45}  # relative to PEAK
+GAIN = {  # relative to PEAK
+    "wake": 0.78, "thinking": 0.32, "conversation_end": 0.34,
+    "tap": 0.8, "home": 0.7, "reminder": 1.25, "tick": 0.45,
+}
 
 
 def finish(buf, name=""):
@@ -174,6 +177,11 @@ SOUNDS = {
     # "I'm listening": two soft rising velvet chime notes (E5 -> A5, ~495 ms, -11.3 dBFS peak).
     "wake": lambda: mix([(0.0, velvet_note(E5, 0.24, vel=0.82, decay=7.5)),
                          (0.085, velvet_note(A5, 0.36, vel=1.0, decay=6.0))]),
+    # Waiting for a reply. Repeat the first wake tone softly, with a lighter second pulse.
+    "thinking": lambda: mix([(0.0, velvet_note(E5, 0.085, decay=10)),
+                             (0.09, velvet_note(E5, 0.09, vel=0.8, decay=10))]),
+    # Follow-up listening closed. Let the last wake tone settle an octave lower.
+    "conversation_end": lambda: velvet_note(A4, 0.16, decay=10),
     # Something went wrong / Home Assistant does not answer: two falling notes, a minor third.
     "error": lambda: mix([(0.0, note(A4, 0.4, vel=0.9)), (0.14, note(F4, 0.6, vel=0.9))]),
     # Not understood and nobody else to ask (no reflex, no Home Assistant): two low muted taps.
@@ -228,10 +236,10 @@ def main():
             print(f"unknown sound: {name}", file=sys.stderr)
             sys.exit(2)
         raw = SOUNDS[name]()
-        # The bubbles and the tick stay dry; wake uses a shorter airy room tail.
+        # The bubbles and the tick stay dry. Voice feedback has a shorter airy room tail.
         if name in ("tap", "home", "tick"):
             shaped = raw
-        elif name == "wake":
+        elif name in ("wake", "thinking", "conversation_end"):
             shaped = soften_short(raw)
         else:
             shaped = soften(raw)

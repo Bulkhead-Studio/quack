@@ -380,6 +380,8 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .and_then(Value::as_str)
                             .map(String::from),
                         wake_chime: args.get("wake_chime").and_then(Value::as_bool),
+                        thinking_chime: args.get("thinking_chime").and_then(Value::as_bool),
+                        conversation_end_chime: args.get("conversation_end_chime").and_then(Value::as_bool),
                         screensaver_enabled: args
                             .get("screensaver_enabled")
                             .and_then(Value::as_bool),
@@ -588,6 +590,8 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "custom_wake_phrases": { "type": "array", "items": { "type": "string" }, "description": "Up to 4 zero-training text wake phrases in any language (EN/HE/RU/etc.)." },
                     "wake_sensitivity": { "type": "string", "enum": ["less", "normal", "more"], "description": "Household wake sensitivity." },
                     "wake_chime": { "type": "boolean", "description": "Play a soft chime when hands-free wake word triggers (suppressed in Do Not Disturb and Sleep)." },
+                    "thinking_chime": { "type": "boolean", "description": "Play a soft cue when a voice response takes a moment." },
+                    "conversation_end_chime": { "type": "boolean", "description": "Play a closing cue when Quack stops listening for a follow-up." },
                     "screensaver_enabled": { "type": "boolean", "description": "Enable ambient photo screensaver after idle timeout." },
                     "screensaver_idle_seconds": { "type": "integer", "description": "Idle seconds before screensaver starts (0..3600)." },
                     "screensaver_slide_seconds": { "type": "integer", "description": "Seconds per photo slide (5..300)." },

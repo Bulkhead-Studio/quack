@@ -257,6 +257,18 @@ impl QuackApplianceController {
         }
         {
             let c = Arc::clone(&controller);
+            screen.on_thinking_chime_toggled(move |enabled| {
+                c.invoke_touch("settings.patch", json!({ "thinking_chime": enabled }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_conversation_end_chime_toggled(move |enabled| {
+                c.invoke_touch("settings.patch", json!({ "conversation_end_chime": enabled }));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
             screen.on_wake_word_deleted(move |id| {
                 c.invoke_touch("wake.delete", json!({ "id": id }));
             });
