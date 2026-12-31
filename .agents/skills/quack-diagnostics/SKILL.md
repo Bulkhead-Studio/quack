@@ -35,6 +35,10 @@ python3 tools/quack-eval.py --gate regressions --activity voice-feedback --activ
 
 The brief groups by build and model, shows the three most frequent patterns and compares each latest example with a nearby unflagged turn when one is available. Matching requires the same source, activation, language, activities and tool sequence. Timing comparisons help choose a replay. They cannot establish intent, accuracy or audible output. Cue counts represent admissions to the mixer, separately from first reply audio. Missing cues can mean the build did not record them. Keep no-turn windows and missing timing evidence unknown. Exit 0 means observed, 1 means attention or unknown, and 2 means invalid or unavailable input.
 
+For missing chimes, check the three toggles in each room and run the `voice-feedback` activity. On the device, compare `phase` transitions with `voice_feedback_deferred` and `voice_feedback`. Match a queued `source` to `voice_feedback_playback` for the mixer outcome (`finished` or `stopped`). Older builds can lack these events. Keep unobserved outcomes unknown.
+
+The working cue is due 650 ms into Thinking, after confirmed input and a quiet gap. It may repeat once four seconds later. Measure from the server endpoint when available. The closing cue belongs to the final follow-up timeout, often on a separate trace. Check `quack_followup_preroll_flushed` and `quack_followup_idle_timeout` for a local speech detection that extended the window.
+
 Inspect persisted `TurnTrace` (`voice-traces.jsonl`, including zero-PII `barge_in_vad` post-AEC window metrics), wake telemetry (`wake_detected`, `wake_feedback`), API usage, and `device.diagnostics`:
 
 ```sh
