@@ -4208,8 +4208,10 @@ impl Core {
                         self.listening_gate.clear_turn_probe_seq();
                         self.d.mic.cancel_turn_probe();
                         handle.clear_local_vad_eos();
-                        self.local_eos_grace
-                            .on_speech_resumed(self.duplex.is_listen_expired(now));
+                        self.local_eos_grace.on_speech_resumed(
+                            self.duplex.is_listen_expired(now),
+                            self.duplex.is_media_origin_followup(),
+                        );
                     }
                 }
                 match gate_out {
@@ -5813,6 +5815,7 @@ impl Core {
                 .on_user_activity(now)
                 .is_some_and(|deadline| deadline > now)
         {
+            self.local_eos_grace.refund();
             log::info!(
                 event = "quack_followup_active_speech_extended",
                 media_origin = true;
@@ -5852,6 +5855,11 @@ impl Core {
                 let ms_since_media_ended = self
                     .media_ended_at
                     .map(|t| now.saturating_duration_since(t).as_millis() as u64);
+                let trailing_nonspeech = self
+                    .listening_gate
+                    .trailing_nonspeech_after_speech()
+                    .map(|n| n as u64);
+                let grace_spent = self.local_eos_grace.is_spent_for(self.duplex.epoch());
                 log::info!(
                     event = "quack_followup_idle_timeout",
                     media_origin = self.duplex.is_media_origin_followup(),
@@ -5861,15 +5869,19 @@ impl Core {
                     noise_floor_dbfs = self.vad.noise_floor_dbfs() as f64,
                     peak_coincident_windows = self.followup_peak_coincident_windows as u64,
                     harmonic_voiced_windows = self.followup_harmonic_voiced_windows as u64,
-                    ms_since_media_ended = ms_since_media_ended;
-                    "Quack multi-turn follow-up timed out (peak_ms={}, peak_prob={:.2}, peak_rms={:.1}dBFS, floor={:.1}dBFS, crisp_win={}, harm_win={}, ms_since_media={:?})",
+                    ms_since_media_ended = ms_since_media_ended,
+                    trailing_nonspeech = trailing_nonspeech,
+                    grace_spent = grace_spent;
+                    "Quack multi-turn follow-up timed out (peak_ms={}, peak_prob={:.2}, peak_rms={:.1}dBFS, floor={:.1}dBFS, crisp_win={}, harm_win={}, ms_since_media={:?}, trailing_nonspeech={:?}, grace_spent={})",
                     self.followup_peak_sustained_ms,
                     self.followup_peak_prob,
                     self.followup_peak_rms_dbfs,
                     self.vad.noise_floor_dbfs(),
                     self.followup_peak_coincident_windows,
                     self.followup_harmonic_voiced_windows,
-                    ms_since_media_ended
+                    ms_since_media_ended,
+                    trailing_nonspeech,
+                    grace_spent
                 );
                 self.followup_peak_sustained_ms = 0;
                 self.followup_peak_prob = 0.0;
@@ -14886,6 +14898,116 @@ mod tests {
                 Phase::Home,
                 "non-media follow-up must not extend via confirmed post-media guard"
             );
+        }
+
+        // 4. Natural intra-sentence pause within 2.5 s of the post-media deadline refunds
+        //    LocalEosIdleGrace on speech resume so a second pause at the deadline still defers
+        //    closing cleanly (bounded by deadline + LOCAL_EOS_IDLE_GRACE).
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t_start = Instant::now();
+            core.resume_quack_listening_from(t_start, true);
+            core.duplex.set_uplink_unmute_for_test(None);
+
+            let confirm_t = t_start + Duration::from_secs(7);
+            let mut next_idx = 0u64;
+            for chunk in &active_chunks {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: next_idx,
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                    },
+                    false,
+                    confirm_t + Duration::from_millis(20 * next_idx),
+                );
+                next_idx += 1;
+                if core.duplex.is_followup_speech_confirmed() {
+                    break;
+                }
+            }
+            assert!(core.duplex.is_followup_speech_confirmed());
+            let first_deadline = core.duplex.listen_deadline().unwrap();
+            let silence = vec![0i16; 320];
+
+            // First pause (~1.6 s before deadline, within 2.5 s): 10 silent frames arm the grace.
+            let pause1_t = first_deadline - Duration::from_millis(1_600);
+            for i in 0..10u64 {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: 1_000 + i,
+                        level: audio::Level::of(&silence),
+                        samples: silence.clone().into(),
+                    },
+                    false,
+                    pause1_t + Duration::from_millis(20 * i),
+                );
+            }
+            assert!(
+                core.local_eos_grace.is_spent_for(core.duplex.epoch()),
+                "first pause within 2.5 s of deadline must arm LocalEosIdleGrace"
+            );
+
+            // User resumes speaking before deadline: post-media resume must refund the unused grace.
+            let resume_t = first_deadline - Duration::from_millis(1_100);
+            for (i, chunk) in active_chunks.iter().take(12).enumerate() {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: 1_100 + i as u64,
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                    },
+                    false,
+                    resume_t + Duration::from_millis(20 * i as u64),
+                );
+            }
+            assert!(
+                !core.local_eos_grace.is_spent_for(core.duplex.epoch()),
+                "resuming speech before deadline in post-media follow-up must refund LocalEosIdleGrace"
+            );
+
+            // Second pause / end-of-sentence right up to deadline: 10 silent frames re-arm grace.
+            let pause2_t = first_deadline - Duration::from_millis(200);
+            for i in 0..10u64 {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: 1_200 + i,
+                        level: audio::Level::of(&silence),
+                        samples: silence.clone().into(),
+                    },
+                    false,
+                    pause2_t + Duration::from_millis(20 * i),
+                );
+            }
+            assert!(
+                core.listening_gate
+                    .trailing_nonspeech_after_speech()
+                    .is_some_and(|n| n >= LOCAL_VAD_EOS_UNVOICED_FRAMES),
+                "second pause must reach local VAD EOS before deadline"
+            );
+            assert!(
+                core.local_eos_grace.is_spent_for(core.duplex.epoch()),
+                "refunded grace must re-arm on the second pause near deadline"
+            );
+
+            core.tick_at(first_deadline);
+            assert_eq!(
+                core.phase,
+                Phase::Listening,
+                "tick_at(deadline) after refunded pause-resume-pause must stay Listening"
+            );
+            assert!(core.quack_voice.is_some());
+
+            // Must still close cleanly within hard cap + LOCAL_EOS_IDLE_GRACE.
+            core.tick_at(
+                first_deadline + voice_guards::LOCAL_EOS_IDLE_GRACE + Duration::from_millis(1),
+            );
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "refunded grace must still close cleanly once LOCAL_EOS_IDLE_GRACE elapses"
+            );
+            assert!(core.quack_voice.is_none());
         }
     }
 

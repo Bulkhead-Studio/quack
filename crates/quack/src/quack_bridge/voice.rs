@@ -738,39 +738,9 @@ fn should_redirect_music_to_youtube(heard: &str, canonical_args: &Value) -> bool
         .or_else(|| raw.strip_prefix("нет,"))
         .unwrap_or(&raw);
     let words = quack_agent::voice::spoken::key(trimmed);
-    if words.split_whitespace().any(|w| {
-        matches!(
-            w,
-            "not"
-                | "no"
-                | "don"
-                | "dont"
-                | "without"
-                | "stop"
-                | "close"
-                | "instead"
-                | "לא"
-                | "אל"
-                | "בלי"
-                | "עצור"
-                | "תעצור"
-                | "סגור"
-                | "תסגור"
-                | "תכבה"
-                | "במקום"
-                | "не"
-                | "нет"
-                | "без"
-                | "выключи"
-                | "останови"
-                | "вместо"
-        )
-    }) {
-        return false;
-    }
     let padded = format!(" {words} ");
-    let mentions = |phrases: &[&str]| phrases.iter().any(|phrase| padded.contains(phrase));
-    if mentions(&[
+    let first_match = |phrases: &[&str]| phrases.iter().filter_map(|p| padded.find(p)).min();
+    if first_match(&[
         " youtube music ",
         " yt music ",
         " יוטיוב מיוזיק ",
@@ -783,10 +753,12 @@ fn should_redirect_music_to_youtube(heard: &str, canonical_args: &Value) -> bool
         " ביו טיוב מוזיקה ",
         " ютуб мьюзик ",
         " ютуб музыка ",
-    ]) {
+    ])
+    .is_some()
+    {
         return false;
     }
-    if mentions(&[
+    let marker_pos = first_match(&[
         " on youtube ",
         " in youtube ",
         " from youtube ",
@@ -796,28 +768,46 @@ fn should_redirect_music_to_youtube(heard: &str, canonical_args: &Value) -> bool
         " на ютубе ",
         " в ютубе ",
         " на youtube ",
-    ]) {
-        return true;
-    }
-    // A title can itself contain the word "video" or a whole video phrase.
-    !words.contains(" by ")
-        && mentions(&[
-            " youtube video ",
-            " video of ",
-            " video about ",
-            " watch a video ",
-            " show me a video ",
-            " סרטון של ",
-            " סרטון על ",
-            " סרטונים של ",
-            " סרטונים על ",
-            " וידאו של ",
-            " וידאו על ",
-            " видео про ",
-            " видео о ",
-            " видео с ",
-            " покажи видео ",
-        ])
+    ])
+    .or_else(|| {
+        // A title can itself contain the word "video" or a whole video phrase.
+        (!words.contains(" by ")).then(|| {
+            first_match(&[
+                " youtube video ",
+                " video of ",
+                " video about ",
+                " watch a video ",
+                " show me a video ",
+                " סרטון של ",
+                " סרטון על ",
+                " סרטונים של ",
+                " סרטונים על ",
+                " וידאו של ",
+                " וידאו על ",
+                " видео про ",
+                " видео о ",
+                " видео с ",
+                " покажи видео ",
+            ])
+        })?
+    });
+    let Some(marker_pos) = marker_pos else {
+        return false;
+    };
+    let prefix: Vec<&str> = padded[..marker_pos].split_whitespace().collect();
+    !prefix.iter().enumerate().any(|(idx, &w)| {
+        let next = prefix.get(idx + 1).copied();
+        match w {
+            // Musical opus/number ("Symphony No. 5 on YouTube").
+            "no" => !next.is_some_and(|n| n.chars().next().is_some_and(|c| c.is_ascii_digit())),
+            // Proper noun ("אל על" / El Al).
+            "אל" => next != Some("על"),
+            "not" | "don" | "dont" | "without" | "stop" | "close" | "instead" | "לא" | "בלי"
+            | "עצור" | "תעצור" | "סגור" | "תסגור" | "תכבה" | "במקום" | "не" | "нет" | "без"
+            | "выключи" | "останови" | "вместо" => true,
+            _ => false,
+        }
+    })
 }
 
 /// Per-`provider_turn` guard against rapid-fire identical or looping media/device tool calls.
@@ -827,6 +817,7 @@ struct TurnToolLoopGuard {
     recording_retry: quack_agent::music::RecordingRetry,
     heard_sound_slip_blocked_in_turn: bool,
     video_medium_guard_used_in_turn: bool,
+    music_play_attempted_in_turn: bool,
     timers: quack_agent::voice::TimerEffects,
     committed_ok: HashMap<(String, String), bool>,
     /// Launch family -> (canonical args of the admitted call, applied) for this provider turn.
@@ -861,11 +852,13 @@ impl TurnToolLoopGuard {
         self.recording_retry = Default::default();
         self.heard_sound_slip_blocked_in_turn = false;
         self.video_medium_guard_used_in_turn = false;
+        self.music_play_attempted_in_turn = false;
     }
 
     fn redirect_video(&mut self, tool: &str, args: &Value, heard: &str) -> Option<Value> {
         if tool != "music.play"
             || self.video_medium_guard_used_in_turn
+            || self.music_play_attempted_in_turn
             || !should_redirect_music_to_youtube(heard, args)
         {
             return None;
@@ -989,6 +982,9 @@ impl TurnToolLoopGuard {
                             video = canonical_tool == "youtube.play";
                             "Refused to broaden a failed recording search");
                         return Some(receipt);
+                    }
+                    if canonical_tool == "music.play" {
+                        self.music_play_attempted_in_turn = true;
                     }
                     self.launches.insert(family, (args, false));
                     None
@@ -13560,6 +13556,11 @@ mod capture_tests {
             "покажи видео",
             "No, show me a video of trains",
             "לא, תראה לי סרטון של רכבות",
+            "Play Beethoven Symphony No. 5 on YouTube",
+            "תראה לי סרטון של אל על",
+            "סרטון של אל על ביוטיוב",
+            "покажи видео про поезда без слов",
+            "Play a video of trains without lyrics",
         ] {
             assert!(should_redirect_music_to_youtube(heard, &args), "{heard}");
         }
@@ -13580,6 +13581,8 @@ mod capture_tests {
             "покажи видеоклип",
             "play a song",
             "Not on YouTube, play Yellow",
+            "Play Yellow, not on YouTube",
+            "Play music instead of a video of trains",
             "לא ביוטיוב, תשמיע את השיר",
             "אל תשים ביוטיוב, שים שיר",
             "не на ютубе, включи песню",
@@ -13588,6 +13591,21 @@ mod capture_tests {
         ] {
             assert!(!should_redirect_music_to_youtube(heard, &args), "{heard}");
         }
+        // Once an audio request was admitted in this turn, a late final transcript must not
+        // redirect a subsequent music.play retry into youtube.play, and calling redirect_video
+        // must never mutate RecordingRetry state.
+        let mut retry_guard = TurnToolLoopGuard::default();
+        assert!(retry_guard.check_and_record("music.play", &args).is_none());
+        retry_guard.record_launch_outcome("music.play", &args, false);
+        retry_guard
+            .recording_retry
+            .observe(&json!({"ok": false, "code": "no_confident_match"}));
+        assert!(retry_guard
+            .redirect_video("music.play", &args, "show me a video of trains")
+            .is_none());
+        assert!(retry_guard
+            .check_and_record("music.play", &json!({"query": "Sky by North Sea"}))
+            .is_none());
         assert!(!should_redirect_music_to_youtube(
             "Play A Video of Trains",
             &json!({"artist": "The Hornets"}),

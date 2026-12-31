@@ -230,7 +230,10 @@ pub(super) fn ground(
         if name == "sounds.play" && args.get("query").is_some() {
             args["query"] = json!(matched.subject);
         }
-        args.as_object_mut()?.remove("qualifier");
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("qualifier");
+            obj.remove("ambient_bed");
+        }
         log::info!(event = "quack_voice_heard_sound_grounded", mode = "exact_override",
             pack_id = matched.canonical_id.as_str();
             "Grounded a spoken sound in a unique installed pack");
@@ -421,7 +424,7 @@ mod tests {
                 "{heard}"
             );
         }
-        let mut args = json!({"query": "snail", "qualifier": "slow"});
+        let mut args = json!({"query": "snail", "qualifier": "slow", "ambient_bed": "rain"});
         assert!(ground("sounds.play", &mut args, "קרנף", &index, &mut false).is_none());
         assert_eq!(
             args,

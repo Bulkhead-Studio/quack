@@ -133,10 +133,22 @@ impl LocalEosIdleGrace {
         self.deadline = Some((epoch, bounded));
     }
 
-    pub(super) fn on_speech_resumed(&mut self, listen_expired: bool) {
+    pub(super) fn on_speech_resumed(&mut self, listen_expired: bool, refund: bool) {
         if !listen_expired {
             self.deadline = None;
+            if refund {
+                self.armed_epoch = 0;
+            }
         }
+    }
+
+    pub(super) fn refund(&mut self) {
+        self.deadline = None;
+        self.armed_epoch = 0;
+    }
+
+    pub(super) fn is_spent_for(&self, epoch: u64) -> bool {
+        self.armed_epoch == epoch
     }
 
     /// Returns `true` if `listen_deadline` expiry should be deferred within the bounded post-EOS
