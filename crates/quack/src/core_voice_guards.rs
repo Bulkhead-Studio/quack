@@ -101,6 +101,10 @@ impl LocalEosIdleGrace {
         }
     }
 
+    pub(super) fn recent_pcm_contiguous(&mut self) -> &[i16] {
+        self.recent_pcm.make_contiguous()
+    }
+
     /// Grants at most ONE bounded grace extension per duplex `epoch`, running Silero verification
     /// ONLY when `listen_deadline` is within `LOCAL_EOS_IDLE_GRACE` (zero CPU cost far from
     /// expiry). Always verifies buffered audio through `vad.verify_speech_burst` so missing Silero,

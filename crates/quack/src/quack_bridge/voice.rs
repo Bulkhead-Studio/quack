@@ -198,6 +198,7 @@ pub(crate) struct InFlightTool {
 
 #[path = "voice/game_stage.rs"]
 mod game_stage;
+mod heard_sound;
 mod turn_fences;
 use game_stage::{is_superseded_by_media_stop, only_asks_to_stop, take_superseded_media_tools};
 
@@ -723,11 +724,109 @@ fn is_clean_action_launch(tool: &str, ok: bool, output: &Value) -> bool {
         && launch_applied(tool, ok, output)
 }
 
+fn should_redirect_music_to_youtube(heard: &str, canonical_args: &Value) -> bool {
+    if canonical_args["artist"]
+        .as_str()
+        .is_some_and(|artist| !artist.trim().is_empty())
+    {
+        return false;
+    }
+    let raw = heard.trim().to_lowercase();
+    let trimmed = raw
+        .strip_prefix("לא,")
+        .or_else(|| raw.strip_prefix("no,"))
+        .or_else(|| raw.strip_prefix("нет,"))
+        .unwrap_or(&raw);
+    let words = quack_agent::voice::spoken::key(trimmed);
+    if words.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "not"
+                | "no"
+                | "don"
+                | "dont"
+                | "without"
+                | "stop"
+                | "close"
+                | "instead"
+                | "לא"
+                | "אל"
+                | "בלי"
+                | "עצור"
+                | "תעצור"
+                | "סגור"
+                | "תסגור"
+                | "תכבה"
+                | "במקום"
+                | "не"
+                | "нет"
+                | "без"
+                | "выключи"
+                | "останови"
+                | "вместо"
+        )
+    }) {
+        return false;
+    }
+    let padded = format!(" {words} ");
+    let mentions = |phrases: &[&str]| phrases.iter().any(|phrase| padded.contains(phrase));
+    if mentions(&[
+        " youtube music ",
+        " yt music ",
+        " יוטיוב מיוזיק ",
+        " יוטיוב מוזיקה ",
+        " ביוטיוב מיוזיק ",
+        " ביוטיוב מוזיקה ",
+        " מיוטיוב מיוזיק ",
+        " מיוטיוב מוזיקה ",
+        " ביו טיוב מיוזיק ",
+        " ביו טיוב מוזיקה ",
+        " ютуб мьюзик ",
+        " ютуб музыка ",
+    ]) {
+        return false;
+    }
+    if mentions(&[
+        " on youtube ",
+        " in youtube ",
+        " from youtube ",
+        " ביוטיוב ",
+        " מיוטיוב ",
+        " ביו טיוב ",
+        " на ютубе ",
+        " в ютубе ",
+        " на youtube ",
+    ]) {
+        return true;
+    }
+    // A title can itself contain the word "video" or a whole video phrase.
+    !words.contains(" by ")
+        && mentions(&[
+            " youtube video ",
+            " video of ",
+            " video about ",
+            " watch a video ",
+            " show me a video ",
+            " סרטון של ",
+            " סרטון על ",
+            " סרטונים של ",
+            " סרטונים על ",
+            " וידאו של ",
+            " וידאו על ",
+            " видео про ",
+            " видео о ",
+            " видео с ",
+            " покажи видео ",
+        ])
+}
+
 /// Per-`provider_turn` guard against rapid-fire identical or looping media/device tool calls.
 #[derive(Default)]
 struct TurnToolLoopGuard {
     redirect: quack_agent::voice::spoken::Redirect,
     recording_retry: quack_agent::music::RecordingRetry,
+    heard_sound_slip_blocked_in_turn: bool,
+    video_medium_guard_used_in_turn: bool,
     timers: quack_agent::voice::TimerEffects,
     committed_ok: HashMap<(String, String), bool>,
     /// Launch family -> (canonical args of the admitted call, applied) for this provider turn.
@@ -760,6 +859,22 @@ impl TurnToolLoopGuard {
         self.media_control_count = 0;
         self.redirect = Default::default();
         self.recording_retry = Default::default();
+        self.heard_sound_slip_blocked_in_turn = false;
+        self.video_medium_guard_used_in_turn = false;
+    }
+
+    fn redirect_video(&mut self, tool: &str, args: &Value, heard: &str) -> Option<Value> {
+        if tool != "music.play"
+            || self.video_medium_guard_used_in_turn
+            || !should_redirect_music_to_youtube(heard, args)
+        {
+            return None;
+        }
+        self.video_medium_guard_used_in_turn = true;
+        Some(json!({
+            "ok": false, "error": "video_medium_requested", "retryable": true,
+            "hint": "The user explicitly asked for a video on YouTube. Call youtube(action=\"play\" or action=\"search\") instead of music.play."
+        }))
     }
 
     fn record_success(&mut self, tool: &str, args: &Value, receipt: &Value) {
@@ -7253,6 +7368,19 @@ impl QuackApplianceController {
                                     Decision::Unchanged => {}
                                 }
                                 super::prefetch::ground_song_query(&name, &mut arguments, &heard);
+                                if let Some(mut receipt) = heard_sound::ground(
+                                    &name, &mut arguments, &heard, &runtime.ctx.pack_index,
+                                    &mut tool_loop_guard.heard_sound_slip_blocked_in_turn,
+                                ) {
+                                    let locale = runtime.ctx.locale();
+                                    let lang = reply_language.tool_language(
+                                        &arguments, &heard, &locale, last_session_reply_lang.as_deref(),
+                                    );
+                                    receipt["reply_lang"] = json!(lang.unwrap_or(locale.ui_language));
+                                    send_response!(&call_id, &name, receipt);
+                                    settle_pending_not_addressed_if_ready!();
+                                    continue;
+                                }
                             }
                             let started_ms = timer.elapsed_ms();
                             let (canonical_tool, mut canonical_args) =
@@ -7467,6 +7595,20 @@ impl QuackApplianceController {
                                         "silent_ack": true,
                                     }),
                                 );
+                                settle_pending_not_addressed_if_ready!();
+                                continue;
+                            }
+                            // RecordingRetry must see only admitted audio requests. Otherwise
+                            // it would reject the corrected youtube.play in this same turn.
+                            if finalized_input && saw_user_input_transcript
+                                && let Some(receipt) = tool_loop_guard.redirect_video(
+                                    &canonical_tool, &canonical_args, &heard,
+                                )
+                            {
+                                log::info!(event = "quack_voice_video_medium_guard_redirected",
+                                    turn_id = turn_id, provider_turn = provider_turn;
+                                    "Redirected an explicit video request before music playback");
+                                send_response!(&call_id, &name, receipt);
                                 settle_pending_not_addressed_if_ready!();
                                 continue;
                             }
@@ -8932,6 +9074,18 @@ impl QuackApplianceController {
                 );
             }
 
+            // A follow-up that heard local speech but no words or response closed
+            // cleanly. Label only its trace, leaving resume and cooldown decisions intact.
+            idle_timeout_closed |= outcome_ok
+                && idle_after_confirmed_speech
+                && timer.trace.trigger.as_deref() == Some("followup")
+                && !saw_user_input_transcript
+                && !saw_live_snapshot_words
+                && no_response
+                && !not_addressed_closed
+                && !closed_for_terminal_action
+                && !closed_for_silent_ack
+                && !self_echo_suppressed_in_turn;
             let status = if self_echo_suppressed_in_turn && !cancel_bg.load(Ordering::Acquire) {
                 "self_echo"
             } else {
@@ -12826,6 +12980,16 @@ mod capture_tests {
         assert_eq!(traces.len(), 1);
         assert!(!traces[0].wedged_resume_triggered);
         assert!(!traces[0].saw_input_transcript);
+        assert_eq!(traces[0].trigger.as_deref(), Some("live"));
+        assert_eq!(traces[0].status, "ok");
+        assert_eq!(traces[0].error_kind, None);
+        assert!(
+            controller
+                .voice_provider_cooldowns
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[cfg(feature = "qa")]
@@ -13338,6 +13502,100 @@ mod capture_tests {
         guard.reset();
         assert!(guard.check_and_record("youtube.control", &args).is_none());
         assert_eq!(guard.check_and_record("youtube.control", &args).unwrap()["ok"], false);
+    }
+
+    #[test]
+    fn explicit_video_redirect_leaves_the_same_turn_open_for_youtube_or_a_retry() {
+        let args = json!({"query": "trains"});
+        for heard in [
+            "שים לי סרטון של דחפורים",
+            "תראה לי ביוטיוב...",
+            "show me a video of trains",
+            "play it on YouTube",
+            "покажи видео про поезда",
+        ] {
+            let mut guard = TurnToolLoopGuard::default();
+            assert!(guard.redirect_video("music.search", &args, heard).is_none());
+            let receipt = guard.redirect_video("music.play", &args, heard).unwrap();
+            assert_eq!(receipt["ok"], false, "{heard}");
+            assert_eq!(receipt["error"], "video_medium_requested");
+            assert_eq!(receipt["retryable"], true);
+            assert!(guard.redirect_video("youtube.play", &args, heard).is_none());
+            assert!(guard.check_and_record("youtube.play", &args).is_none());
+
+            // If the provider ignores the redirect, normal admission still applies.
+            guard.reset();
+            assert!(guard.redirect_video("music.play", &args, heard).is_some());
+            assert!(guard.redirect_video("music.play", &args, heard).is_none());
+            assert!(guard.check_and_record("music.play", &args).is_none());
+        }
+    }
+
+    #[test]
+    fn video_markers_require_whole_phrases_and_preserve_recording_requests() {
+        let args = json!({"query": "trains"});
+        for heard in [
+            "in YouTube",
+            "from YouTube",
+            "YouTube video",
+            "a video about trains",
+            "watch a video",
+            "show me a video",
+            "video of trains",
+            "video about trains",
+            "video of trains by the coast on YouTube",
+            "מיוטיוב",
+            "ביו טיוב",
+            "סרטון על רכבות",
+            "סרטונים של רכבות",
+            "סרטונים על רכבות",
+            "וידאו של רכבות",
+            "וידאו על רכבות",
+            "на ютубе",
+            "в ютубе",
+            "на YouTube",
+            "видео про поезда",
+            "видео о поездах",
+            "видео с поездами",
+            "покажи видео",
+            "No, show me a video of trains",
+            "לא, תראה לי סרטון של רכבות",
+        ] {
+            assert!(should_redirect_music_to_youtube(heard, &args), "{heard}");
+        }
+        for heard in [
+            "Video Games by Lana Del Rey",
+            "Play Video Killed the Radio Star by The Buggles",
+            "Play A Video of Trains by The Hornets",
+            "play X on YouTube Music",
+            "show me a video on YT Music",
+            "שים שיר ביוטיוב מיוזיק",
+            "שים שיר ביוטיוב מוזיקה",
+            "סרטון של יוטיוב מיוזיק",
+            "וידאו על יוטיוב מוזיקה",
+            "покажи видео на ютуб мьюзик",
+            "покажи видео на ютуб музыка",
+            "video",
+            "video office",
+            "покажи видеоклип",
+            "play a song",
+            "Not on YouTube, play Yellow",
+            "לא ביוטיוב, תשמיע את השיר",
+            "אל תשים ביוטיוב, שים שיר",
+            "не на ютубе, включи песню",
+            "stop the video on YouTube and play some jazz music",
+            "I don't want a video of it, just play the song",
+        ] {
+            assert!(!should_redirect_music_to_youtube(heard, &args), "{heard}");
+        }
+        assert!(!should_redirect_music_to_youtube(
+            "Play A Video of Trains",
+            &json!({"artist": "The Hornets"}),
+        ));
+        assert!(should_redirect_music_to_youtube(
+            "Show me a video",
+            &json!({"artist": " "}),
+        ));
     }
 
     #[test]
@@ -14144,6 +14402,189 @@ mod capture_tests {
 
     #[cfg(feature = "qa")]
     #[test]
+    fn heard_sound_slip_returns_clarification_before_dispatch() {
+        let (_dir, controller) = duck_sound_controller();
+        let ctx = &controller.runtime().ctx;
+        ctx.set_locale(quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into()],
+            follow_spoken_language: true,
+        });
+        ctx.pack_index
+            .upsert(&quack_agent::PackRecord {
+                canonical_id: "rhinoceros".into(),
+                subject: "rhinoceros".into(),
+                title: "Rhinoceros".into(),
+                aliases_he: "קרנף".into(),
+                local_path: Some("packs/rhinoceros".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "איזה קול עושה חרנף?".into(),
+        )));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "sound-slip".into(),
+            name: "sounds".into(),
+            arguments: json!({"action": "play", "subject": "duck", "lang": "en"}),
+        });
+        controller.inject_qa_voice(session.clone());
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.tool_response_count.load(Ordering::Acquire) == 0 && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let responses = session.tool_responses.lock().unwrap();
+        assert_eq!(responses.len(), 1);
+        let (id, name, receipt) = &responses[0];
+        assert_eq!(id, "sound-slip");
+        assert_eq!(name, "sounds");
+        assert_eq!(receipt["status"], "ambiguous_miss");
+        assert_eq!(receipt["reply_lang"], "he");
+        assert_eq!(receipt["candidates"][0]["id"], "rhinoceros");
+        drop(responses);
+        assert!(ctx.sounds.active().is_none());
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn video_medium_guard_redirects_music_play_in_live_loop_and_honors_negation() {
+        let (_dir, controller) = duck_sound_controller();
+        controller.runtime().ctx.set_locale(quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into()],
+            follow_spoken_language: true,
+        });
+        // Positive: explicit Hebrew video phrase redirects music.play in the live loop.
+        {
+            let session = Arc::new(ScriptedResultVoiceSession::new());
+            session.push_ok(VoiceEvent::SessionReady);
+            session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+                "תראה לי סרטון של רכבות".into(),
+            )));
+            session.push_ok(VoiceEvent::ToolCall {
+                call_id: "vid-guard-1".into(),
+                name: "music".into(),
+                arguments: json!({"action": "play", "query": "רכבות"}),
+            });
+            controller.inject_qa_voice(session.clone());
+            let (core_tx, _core_rx) = std::sync::mpsc::channel();
+            let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+            let handle = controller
+                .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while session.tool_response_count.load(Ordering::Acquire) == 0
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let responses = session.tool_responses.lock().unwrap();
+            assert_eq!(responses.len(), 1);
+            assert_eq!(responses[0].0, "vid-guard-1");
+            assert_eq!(responses[0].2["ok"], false);
+            assert_eq!(responses[0].2["error"], "video_medium_requested");
+            assert_eq!(responses[0].2["retryable"], true);
+            drop(responses);
+            handle.cancel(&controller);
+        }
+        // Negative: negated YouTube mention must NOT trigger video_medium_requested.
+        {
+            let session = Arc::new(ScriptedResultVoiceSession::new());
+            session.push_ok(VoiceEvent::SessionReady);
+            session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+                "Not on YouTube, play Yellow".into(),
+            )));
+            session.push_ok(VoiceEvent::ToolCall {
+                call_id: "vid-neg-1".into(),
+                name: "music".into(),
+                arguments: json!({"action": "play", "query": "Yellow"}),
+            });
+            controller.inject_qa_voice(session.clone());
+            let (core_tx, _core_rx) = std::sync::mpsc::channel();
+            let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+            let handle = controller
+                .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while session.tool_response_count.load(Ordering::Acquire) == 0
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let responses = session.tool_responses.lock().unwrap();
+            assert_eq!(responses.len(), 1);
+            assert_ne!(
+                responses[0].2["error"],
+                json!("video_medium_requested"),
+                "negated YouTube mention must not be redirected as a video request"
+            );
+            drop(responses);
+            handle.cancel(&controller);
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn followup_idle_close_with_live_snapshot_words_is_not_labeled_idle_timeout() {
+        let (_dir, controller) = duck_sound_controller();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "What does a duck sound like?".into(),
+        )));
+        session.push_ok(VoiceEvent::OutputTranscript("Quack!".into()));
+        session.push_ok(VoiceEvent::TurnComplete);
+        session.push_ok(VoiceEvent::InputTranscriptSnapshot("hello".into()));
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && controller.runtime().ctx.traces.recent(5).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!controller.runtime().ctx.traces.recent(5).is_empty());
+        // Wait briefly so the live snapshot event is processed in Turn 2 before closing idle.
+        std::thread::sleep(Duration::from_millis(50));
+        handle.finish_idle_with_speech_seen(&controller, true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let followup = loop {
+            if let Some(trace) = controller
+                .runtime()
+                .ctx
+                .traces
+                .recent(5)
+                .into_iter()
+                .find(|t| t.trigger.as_deref() == Some("followup"))
+            {
+                break trace;
+            }
+            assert!(Instant::now() < deadline, "missing follow-up trace");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            !followup.saw_input_transcript,
+            "snapshot-only turn must keep saw_input_transcript=false so !saw_live_snapshot_words is exercised"
+        );
+        assert_ne!(
+            followup.status, "idle_timeout",
+            "follow-up with live snapshot words must not be labeled idle_timeout"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
     fn pre_tool_speech_plus_sounds_play_fences_stray_second_turn_and_duplicate_sound() {
         let (_dir, controller) = duck_sound_controller();
 
@@ -14298,10 +14739,34 @@ mod capture_tests {
         // user transcript and times out quietly: ResumeToken must stay warm!
         handle.finish_idle_with_speech_seen(&controller, true);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && !session.is_closed() {
+        let followup = loop {
+            if let Some(trace) = controller
+                .runtime()
+                .ctx
+                .traces
+                .recent(5)
+                .into_iter()
+                .find(|t| t.trigger.as_deref() == Some("followup"))
+            {
+                break trace;
+            }
+            assert!(Instant::now() < deadline, "missing follow-up trace");
             std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(session.is_closed(), "finish_idle_with_speech_seen must close voice session cleanly");
+        };
+        assert_eq!(followup.status, "idle_timeout");
+        assert!(!followup.saw_input_transcript);
+        assert_eq!(followup.error_kind, None);
+        assert!(
+            controller
+                .voice_provider_cooldowns
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            session.is_closed(),
+            "finish_idle_with_speech_seen must close voice session cleanly"
+        );
         assert!(
             !core_rx
                 .try_iter()

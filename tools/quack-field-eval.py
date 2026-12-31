@@ -272,6 +272,9 @@ def quality(rows):
         "device_prompt_turns": sum(t.get("device_prompt", False) for _, t, _ in rows),
         "home_retries_blocked": sum(t.get("home_retry_blocked", False) for _, t, _ in rows),
         "sound_followups_corrected": sum(t.get("sound_followup_corrected", False) for _, t, _ in rows),
+        # A quiet follow-up close is an observation, not a failed household request.
+        "followup_idle_timeout": sum(t.get("trigger") == "followup" and t.get("status") == "idle_timeout"
+                                     for _, t, _ in rows),
         "game_turns": sum((t.get("canvas") or {}).get("game") is True for _, t, _ in rows),
         "game_completed_turns": sum(
             (t.get("canvas") or {}).get("game") is True and (t.get("canvas") or {}).get("completed") is True
@@ -1465,6 +1468,12 @@ def self_test():
     clean = "models/gemini-3.8-live"
     base = dict(started_at="2026-01-02T01:00:00+02:00", status="ok", git_sha="ccc7dac",
                 scrubbed_summary="PRIVATE")
+    idle = dict(base, voice_model_id=xai, trigger="followup", status="idle_timeout")
+    for turn, expected in ((idle, 1), (dict(idle, trigger="live"), 0), (dict(idle, status="ok"), 0)):
+        group = summarize(json.dumps([turn]), 7200, now)["groups"][0]
+        check.assertEqual(group["quality"]["followup_idle_timeout"], expected)
+        check.assertEqual(group["incidents"], [])
+        check.assertEqual(group["affected_turns"], 0)
     rows = [
         dict(base, voice_model_id=xai, dropped_pcm_frames=30, error_kind="pcm24k_zero_dropout"),
         dict(base, voice_model_id=xai, git_sha="abc1234", local_barge_in_retracted=True),

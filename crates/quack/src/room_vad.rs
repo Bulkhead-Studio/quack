@@ -87,6 +87,8 @@ struct Evidence {
     high_conf: u8,
     near: u8,
     crisp_near_voiced: u8,
+    peak_coincident_windows: u8,
+    harmonic_voiced_windows: u32,
     joint_near_support: u8,
     periodic: u8,
     gap: u8,
@@ -207,6 +209,12 @@ impl Evidence {
                 && rms >= NEAR_SPEECH_DBFS
                 && rms >= floor + CRISP_FOLLOWUP_FLOOR_MARGIN_DB;
             self.crisp_near_voiced = (self.crisp_near_voiced << 1) | u8::from(coincident_crisp);
+            self.peak_coincident_windows = self
+                .peak_coincident_windows
+                .max(self.crisp_near_voiced.count_ones() as u8);
+        }
+        if quiet_followup && above_floor && harmonic && probability >= SUPPORT_CONFIDENCE {
+            self.harmonic_voiced_windows = self.harmonic_voiced_windows.saturating_add(1);
         }
         self.voiced && self.streak >= min_speech_ms
     }
@@ -682,6 +690,18 @@ impl RoomVad {
             || self.base.barge_in_speech_ms(),
             |s| s.evidence.candidate_ms(),
         )
+    }
+
+    pub fn peak_coincident_windows(&self) -> u8 {
+        self.stream
+            .as_ref()
+            .map_or(0, |s| s.evidence.peak_coincident_windows)
+    }
+
+    pub fn harmonic_voiced_windows(&self) -> u32 {
+        self.stream
+            .as_ref()
+            .map_or(0, |s| s.evidence.harmonic_voiced_windows)
     }
 
     // Preserve the listening path separately from active speaker interruption.
@@ -1377,6 +1397,85 @@ mod tests {
                 ev.streak < crate::duplex::FOLLOWUP_SPEECH_CONFIRM_MS,
                 "{label} must stay below FOLLOWUP_SPEECH_CONFIRM_MS"
             );
+        }
+    }
+
+    #[test]
+    fn quiet_followup_short_utterance_telemetry_tracks_coincident_and_harmonic_windows_and_resets()
+    {
+        // 1. Unit-level Evidence accounting: ignores echo-tail, aperiodic, below-floor, and
+        //    sub-support windows; increments harmonic_voiced_windows on quiet-followup harmonic
+        //    speech >= SUPPORT_CONFIDENCE and peak_coincident_windows on coincident crisp windows;
+        //    retains peak across subsequent streak resets.
+        let mut ev = Evidence::default();
+        // Echo-tail loud harmonic speech does NOT count as quiet-followup telemetry.
+        for _ in 0..4 {
+            ev.observe_window(0.95, -14.0, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, false, true);
+        }
+        assert_eq!(ev.peak_coincident_windows, 0);
+        assert_eq!(ev.harmonic_voiced_windows, 0);
+
+        // Aperiodic, below-floor, and sub-support quiet-followup windows do NOT count.
+        ev.observe_window(0.95, -14.0, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, true, false);
+        ev.observe_window(0.95, -50.0, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, true, true);
+        ev.observe_window(0.50, -14.0, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, true, true);
+        assert_eq!(ev.peak_coincident_windows, 0);
+        assert_eq!(ev.harmonic_voiced_windows, 0);
+
+        // Two quiet-followup harmonic windows at SUPPORT_CONFIDENCE <= prob < CRISP_FOLLOWUP_MIN_PROB.
+        for _ in 0..2 {
+            ev.observe_window(0.72, -16.0, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, true, true);
+        }
+        assert_eq!(ev.harmonic_voiced_windows, 2);
+        assert_eq!(ev.peak_coincident_windows, 0);
+
+        // Three coincident crisp near-field harmonic windows advance both counters.
+        for _ in 0..3 {
+            ev.observe_window(0.90, -16.0, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, true, true);
+        }
+        assert_eq!(ev.harmonic_voiced_windows, 5);
+        assert_eq!(ev.peak_coincident_windows, 3);
+
+        // Silence clears active streak and bitmask, while peak telemetry survives until reset.
+        for _ in 0..5 {
+            ev.observe_window(0.05, -60.0, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, true, false);
+        }
+        assert_eq!(ev.streak, 0);
+        assert_eq!(ev.crisp_near_voiced, 0);
+        assert_eq!(ev.peak_coincident_windows, 3);
+        assert_eq!(ev.harmonic_voiced_windows, 5);
+
+        // 2. Without-runtime RoomVad always returns 0.
+        let no_rt = RoomVad::without_runtime(VadConfig::for_speaking_barge_in());
+        assert_eq!(no_rt.peak_coincident_windows(), 0);
+        assert_eq!(no_rt.harmonic_voiced_windows(), 0);
+
+        // 3. Full RoomVad with Silero runtime increments both counters on quiet-followup harmonic
+        //    speech and clears both on `reset()`.
+        let mut vad = RoomVad::new(VadConfig::for_speaking_barge_in());
+        if vad.is_recurrent() {
+            vad.seed_noise_floor_dbfs(-55.0);
+            let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("fixtures/e2e-okay-alfred-what-time.wav");
+            let samples: Vec<i16> = hound::WavReader::open(&wav_path)
+                .unwrap()
+                .samples::<i16>()
+                .map(Result::unwrap)
+                .collect();
+            for chunk in samples.chunks_exact(320) {
+                let _ = vad.feed_followup(chunk, false);
+            }
+            assert!(
+                vad.harmonic_voiced_windows() > 0,
+                "expected quiet-followup harmonic_voiced_windows > 0"
+            );
+            assert!(
+                vad.peak_coincident_windows() > 0,
+                "expected quiet-followup peak_coincident_windows > 0"
+            );
+            vad.reset();
+            assert_eq!(vad.peak_coincident_windows(), 0);
+            assert_eq!(vad.harmonic_voiced_windows(), 0);
         }
     }
 }

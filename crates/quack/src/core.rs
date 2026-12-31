@@ -1255,6 +1255,9 @@ pub struct Core {
     followup_peak_sustained_ms: u32,
     followup_peak_prob: f32,
     followup_peak_rms_dbfs: f32,
+    followup_peak_coincident_windows: u8,
+    followup_harmonic_voiced_windows: u32,
+    media_ended_at: Option<Instant>,
     /// Bidirectional pre-speech (`320 ms` ring) & post-speech (`560 ms` hold + `40 ms` lookback)
     /// noise-floor gate that replaces ambient room noise with digital silence (`0i16`) during
     /// `Phase::Listening` so Gemini Live closes turns promptly in noisy kitchens.
@@ -1275,6 +1278,8 @@ pub struct Core {
     /// Timestamp when `Phase::Thinking` was entered (or refreshed on tool progress).
     thinking_started_at: Option<Instant>,
     thinking_render_started_at: Option<Instant>,
+    /// Deferred provisional `Thinking` held while local VAD still hears active speech.
+    pending_thinking: Option<PendingThinking>,
     /// Tool progress refreshes the stall watchdog independently of the cue.
     thinking_chime_due: Option<ThinkingChime>,
     thinking_chime_source: Option<SourceId>,
@@ -1318,6 +1323,15 @@ const THINKING_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 // Thinking starts at the server endpoint, often already a second after local speech ends.
 const THINKING_CHIME_DELAY: Duration = Duration::from_millis(650);
 const THINKING_QUIET_GAP: Duration = Duration::from_millis(300);
+const MUTED_FOLLOWUP_TAIL_MAX_FRAMES: usize = 6;
+const PENDING_THINKING_UNVOICED_FRAMES: u8 = 5;
+const PENDING_THINKING_CAP: Duration = Duration::from_millis(600);
+
+#[derive(Clone, Copy, Debug)]
+struct PendingThinking {
+    started_at: Instant,
+    unvoiced_frames: u8,
+}
 
 #[derive(Clone, Copy)]
 struct ThinkingChime {
@@ -1484,6 +1498,9 @@ impl Core {
             followup_peak_sustained_ms: 0,
             followup_peak_prob: 0.0,
             followup_peak_rms_dbfs: f32::NEG_INFINITY,
+            followup_peak_coincident_windows: 0,
+            followup_harmonic_voiced_windows: 0,
+            media_ended_at: None,
             listening_gate: ListeningAudioGate::new(),
             next_turn_probe_seq: 0,
             sound_pack_started_at: None,
@@ -1494,6 +1511,7 @@ impl Core {
             mic_pause_started_at: None,
             thinking_started_at: None,
             thinking_render_started_at: None,
+            pending_thinking: None,
             thinking_chime_due: None,
             thinking_chime_source: None,
             feedback_playback: None,
@@ -1544,6 +1562,9 @@ impl Core {
             if let Some(chime) = self.thinking_chime_due {
                 until = until.min(chime.due);
             }
+            if let Some(pt) = self.pending_thinking {
+                until = until.min(pt.started_at + PENDING_THINKING_CAP);
+            }
             match rx.recv_timeout(
                 until
                     .saturating_duration_since(now)
@@ -1565,8 +1586,9 @@ impl Core {
                     next_tick = now + second;
                 }
             } else if !self.quit {
-                // Service the cue between one-second housekeeping ticks. Handle the
-                // incoming event first so a reply or resumed speech always wins.
+                // Service deferred Thinking cap and Thinking cue between one-second housekeeping
+                // ticks. Handle the incoming event first so a reply or resumed speech always wins.
+                self.flush_pending_thinking_if_due(now);
                 self.tick_thinking_chime(now);
             }
             if self.phase.in_conversation() && now >= next_wave {
@@ -1579,6 +1601,21 @@ impl Core {
     }
 
     pub fn handle(&mut self, ev: CoreEvent) {
+        self.handle_at(ev, Instant::now());
+    }
+
+    fn handle_at(&mut self, ev: CoreEvent, now: Instant) {
+        if self.pending_thinking.is_some()
+            && !matches!(
+                ev,
+                CoreEvent::MicFrame { .. }
+                    | CoreEvent::QuackVoiceUserActivity
+                    | CoreEvent::QuackVoiceSpeechResumed
+                    | CoreEvent::QuackVoiceThinking
+            )
+        {
+            self.flush_pending_thinking(now);
+        }
         match ev {
             CoreEvent::WakeWord(d) => self.on_wake(d),
             CoreEvent::QuackWakeDetected(d) => self.on_quack_wake(d),
@@ -1595,7 +1632,10 @@ impl Core {
                 peak_prob,
                 sustained_ms,
             } => self.on_local_barge_in(peak_prob, sustained_ms),
-            CoreEvent::MicFrame { frame, wake_preroll } => self.on_mic(frame, wake_preroll),
+            CoreEvent::MicFrame {
+                frame,
+                wake_preroll,
+            } => self.on_mic_at(frame, wake_preroll, now),
             CoreEvent::Audio(e) => self.on_audio(e),
             CoreEvent::Ui(e) => self.on_ui(e),
             CoreEvent::Volume(r) => self.on_volume(r),
@@ -1791,7 +1831,7 @@ impl Core {
                 if !self.duplex.is_media_playing() {
                     let was_unconfirmed =
                         self.duplex.is_followup() && !self.duplex.is_followup_speech_confirmed();
-                    self.duplex.on_user_activity(Instant::now());
+                    self.duplex.on_user_activity(now);
                     if was_unconfirmed && self.duplex.is_followup_speech_confirmed() {
                         self.flush_followup_preroll(false);
                     } else if self.phase == Phase::Listening {
@@ -1812,32 +1852,47 @@ impl Core {
                 {
                     self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
                 }
-                if quack_voice_thinking_applies(self.phase, self.quack_voice.is_some())
-                    && self.duplex.on_thinking().is_some()
+                if self.pending_thinking.is_some() {
+                    self.flush_pending_thinking(now);
+                } else if quack_voice_thinking_applies(self.phase, self.quack_voice.is_some())
+                    && self.phase == Phase::Listening
+                    && self.vad.last_chunk_voiced()
                 {
-                    // No `mic_idle()` here: the turn is still live and the realtime session
-                    // keeps receiving microphone audio until the model starts speaking.
-                    self.wedged_resume_retried = false;
-                    self.wedged_retry_audio.clear();
-                    self.mic_pause_started_at = None;
-                    self.silent_ack_guard.clear();
-                    self.local_eos_grace.clear();
-                    self.vad.reset();
-                    self.listening_gate.reset();
-                    self.wave.clear();
-                    self.set_phase(Phase::Thinking);
-                } else if self.phase == Phase::Thinking && self.quack_voice.is_some() {
-                    // Tool-completion notifications refresh the upstream Thinking watchdog.
-                    self.thinking_started_at = Some(Instant::now());
+                    self.pending_thinking = Some(PendingThinking {
+                        started_at: now,
+                        unvoiced_frames: 0,
+                    });
+                    log::debug!(
+                        event = "quack_voice_thinking_deferred";
+                        "Deferring provisional Thinking while local VAD hears active speech"
+                    );
+                } else {
+                    self.apply_quack_voice_thinking(now);
                 }
             }
             CoreEvent::QuackVoiceSpeechResumed => {
-                if self.phase == Phase::Thinking
+                if self.pending_thinking.take().is_some() {
+                    let was_unconfirmed =
+                        self.duplex.is_followup() && !self.duplex.is_followup_speech_confirmed();
+                    let _ = self.duplex.on_user_activity(now);
+                    if was_unconfirmed && self.duplex.is_followup_speech_confirmed() {
+                        self.flush_followup_preroll(false);
+                    } else {
+                        let pre_frames = self.listening_gate.mark_speech_seen(false);
+                        if !pre_frames.is_empty()
+                            && let Some(handle) = self.quack_voice.as_ref()
+                        {
+                            for pre in pre_frames {
+                                handle.push_capture_frame(&pre, true);
+                            }
+                        }
+                    }
+                } else if self.phase == Phase::Thinking
                     && self.quack_voice.is_some()
-                    && self.duplex.on_speech_resumed(Instant::now())
+                    && self.duplex.on_speech_resumed(now)
                 {
                     self.thinking_started_at = None;
-                    self.set_phase(Phase::Listening);
+                    self.set_phase_at(Phase::Listening, now);
                     let _ = self.listening_gate.mark_speech_seen(false);
                 }
             }
@@ -1925,7 +1980,7 @@ impl Core {
                     self.barge_in_vad_epoch = 0;
                     if !self.duplex.is_media_playing() {
                         match at {
-                            Some(at) => self.resume_window_after_side_talk(at),
+                            Some(at) => self.resume_window_after_side_talk(at, dismissals),
                             None => self.resume_quack_listening(false),
                         }
                         let remaining = self.duplex.listen_deadline().map_or(Duration::ZERO, |end| {
@@ -1966,7 +2021,8 @@ impl Core {
             }
             CoreEvent::QuackSoundStarted(source_id) => {
                 self.mic_pause_started_at = None;
-                self.duplex.on_media_started(source_id, Instant::now());
+                self.media_ended_at = None;
+                self.duplex.on_media_started(source_id, now);
                 self.vad.reset();
                 self.listening_gate.reset();
                 if self.quack_voice.is_some() {
@@ -1976,7 +2032,7 @@ impl Core {
                         // Project Sound Pack playback to Speaking so the UI never stays stuck on
                         // yellow Thinking while audio is playing, while preserving MediaPlaying
                         // duplex ownership and armed local wake/stop/barge-in.
-                        self.set_phase(Phase::Speaking);
+                        self.set_phase_at(Phase::Speaking, now);
                     }
                 }
                 self.sync_mic_guards();
@@ -2135,14 +2191,81 @@ impl Core {
         let _ = self.d.ui.send(c);
     }
 
+    fn apply_quack_voice_thinking(&mut self, now: Instant) {
+        if self.barge_in_vad_epoch == 0
+            && let Some(handle) = self.quack_voice.as_ref()
+        {
+            self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
+        }
+        if quack_voice_thinking_applies(self.phase, self.quack_voice.is_some())
+            && self.duplex.on_thinking().is_some()
+        {
+            // No `mic_idle()` here: the turn is still live and the realtime session
+            // keeps receiving microphone audio until the model starts speaking.
+            self.wedged_resume_retried = false;
+            self.wedged_retry_audio.clear();
+            self.mic_pause_started_at = None;
+            self.silent_ack_guard.clear();
+            self.local_eos_grace.clear();
+            self.vad.reset();
+            self.listening_gate.reset();
+            self.wave.clear();
+            self.set_phase_at(Phase::Thinking, now);
+        } else if self.phase == Phase::Thinking && self.quack_voice.is_some() {
+            // Tool-completion notifications refresh the upstream Thinking watchdog.
+            self.thinking_started_at = Some(now);
+        }
+    }
+
+    fn flush_pending_thinking(&mut self, now: Instant) {
+        if self.pending_thinking.take().is_some() {
+            self.apply_quack_voice_thinking(now);
+        }
+    }
+
+    fn flush_pending_thinking_if_due(&mut self, now: Instant) {
+        if self.pending_thinking.is_some_and(|pt| {
+            now.saturating_duration_since(pt.started_at) >= PENDING_THINKING_CAP
+                || self.duplex.is_listen_expired(now)
+        }) {
+            self.flush_pending_thinking(now);
+        }
+    }
+
+    fn step_pending_thinking_on_mic(&mut self, now: Instant, chunk_voiced: bool) -> bool {
+        let should_flush = {
+            let Some(pt) = self.pending_thinking.as_mut() else {
+                return false;
+            };
+            if chunk_voiced {
+                pt.unvoiced_frames = 0;
+            } else {
+                pt.unvoiced_frames = pt.unvoiced_frames.saturating_add(1);
+            }
+            pt.unvoiced_frames >= PENDING_THINKING_UNVOICED_FRAMES
+                || now.saturating_duration_since(pt.started_at) >= PENDING_THINKING_CAP
+        };
+        if should_flush {
+            self.flush_pending_thinking(now);
+        }
+        should_flush
+    }
+
     fn set_phase(&mut self, p: Phase) {
+        self.set_phase_at(p, Instant::now());
+    }
+
+    fn set_phase_at(&mut self, p: Phase, now: Instant) {
         if p == Phase::Error {
-            self.error_until = Some(Instant::now() + self.cfg.error_show);
+            self.error_until = Some(now + self.cfg.error_show);
         }
         if p == Phase::Thinking {
-            self.thinking_started_at = Some(Instant::now());
+            self.thinking_started_at = Some(now);
         } else {
             self.thinking_started_at = None;
+        }
+        if p != Phase::Listening {
+            self.pending_thinking = None;
         }
         let in_conv_or_ring = p.in_conversation() || p == Phase::Ringing;
         self.quack.set_voice_in_conversation(in_conv_or_ring);
@@ -2213,6 +2336,8 @@ impl Core {
         self.followup_peak_sustained_ms = 0;
         self.followup_peak_prob = 0.0;
         self.followup_peak_rms_dbfs = f32::NEG_INFINITY;
+        self.followup_peak_coincident_windows = 0;
+        self.followup_harmonic_voiced_windows = 0;
     }
 
     fn reset_vad_for_listening(&mut self) {
@@ -2563,6 +2688,8 @@ impl Core {
     fn go_idle(&mut self) {
         self.mic_pause_started_at = None;
         self.thinking_started_at = None;
+        self.pending_thinking = None;
+        self.media_ended_at = None;
         self.silent_ack_guard.clear();
         self.local_eos_grace.clear();
         self.clear_wake_connect_grace();
@@ -2621,6 +2748,8 @@ impl Core {
                 self.quack_voice = Some(handle);
                 self.begin_wake_connect_grace(started_at);
                 self.mic_pause_started_at = None;
+                self.pending_thinking = None;
+                self.media_ended_at = None;
                 self.duplex.start_listening_for(started_at, false);
                 self.reset_vad_for_listening();
                 self.listening_gate.reset();
@@ -3273,6 +3402,8 @@ impl Core {
                 self.quack_voice = Some(handle);
                 self.begin_wake_connect_grace(started_at);
                 self.mic_pause_started_at = None;
+                self.pending_thinking = None;
+                self.media_ended_at = None;
                 self.silent_ack_guard.clear();
                 self.local_eos_grace.clear();
                 self.duplex
@@ -3821,10 +3952,33 @@ impl Core {
     }
 
     fn on_mic(&mut self, f: CaptureFrame, wake_preroll: bool) {
-        let now = Instant::now();
-        if self.quack_voice.is_none()
-            || !self.duplex.can_stream_mic_at(now, self.cfg.aec_enabled)
-        {
+        self.on_mic_at(f, wake_preroll, Instant::now());
+    }
+
+    fn on_mic_at(&mut self, f: CaptureFrame, wake_preroll: bool, now: Instant) {
+        if self.quack_voice.is_none() {
+            return;
+        }
+        if !self.duplex.can_stream_mic_at(now, self.cfg.aec_enabled) {
+            let muted_post_sound_followup = self.cfg.aec_enabled
+                && !self.duplex.is_mic_paused()
+                && self.phase == Phase::Listening
+                && self.duplex.is_followup()
+                && self.duplex.is_media_origin_followup()
+                && !self.duplex.is_followup_speech_confirmed()
+                && !wake_preroll;
+            if muted_post_sound_followup {
+                let vad_rms = self.d.player.vad_output_rms_dbfs();
+                let voice_audible = self.d.player.voice_output_rms_dbfs() > -40.0;
+                if vad_rms <= -55.0 && !voice_audible {
+                    while self.followup_preroll.len() >= MUTED_FOLLOWUP_TAIL_MAX_FRAMES {
+                        self.followup_preroll.pop_front();
+                    }
+                    self.followup_preroll.push_back((f, false));
+                } else {
+                    self.followup_preroll.clear();
+                }
+            }
             return;
         }
         // Keep streaming while Thinking (server VAD / barge-in), and also while Speaking when
@@ -3847,7 +4001,7 @@ impl Core {
         let aec_playback_active = speaker_audible
             || self
                 .last_playback_active_at
-                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500));
         if in_speaking && voice_audible && self.duplex.on_speaking_render_started(now) {
             // AEC can suppress room noise during the quiet gap between the request and
             // the first rendered reply. Freeze the measured post-AGC2 room floor for double-talk.
@@ -3876,7 +4030,7 @@ impl Core {
             // first armed sustained speech frame so leading TTS grace-window echo is never sent to
             // Gemini Live while every interrupting syllable from consonant onset is preserved.
             let thinking_armed = self.cfg.aec_enabled && self.thinking_render_started_at
-                .is_some_and(|onset| now.duration_since(onset) >= self.duplex.policy().speaking_barge_in_grace);
+                .is_some_and(|onset| now.saturating_duration_since(onset) >= self.duplex.policy().speaking_barge_in_grace);
             let barge_in_armed =
                 !wake_preroll && (thinking_armed || self.duplex.can_local_barge_in(now, self.cfg.aec_enabled));
             let mut vad_update = None;
@@ -3966,9 +4120,16 @@ impl Core {
                     self.followup_preroll.pop_front();
                 }
                 let update = self.vad.feed_followup(&f.samples, aec_playback_active);
+                let chunk_voiced = self.vad.last_chunk_voiced();
                 self.followup_peak_sustained_ms =
                     self.followup_peak_sustained_ms.max(update.sustained_speech_ms);
                 self.followup_peak_prob = self.followup_peak_prob.max(update.peak_prob);
+                self.followup_peak_coincident_windows = self
+                    .followup_peak_coincident_windows
+                    .max(self.vad.peak_coincident_windows());
+                self.followup_harmonic_voiced_windows = self
+                    .followup_harmonic_voiced_windows
+                    .max(self.vad.harmonic_voiced_windows());
                 if f.level.rms_dbfs.is_finite() {
                     self.followup_peak_rms_dbfs =
                         self.followup_peak_rms_dbfs.max(f.level.rms_dbfs);
@@ -3988,6 +4149,9 @@ impl Core {
                         flushed
                     );
                 }
+                if self.step_pending_thinking_on_mic(now, chunk_voiced) {
+                    return;
+                }
             }
         } else if self.phase == Phase::Listening {
             self.observe_wake_voice_connected(now);
@@ -4006,8 +4170,9 @@ impl Core {
                 } else {
                     self.vad.feed(&f.samples)
                 };
+                let chunk_voiced = self.vad.last_chunk_voiced();
                 let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
-                if self.vad.last_chunk_voiced()
+                if chunk_voiced
                     && let Some(handle) = self.quack_voice.as_ref()
                 {
                     handle.record_mic_snr_db(
@@ -4018,7 +4183,7 @@ impl Core {
                 let gate_out = self.listening_gate.process_with_noise_floor(
                     &f,
                     update,
-                    self.vad.last_chunk_voiced(),
+                    chunk_voiced,
                     self.vad.noise_floor_dbfs(),
                 );
                 let trailing = self.listening_gate.trailing_nonspeech_after_speech();
@@ -4091,6 +4256,9 @@ impl Core {
                     && let Some(handle) = self.quack_voice.as_ref()
                 {
                     handle.queue_input_end();
+                }
+                if self.step_pending_thinking_on_mic(now, chunk_voiced) {
+                    return;
                 }
             }
         } else if !wake_preroll
@@ -4220,7 +4388,9 @@ impl Core {
                     self.clear_ringing();
                 } else {
                     let has_voice = self.quack_voice.is_some();
-                    if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
+                    let now = Instant::now();
+                    if self.duplex.on_media_finished(id, now, has_voice) {
+                        self.media_ended_at = has_voice.then_some(now);
                         self.reset_vad_for_listening();
                         self.listening_gate.reset();
                         self.clear_followup_preroll();
@@ -4245,7 +4415,9 @@ impl Core {
                     self.bell = None;
                 } else {
                     let has_voice = self.quack_voice.is_some();
-                    if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
+                    let now = Instant::now();
+                    if self.duplex.on_media_finished(id, now, has_voice) {
+                        self.media_ended_at = has_voice.then_some(now);
                         self.reset_vad_for_listening();
                         self.listening_gate.reset();
                         self.clear_followup_preroll();
@@ -4616,19 +4788,24 @@ impl Core {
     /// Resume multi-turn Quack listening cleanly with the bounded follow-up window
     /// (`media_origin = false` -> 7 s calm conversational; `media_origin = true` -> 9 s post-sound).
     fn resume_quack_listening(&mut self, media_origin: bool) {
-        self.resume_quack_listening_from(Instant::now(), media_origin);
+        let now = Instant::now();
+        self.media_ended_at = media_origin.then_some(now);
+        self.resume_quack_listening_from(now, media_origin);
     }
 
     /// Return to the follow-up window that side talk arrived in, as it was before anyone spoke.
-    fn resume_window_after_side_talk(&mut self, at: Instant) {
-        self.resume_window_after_side_talk_at(at, Instant::now());
+    fn resume_window_after_side_talk(&mut self, at: Instant, dismissals: u32) {
+        self.resume_window_after_side_talk_at(at, Instant::now(), dismissals);
     }
 
-    fn resume_window_after_side_talk_at(&mut self, at: Instant, now: Instant) {
-        // INVARIANT: side talk never renews the window, or a noisy room would keep the microphone
-        // open. Thinking remembers the window it came from until that passes its hard cap.
-        // Evaluate remaining time against `now` (delivery time) so a delayed synthetic completion
-        // never restores an already-expired deadline without granting `SIDE_TALK_GRACE`.
+    fn resume_window_after_side_talk_at(&mut self, at: Instant, now: Instant, dismissals: u32) {
+        // INVARIANT: repeated side-talk dismissals (`dismissals != 1`) never top up a live window,
+        // preserving stage-led games and noisy-room bounds. On the first dismissal
+        // (`dismissals == 1`), guarantee at least `SIDE_TALK_GRACE` (4 s) so a user whose first
+        // attempt was misclassified near window expiry still gets a full retry window. Thinking
+        // remembers the window it came from until that passes its hard cap. Evaluate remaining
+        // time against `now` (delivery time) so a delayed synthetic completion never restores an
+        // already-expired deadline without granting `SIDE_TALK_GRACE`.
         let now = now.max(at);
         let _ = self.duplex.on_speech_resumed(now);
         let (opened_at, media_origin) = match self.duplex.state() {
@@ -4646,8 +4823,13 @@ impl Core {
         } else {
             policy.conversation_base
         };
+        let min_deadline = if dismissals == 1 {
+            now + SIDE_TALK_GRACE
+        } else {
+            now
+        };
         let opened_at = opened_at
-            .filter(|opened| *opened + length > now)
+            .filter(|opened| *opened + length > min_deadline)
             .or_else(|| (now + SIDE_TALK_GRACE).checked_sub(length))
             .unwrap_or(now);
         self.resume_quack_listening_from(opened_at, media_origin);
@@ -4655,6 +4837,12 @@ impl Core {
 
     fn resume_quack_listening_from(&mut self, opened_at: Instant, media_origin: bool) {
         self.mic_pause_started_at = None;
+        self.pending_thinking = None;
+        if media_origin {
+            self.media_ended_at.get_or_insert(opened_at);
+        } else {
+            self.media_ended_at = None;
+        }
         self.silent_ack_guard.clear();
         self.local_eos_grace.clear();
         self.wedged_retry_audio.clear();
@@ -4692,6 +4880,8 @@ impl Core {
             self.quack.mark_ui_dirty();
         }
         self.mic_pause_started_at = None;
+        self.pending_thinking = None;
+        self.media_ended_at = None;
         self.duplex.reset_idle();
         self.vad.reset();
         self.listening_gate.reset();
@@ -5605,6 +5795,30 @@ impl Core {
             self.duplex.on_game_audio(now);
         }
         self.observe_wake_voice_connected(now);
+        self.flush_pending_thinking_if_due(now);
+        if self.phase == Phase::Listening
+            && self.duplex.is_listen_expired(now)
+            && self.duplex.is_media_origin_followup()
+            && self.duplex.is_followup_speech_confirmed()
+            && !self.listening_gate.is_pause_held()
+            && self
+                .listening_gate
+                .trailing_nonspeech_after_speech()
+                .is_some_and(|n| n < LOCAL_VAD_EOS_UNVOICED_FRAMES)
+            && self
+                .vad
+                .verify_speech_burst(self.local_eos_grace.recent_pcm_contiguous(), true)
+            && self
+                .duplex
+                .on_user_activity(now)
+                .is_some_and(|deadline| deadline > now)
+        {
+            log::info!(
+                event = "quack_followup_active_speech_extended",
+                media_origin = true;
+                "Extended confirmed post-media follow-up for active Silero-verified speech within hard cap"
+            );
+        }
         if self.phase == Phase::Listening
             && self.duplex.is_listen_expired(now)
             && !self.local_eos_grace.should_defer_expiry(
@@ -5635,22 +5849,33 @@ impl Core {
                 }
                 false
             } else {
+                let ms_since_media_ended = self
+                    .media_ended_at
+                    .map(|t| now.saturating_duration_since(t).as_millis() as u64);
                 log::info!(
                     event = "quack_followup_idle_timeout",
                     media_origin = self.duplex.is_media_origin_followup(),
                     peak_ms = self.followup_peak_sustained_ms as u64,
                     peak_prob = self.followup_peak_prob as f64,
                     peak_rms_dbfs = self.followup_peak_rms_dbfs as f64,
-                    noise_floor_dbfs = self.vad.noise_floor_dbfs() as f64;
-                    "Quack multi-turn follow-up timed out (peak_ms={}, peak_prob={:.2}, peak_rms={:.1}dBFS, floor={:.1}dBFS)",
+                    noise_floor_dbfs = self.vad.noise_floor_dbfs() as f64,
+                    peak_coincident_windows = self.followup_peak_coincident_windows as u64,
+                    harmonic_voiced_windows = self.followup_harmonic_voiced_windows as u64,
+                    ms_since_media_ended = ms_since_media_ended;
+                    "Quack multi-turn follow-up timed out (peak_ms={}, peak_prob={:.2}, peak_rms={:.1}dBFS, floor={:.1}dBFS, crisp_win={}, harm_win={}, ms_since_media={:?})",
                     self.followup_peak_sustained_ms,
                     self.followup_peak_prob,
                     self.followup_peak_rms_dbfs,
-                    self.vad.noise_floor_dbfs()
+                    self.vad.noise_floor_dbfs(),
+                    self.followup_peak_coincident_windows,
+                    self.followup_harmonic_voiced_windows,
+                    ms_since_media_ended
                 );
                 self.followup_peak_sustained_ms = 0;
                 self.followup_peak_prob = 0.0;
                 self.followup_peak_rms_dbfs = f32::NEG_INFINITY;
+                self.followup_peak_coincident_windows = 0;
+                self.followup_harmonic_voiced_windows = 0;
                 self.chime_on_followup_timeout();
                 !self.duplex.is_followup() || self.listening_gate.is_speech_seen()
             };
@@ -13822,7 +14047,7 @@ mod tests {
         core.duplex
             .set_listen_window_for_test(t0, t0 + policy.conversation_base);
         core.handle(CoreEvent::QuackVoiceThinking);
-        core.resume_window_after_side_talk_at(t6, t9);
+        core.resume_window_after_side_talk_at(t6, t9, 1);
         assert_eq!(
             core.duplex.listen_deadline(),
             Some(t9 + SIDE_TALK_GRACE),
@@ -14187,6 +14412,901 @@ mod tests {
                 Phase::Home,
                 "fast-connect turn past 2 s post-connect must retract promptly at 4.5 s"
             );
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn post_sound_muted_tail_buffer_keeps_at_most_120ms_quiet_frames_and_clears_on_playback() {
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        let active_chunks: Vec<&[i16]> = speech_samples[334 * 320..366 * 320]
+            .chunks_exact(320)
+            .collect();
+        assert!(active_chunks.len() >= 30);
+
+        // 1. Muted post-sound follow-up with AEC on and quiet mixer (<= -55 dBFS) retains at most
+        //    the last 6 muted frames (120 ms) and flushes them ahead of post-unmute speech once
+        //    speech confirms.
+        {
+            let (_dir, mut core, voice) = spawn_pcm_tap_core_with_chime(false);
+            let t0 = Instant::now();
+            core.resume_quack_listening_from(t0, true);
+            assert!(core.duplex.is_media_origin_followup());
+            assert!(!core.duplex.is_followup_speech_confirmed());
+            assert!(core.d.player.vad_output_rms_dbfs() <= -55.0);
+
+            for i in 0..10u64 {
+                let marker = 100 + i as i16;
+                let samples = vec![marker; 320];
+                let frame = CaptureFrame {
+                    index: i,
+                    level: audio::Level::of(&samples),
+                    samples: samples.into(),
+                };
+                core.on_mic_at(frame, false, t0 + Duration::from_millis(20 * (i + 1)));
+            }
+            assert_eq!(
+                core.followup_preroll.len(),
+                MUTED_FOLLOWUP_TAIL_MAX_FRAMES,
+                "muted tail buffer must retain at most the last 6 frames (120 ms)"
+            );
+            let kept_indices: Vec<u64> = core
+                .followup_preroll
+                .iter()
+                .map(|(f, voiced)| {
+                    assert!(!voiced, "muted tail frames must be tagged unvoiced");
+                    f.index
+                })
+                .collect();
+            assert_eq!(kept_indices, vec![4, 5, 6, 7, 8, 9]);
+            assert!(
+                voice.pcm_bytes().is_empty(),
+                "muted frames must stay local until unmute + confirmation"
+            );
+
+            let unmute_t = t0 + core.duplex.policy().media_tail_mute + Duration::from_millis(20);
+            let mut fed = 0usize;
+            for (i, chunk) in active_chunks.iter().enumerate() {
+                let frame = CaptureFrame {
+                    index: 100 + i as u64,
+                    level: audio::Level::of(chunk),
+                    samples: chunk.to_vec().into(),
+                };
+                core.on_mic_at(
+                    frame,
+                    false,
+                    unmute_t + Duration::from_millis(20 * i as u64),
+                );
+                fed = i + 1;
+                if core.duplex.is_followup_speech_confirmed() {
+                    break;
+                }
+            }
+            assert!(
+                core.duplex.is_followup_speech_confirmed(),
+                "sustained post-unmute speech must confirm follow-up"
+            );
+            let expected_prefix: Vec<u8> = (4..10i16)
+                .flat_map(|i| (100 + i).to_le_bytes().repeat(320))
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline
+                && voice.pcm_bytes().len() < (MUTED_FOLLOWUP_TAIL_MAX_FRAMES + fed) * 640
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let sent = voice.pcm_bytes();
+            assert!(
+                sent.starts_with(&expected_prefix),
+                "confirmed follow-up must include the 6 buffered quiet tail frames (sent {} B)",
+                sent.len()
+            );
+        }
+
+        // 2. Audible playback (> -55 dBFS) while muted clears earlier buffered tail frames and
+        //    buffers 0 frames so speaker reverb never leaks into pre-roll.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t0 = Instant::now();
+            core.resume_quack_listening_from(t0, true);
+            for i in 0..4u64 {
+                let samples = vec![500i16; 320];
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: i,
+                        level: audio::Level::of(&samples),
+                        samples: samples.into(),
+                    },
+                    false,
+                    t0 + Duration::from_millis(20 * (i + 1)),
+                );
+            }
+            assert_eq!(core.followup_preroll.len(), 4);
+
+            let loud = Arc::new(audio::Clip {
+                samples: vec![8000; 960],
+            });
+            core.d.player.play(&loud);
+            core.d.player.render_frames(480, 1);
+            assert!(core.d.player.vad_output_rms_dbfs() > -55.0);
+
+            let samples = vec![600i16; 320];
+            core.on_mic_at(
+                CaptureFrame {
+                    index: 10,
+                    level: audio::Level::of(&samples),
+                    samples: samples.into(),
+                },
+                false,
+                t0 + Duration::from_millis(120),
+            );
+            assert!(
+                core.followup_preroll.is_empty(),
+                "audible playback (> -55 dBFS) during mute must clear buffered tail frames"
+            );
+        }
+
+        // 3. AEC disabled or wake_preroll == true buffers 0 muted frames.
+        for (aec_enabled, wake_preroll, label) in
+            [(false, false, "aec_disabled"), (true, true, "wake_preroll")]
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            core.cfg.aec_enabled = aec_enabled;
+            let t0 = Instant::now();
+            core.resume_quack_listening_from(t0, true);
+            for i in 0..4u64 {
+                let samples = vec![500i16; 320];
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: i,
+                        level: audio::Level::of(&samples),
+                        samples: samples.into(),
+                    },
+                    wake_preroll,
+                    t0 + Duration::from_millis(20 * (i + 1)),
+                );
+            }
+            assert!(
+                core.followup_preroll.is_empty(),
+                "{label} must buffer 0 muted tail frames"
+            );
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn confirmed_post_media_followup_extends_for_silero_verified_active_speech_within_14s_cap() {
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        let active_chunks: Vec<&[i16]> = speech_samples[334 * 320..359 * 320]
+            .chunks_exact(320)
+            .collect();
+        assert_eq!(active_chunks.len(), 25);
+
+        // 1. Confirmed post-media follow-up with Silero-verified active speech across the 3.5 s
+        //    confirmation deadline extends past the deadline, then still closes at the 14 s cap.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            assert!(
+                core.vad.is_recurrent(),
+                "embedded Silero runtime required for active-speech extension test"
+            );
+            let t_start = Instant::now();
+            core.resume_quack_listening_from(t_start, true);
+            core.duplex.set_uplink_unmute_for_test(None);
+
+            let confirm_t = t_start + Duration::from_secs(7);
+            let mut idx = 0u64;
+            for (i, chunk) in active_chunks.iter().enumerate() {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: idx,
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                    },
+                    false,
+                    confirm_t + Duration::from_millis(20 * i as u64),
+                );
+                idx += 1;
+                if core.duplex.is_followup_speech_confirmed() {
+                    break;
+                }
+            }
+            assert!(core.duplex.is_followup_speech_confirmed());
+            let first_deadline = core.duplex.listen_deadline().unwrap();
+            let hard_cap = t_start + core.duplex.policy().media_max;
+            assert!(first_deadline < hard_cap);
+
+            // Feed continuous verified speech ending right at `first_deadline`.
+            for (i, chunk) in active_chunks.iter().enumerate() {
+                let offset_ms = 20 * (active_chunks.len() - i) as u64;
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: idx,
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                    },
+                    false,
+                    first_deadline - Duration::from_millis(offset_ms),
+                );
+                idx += 1;
+            }
+            assert!(
+                core.listening_gate
+                    .trailing_nonspeech_after_speech()
+                    .is_some_and(|n| n < LOCAL_VAD_EOS_UNVOICED_FRAMES)
+            );
+
+            core.tick_at(first_deadline);
+            assert_eq!(
+                core.phase,
+                Phase::Listening,
+                "active Silero-verified speech across 3.5 s post-media grace must extend"
+            );
+            assert!(core.quack_voice.is_some());
+            let extended = core.duplex.listen_deadline().unwrap();
+            assert!(extended > first_deadline && extended <= hard_cap);
+
+            // Continuous verified speech hitting the 14 s hard cap MUST still close cleanly.
+            for (i, chunk) in active_chunks.iter().enumerate() {
+                let offset_ms = 20 * (active_chunks.len() - i) as u64;
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: idx,
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                    },
+                    false,
+                    hard_cap - Duration::from_millis(offset_ms),
+                );
+                idx += 1;
+            }
+            core.tick_at(hard_cap);
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "continuous verified speech must still close at the 14 s post-media hard cap"
+            );
+            assert!(core.quack_voice.is_none());
+        }
+
+        // 2. Silence across the confirmation deadline does NOT extend (closes on time).
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t_start = Instant::now();
+            core.resume_quack_listening_from(t_start, true);
+            core.duplex.set_uplink_unmute_for_test(None);
+
+            let confirm_t = t_start + Duration::from_secs(7);
+            let mut idx = 0u64;
+            for (i, chunk) in active_chunks.iter().enumerate() {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: idx,
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                    },
+                    false,
+                    confirm_t + Duration::from_millis(20 * i as u64),
+                );
+                idx += 1;
+                if core.duplex.is_followup_speech_confirmed() {
+                    break;
+                }
+            }
+            assert!(core.duplex.is_followup_speech_confirmed());
+            let first_deadline = core.duplex.listen_deadline().unwrap();
+
+            // Feed silence > 2.5 s before deadline so neither active-speech extension nor
+            // LocalEosIdleGrace fires at deadline.
+            let silence = vec![0i16; 320];
+            for i in 0..12u64 {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: 500 + i,
+                        level: audio::Level::of(&silence),
+                        samples: silence.clone().into(),
+                    },
+                    false,
+                    confirm_t + Duration::from_millis(500 + 20 * i),
+                );
+            }
+            core.tick_at(first_deadline);
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "silence across post-media confirmation deadline must close on time"
+            );
+            assert!(core.quack_voice.is_none());
+        }
+
+        // 3. Non-speech / tonal music across the confirmation deadline (even with
+        //    trailing_nonspeech == 0) fails Silero verification and closes on time.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t_start = Instant::now();
+            core.resume_quack_listening_from(t_start, true);
+            core.duplex.set_uplink_unmute_for_test(None);
+
+            let confirm_t = t_start + Duration::from_secs(7);
+            for (i, chunk) in active_chunks.iter().enumerate() {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: i as u64,
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                    },
+                    false,
+                    confirm_t + Duration::from_millis(20 * i as u64),
+                );
+                if core.duplex.is_followup_speech_confirmed() {
+                    break;
+                }
+            }
+            assert!(core.duplex.is_followup_speech_confirmed());
+            let first_deadline = core.duplex.listen_deadline().unwrap();
+
+            // Replace recent_pcm with a synthetic musical triad and keep trailing_nonspeech == 0
+            // to prove strict post-media Silero verification rejects music/non-speech.
+            core.local_eos_grace.clear();
+            let chord: Vec<i16> = (0..24_000)
+                .map(|i| {
+                    let t = i as f32 / 16_000.0;
+                    let triad = 0.35 * (std::f32::consts::TAU * 261.63 * t).sin()
+                        + 0.30 * (std::f32::consts::TAU * 329.63 * t).sin()
+                        + 0.25 * (std::f32::consts::TAU * 392.00 * t).sin()
+                        + 0.20 * (std::f32::consts::TAU * 130.81 * t).sin();
+                    let env = 0.85 + 0.15 * (std::f32::consts::TAU * 2.0 * t).sin();
+                    (triad * env * 4_200.0).clamp(-32767.0, 32767.0) as i16
+                })
+                .collect();
+            for chunk in chord.chunks_exact(320) {
+                core.local_eos_grace.push_listening_frame(chunk);
+            }
+            let _ = core.listening_gate.mark_speech_seen(true);
+            assert_eq!(
+                core.listening_gate.trailing_nonspeech_after_speech(),
+                Some(0)
+            );
+            assert!(
+                !core
+                    .vad
+                    .verify_speech_burst(core.local_eos_grace.recent_pcm_contiguous(), true),
+                "synthetic musical chord must fail strict post-media Silero verification"
+            );
+
+            core.tick_at(first_deadline);
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "music/non-speech across post-media confirmation deadline must never extend"
+            );
+            assert!(core.quack_voice.is_none());
+        }
+
+        // 3. Guard negative controls: pause-held, unconfirmed, and non-media follow-ups must NOT
+        //    use the confirmed post-media active-speech extension.
+        {
+            // (a) pause-held confirmed post-media follow-up closes at expiry.
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t_start = Instant::now();
+            core.resume_quack_listening_from(t_start, true);
+            core.duplex.set_uplink_unmute_for_test(None);
+            let confirm_t = t_start + Duration::from_secs(7);
+            for (i, chunk) in active_chunks.iter().enumerate() {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: i as u64,
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                    },
+                    false,
+                    confirm_t + Duration::from_millis(20 * i as u64),
+                );
+                if core.duplex.is_followup_speech_confirmed() {
+                    break;
+                }
+            }
+            assert!(core.duplex.is_followup_speech_confirmed());
+            let first_deadline = core.duplex.listen_deadline().unwrap();
+            // Feed quiet frames past any short earshot hangover until trailing_nonspeech == 2 (< 5)
+            // so qturn pause-hold can engage, then prove pause_held vetoes active-speech extension.
+            let silence = vec![0i16; 320];
+            for q in 0..16u64 {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: 500 + q,
+                        level: audio::Level::of(&silence),
+                        samples: silence.clone().into(),
+                    },
+                    false,
+                    first_deadline - Duration::from_millis(340 - 20 * q),
+                );
+                if core.listening_gate.trailing_nonspeech_after_speech() == Some(2) {
+                    break;
+                }
+            }
+            assert_eq!(
+                core.listening_gate.trailing_nonspeech_after_speech(),
+                Some(2)
+            );
+            assert!(core.listening_gate.engage_qturn_pause_hold(700));
+            assert!(core.listening_gate.is_pause_held());
+            core.tick_at(first_deadline);
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "pause-held follow-up must not extend via active-speech guard"
+            );
+        }
+        {
+            // (b) unconfirmed post-media follow-up with speech buffer must not extend.
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t_start = Instant::now();
+            core.resume_quack_listening_from(t_start, true);
+            core.duplex.set_uplink_unmute_for_test(None);
+            for chunk in active_chunks.iter().take(40) {
+                core.local_eos_grace.push_listening_frame(chunk);
+            }
+            let _ = core.listening_gate.mark_speech_seen(true);
+            assert!(!core.duplex.is_followup_speech_confirmed());
+            let deadline = core.duplex.listen_deadline().unwrap();
+            core.tick_at(deadline);
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "unconfirmed post-media follow-up must not extend via active-speech guard"
+            );
+        }
+        {
+            // (c) non-media follow-up (`media_origin == false`) does not use the post-media guard.
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t_start = Instant::now();
+            core.resume_quack_listening_from(t_start, false);
+            for chunk in active_chunks.iter().take(40) {
+                core.local_eos_grace.push_listening_frame(chunk);
+            }
+            let _ = core.listening_gate.mark_speech_seen(true);
+            let deadline = core.duplex.listen_deadline().unwrap();
+            assert!(!core.duplex.is_media_origin_followup());
+            core.tick_at(deadline);
+            assert_eq!(
+                core.phase,
+                Phase::Home,
+                "non-media follow-up must not extend via confirmed post-media guard"
+            );
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn side_talk_first_dismissal_tops_up_to_grace_floor_while_second_dismissal_does_not() {
+        let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+        let policy = core.duplex.policy();
+        let remaining = Duration::from_millis(2_400);
+        for media_origin in [false, true] {
+            let length = if media_origin {
+                policy.media_base
+            } else {
+                policy.conversation_base
+            };
+            let t0 = Instant::now();
+            let now = t0 + (length - remaining);
+
+            // First dismissal (`dismissals = 1`) with 2.4 s left tops up to SIDE_TALK_GRACE (4 s).
+            core.resume_quack_listening_from(t0, media_origin);
+            core.duplex.set_listen_window_for_test(t0, t0 + length);
+            core.handle_at(CoreEvent::QuackVoiceThinking, now);
+            assert_eq!(core.phase, Phase::Thinking);
+            core.resume_window_after_side_talk_at(now, now, 1);
+            assert_eq!(core.phase, Phase::Listening);
+            assert_eq!(
+                core.duplex.listen_deadline(),
+                Some(now + SIDE_TALK_GRACE),
+                "first dismissal with 2.4 s remaining must top up to 4 s grace (media_origin={media_origin})"
+            );
+
+            // Second dismissal (`dismissals = 2`) with 2.4 s left gets zero top-up.
+            core.resume_quack_listening_from(t0, media_origin);
+            core.duplex.set_listen_window_for_test(t0, t0 + length);
+            core.handle_at(CoreEvent::QuackVoiceThinking, now);
+            assert_eq!(core.phase, Phase::Thinking);
+            core.resume_window_after_side_talk_at(now, now, 2);
+            assert_eq!(core.phase, Phase::Listening);
+            assert_eq!(
+                core.duplex.listen_deadline(),
+                Some(t0 + length),
+                "second dismissal with 2.4 s remaining must keep original 2.4 s window (media_origin={media_origin})"
+            );
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn provisional_thinking_defers_while_voiced_and_flushes_on_silence_cap_sound_or_expiry() {
+        let wav_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/e2e-okay-alfred-what-time.wav");
+        let speech_samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .unwrap()
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect();
+        // 15 consecutive loud voiced frames (-8.7..-20.0 dBFS); 8 frames = 2560 samples = 10 * 256
+        // aligns cleanly with earshot's 256-sample inference step so subsequent silence frames
+        // immediately report `last_chunk_voiced() == false`.
+        let loud_chunks: Vec<&[i16]> = speech_samples[334 * 320..349 * 320]
+            .chunks_exact(320)
+            .collect();
+        assert_eq!(loud_chunks.len(), 15);
+        let silence = vec![0i16; 320];
+
+        let feed_voiced_aligned = |core: &mut Core, base_t: Instant, start_idx: u64| {
+            for i in 0..8usize {
+                let chunk = loud_chunks[i];
+                core.handle_at(
+                    CoreEvent::MicFrame {
+                        frame: CaptureFrame {
+                            index: start_idx + i as u64,
+                            level: audio::Level::of(chunk),
+                            samples: chunk.to_vec().into(),
+                        },
+                        wake_preroll: false,
+                    },
+                    base_t + Duration::from_millis(20 * i as u64),
+                );
+            }
+            assert!(
+                core.vad.last_chunk_voiced(),
+                "8 loud voiced frames must leave local VAD voiced"
+            );
+        };
+
+        // 1. Deferral while voiced captures barge_in_vad_epoch immediately, holds Listening across
+        //    4 unvoiced frames, and transitions to Thinking on the 5th unvoiced frame.
+        {
+            let (_dir, mut core, voice) = spawn_pcm_tap_core_with_chime(false);
+            let _ = voice
+                .tx
+                .send(quack_agent::voice::VoiceEvent::InputSpeechEnded);
+            let wait_dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < wait_dl
+                && core
+                    .quack_voice
+                    .as_ref()
+                    .unwrap()
+                    .current_barge_in_vad_epoch()
+                    == 0
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let expected_epoch = core
+                .quack_voice
+                .as_ref()
+                .unwrap()
+                .current_barge_in_vad_epoch();
+            assert_ne!(expected_epoch, 0);
+            core.barge_in_vad_epoch = 0;
+
+            let t0 = Instant::now();
+            feed_voiced_aligned(&mut core, t0, 0);
+            let t_think = t0 + Duration::from_millis(160);
+            core.handle_at(CoreEvent::QuackVoiceThinking, t_think);
+            assert_eq!(core.phase, Phase::Listening);
+            assert!(core.pending_thinking.is_some());
+            assert_eq!(
+                core.barge_in_vad_epoch, expected_epoch,
+                "deferred QuackVoiceThinking must capture barge_in_vad_epoch immediately"
+            );
+
+            for i in 1..=4u64 {
+                core.handle_at(
+                    CoreEvent::MicFrame {
+                        frame: CaptureFrame {
+                            index: 100 + i,
+                            level: audio::Level::of(&silence),
+                            samples: silence.clone().into(),
+                        },
+                        wake_preroll: false,
+                    },
+                    t_think + Duration::from_millis(20 * i),
+                );
+                assert_eq!(
+                    core.phase,
+                    Phase::Listening,
+                    "must remain Listening after {i} unvoiced frames"
+                );
+                assert!(core.pending_thinking.is_some());
+            }
+
+            core.handle_at(
+                CoreEvent::MicFrame {
+                    frame: CaptureFrame {
+                        index: 105,
+                        level: audio::Level::of(&silence),
+                        samples: silence.clone().into(),
+                    },
+                    wake_preroll: false,
+                },
+                t_think + Duration::from_millis(100),
+            );
+            assert_eq!(
+                core.phase,
+                Phase::Thinking,
+                "must transition to Thinking on the 5th unvoiced frame"
+            );
+            assert!(core.pending_thinking.is_none());
+        }
+
+        // 2. Constant voiced audio caps deferral strictly at 600 ms (both via mic frames and via
+        //    tick_at), and a second QuackVoiceThinking forces immediate transition.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t0 = Instant::now();
+            feed_voiced_aligned(&mut core, t0, 0);
+            let t_think = t0 + Duration::from_millis(160);
+            core.handle_at(CoreEvent::QuackVoiceThinking, t_think);
+            assert_eq!(core.phase, Phase::Listening);
+            assert!(core.pending_thinking.is_some());
+
+            // 29 voiced frames (20..=580 ms) stay below the 600 ms cap and remain Listening.
+            for step in 1..=29u64 {
+                let chunk = loud_chunks[(step as usize) % loud_chunks.len()];
+                core.handle_at(
+                    CoreEvent::MicFrame {
+                        frame: CaptureFrame {
+                            index: 200 + step,
+                            level: audio::Level::of(chunk),
+                            samples: chunk.to_vec().into(),
+                        },
+                        wake_preroll: false,
+                    },
+                    t_think + Duration::from_millis(20 * step),
+                );
+                assert_eq!(core.phase, Phase::Listening, "at {} ms", 20 * step);
+                assert!(core.pending_thinking.is_some());
+            }
+
+            // 30th voiced frame at exactly 600 ms hits PENDING_THINKING_CAP -> Thinking.
+            let chunk = loud_chunks[0];
+            core.handle_at(
+                CoreEvent::MicFrame {
+                    frame: CaptureFrame {
+                        index: 230,
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                    },
+                    wake_preroll: false,
+                },
+                t_think + PENDING_THINKING_CAP,
+            );
+            assert_eq!(
+                core.phase,
+                Phase::Thinking,
+                "constant voiced audio must flush to Thinking at 600 ms cap"
+            );
+            assert!(core.pending_thinking.is_none());
+        }
+
+        // 2b. Second QuackVoiceThinking while deferred forces immediate Thinking transition.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t0 = Instant::now();
+            feed_voiced_aligned(&mut core, t0, 0);
+            let t_think = t0 + Duration::from_millis(160);
+            core.handle_at(CoreEvent::QuackVoiceThinking, t_think);
+            assert_eq!(core.phase, Phase::Listening);
+            assert!(core.pending_thinking.is_some());
+            core.handle_at(
+                CoreEvent::QuackVoiceThinking,
+                t_think + Duration::from_millis(20),
+            );
+            assert_eq!(core.phase, Phase::Thinking);
+            assert!(core.pending_thinking.is_none());
+        }
+
+        // 2c. Cap fires via tick_at at 600 ms even when no additional mic frames arrive.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t0 = Instant::now();
+            feed_voiced_aligned(&mut core, t0, 0);
+            let t_think = t0 + Duration::from_millis(160);
+            core.handle_at(CoreEvent::QuackVoiceThinking, t_think);
+            assert_eq!(core.phase, Phase::Listening);
+            core.tick_at(t_think + Duration::from_millis(599));
+            assert_eq!(core.phase, Phase::Listening);
+            assert!(core.pending_thinking.is_some());
+            core.tick_at(t_think + PENDING_THINKING_CAP);
+            assert_eq!(core.phase, Phase::Thinking);
+            assert!(core.pending_thinking.is_none());
+        }
+
+        // 3. QuackVoiceSpeechResumed while pending_thinking cancels it, stays Listening, and
+        //    counts as user activity (sliding the listen deadline forward).
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t0 = Instant::now();
+            core.duplex
+                .set_listen_window_for_test(t0, t0 + Duration::from_secs(12));
+            core.duplex.set_no_speech_deadline_for_test(None);
+            let t_speak = t0 + Duration::from_secs(5);
+            feed_voiced_aligned(&mut core, t_speak, 0);
+            let before_deadline = core.duplex.listen_deadline().unwrap();
+
+            let t_think = t_speak + Duration::from_millis(160);
+            core.handle_at(CoreEvent::QuackVoiceThinking, t_think);
+            assert_eq!(core.phase, Phase::Listening);
+            assert!(core.pending_thinking.is_some());
+
+            let t_resume = t_think + Duration::from_millis(80);
+            core.handle_at(CoreEvent::QuackVoiceSpeechResumed, t_resume);
+            assert_eq!(core.phase, Phase::Listening);
+            assert!(core.pending_thinking.is_none());
+            assert!(
+                core.duplex.listen_deadline().unwrap() > before_deadline,
+                "QuackVoiceSpeechResumed cancelling pending_thinking must count as user activity"
+            );
+            assert!(core.listening_gate.is_speech_seen());
+        }
+
+        // 4. QuackSoundStarted while pending_thinking flushes first and ends cleanly in Speaking.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t0 = Instant::now();
+            feed_voiced_aligned(&mut core, t0, 0);
+            let t_think = t0 + Duration::from_millis(160);
+            core.handle_at(CoreEvent::QuackVoiceThinking, t_think);
+            assert_eq!(core.phase, Phase::Listening);
+            assert!(core.pending_thinking.is_some());
+
+            core.handle_at(
+                CoreEvent::QuackSoundStarted(SourceId(88)),
+                t_think + Duration::from_millis(40),
+            );
+            assert_eq!(
+                core.phase,
+                Phase::Speaking,
+                "QuackSoundStarted while pending_thinking must flush to Thinking then project Speaking"
+            );
+            assert!(core.pending_thinking.is_none());
+            assert!(core.duplex.is_media_playing());
+            assert_eq!(core.duplex.active_sound(), Some(SourceId(88)));
+            assert_eq!(core.d.mic.mode(), MicMode::Wake);
+        }
+
+        // 5. Listen expiry in tick_at while pending_thinking flushes into Thinking instead of
+        //    closing the live session idle.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t0 = Instant::now();
+            let expiry = t0 + Duration::from_secs(12);
+            core.duplex.set_listen_window_for_test(t0, expiry);
+            core.duplex.set_no_speech_deadline_for_test(None);
+            let t_speak = expiry - Duration::from_millis(360);
+            feed_voiced_aligned(&mut core, t_speak, 0);
+            let t_think = t_speak + Duration::from_millis(160);
+            core.handle_at(CoreEvent::QuackVoiceThinking, t_think);
+            assert_eq!(core.phase, Phase::Listening);
+            assert!(core.pending_thinking.is_some());
+
+            // Only 200 ms after t_think (< 600 ms cap), but listen window expires -> must flush
+            // into Thinking rather than closing idle.
+            core.tick_at(expiry);
+            assert_eq!(
+                core.phase,
+                Phase::Thinking,
+                "listen expiry while pending_thinking must flush into Thinking instead of going idle"
+            );
+            assert!(core.pending_thinking.is_none());
+            assert!(core.quack_voice.is_some());
+        }
+
+        // 6. Unconfirmed follow-up path in on_mic_at also steps pending_thinking and flushes
+        //    after 5 unvoiced frames without getting stuck.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t0 = Instant::now();
+            core.resume_quack_listening_from(t0, true);
+            core.duplex.set_uplink_unmute_for_test(None);
+            // Feed 4 loud frames (80 ms, below post-media confirmation) to make VAD voiced while
+            // remaining in `unconfirmed_followup`.
+            for i in 0..4usize {
+                let chunk = loud_chunks[i];
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: i as u64,
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                    },
+                    false,
+                    t0 + Duration::from_millis(20 * i as u64),
+                );
+            }
+            assert!(!core.duplex.is_followup_speech_confirmed());
+            if !core.vad.last_chunk_voiced() {
+                for i in 4..8usize {
+                    let chunk = loud_chunks[i];
+                    core.on_mic_at(
+                        CaptureFrame {
+                            index: i as u64,
+                            level: audio::Level::of(chunk),
+                            samples: chunk.to_vec().into(),
+                        },
+                        false,
+                        t0 + Duration::from_millis(20 * i as u64),
+                    );
+                }
+            }
+            assert!(core.vad.last_chunk_voiced());
+            let t_think = t0 + Duration::from_millis(200);
+            core.handle_at(CoreEvent::QuackVoiceThinking, t_think);
+            assert_eq!(core.phase, Phase::Listening);
+            assert!(core.pending_thinking.is_some());
+            for i in 0..5usize {
+                core.on_mic_at(
+                    CaptureFrame {
+                        index: 100 + i as u64,
+                        level: audio::Level::of(&silence),
+                        samples: silence.clone().into(),
+                    },
+                    false,
+                    t_think + Duration::from_millis(20 * (i as u64 + 1)),
+                );
+            }
+            assert_eq!(
+                core.phase,
+                Phase::Thinking,
+                "unconfirmed follow-up must step and flush pending_thinking after 5 unvoiced frames"
+            );
+            assert!(core.pending_thinking.is_none());
+        }
+
+        // 7. Live Core::run loop enforces PENDING_THINKING_CAP between one-second housekeeping
+        //    ticks even when no mic or UI events arrive.
+        {
+            let (_dir, mut core, _voice) = spawn_pcm_tap_core_with_chime(false);
+            let t0 = Instant::now();
+            feed_voiced_aligned(&mut core, t0, 0);
+            core.handle(CoreEvent::QuackVoiceThinking);
+            assert_eq!(core.phase, Phase::Listening);
+            core.pending_thinking.as_mut().unwrap().started_at =
+                Instant::now() - Duration::from_millis(520);
+            let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+            core.d.ui = ui_tx;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let watcher = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(450);
+                let mut saw_thinking = false;
+                while Instant::now() < deadline {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    match ui_rx.recv_timeout(rem) {
+                        Ok(UiCommand::View(Phase::Thinking)) => {
+                            saw_thinking = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = tx.send(CoreEvent::Quit);
+                saw_thinking
+            });
+            let summary = core.run(rx);
+            assert!(
+                watcher.join().unwrap(),
+                "Core::run must wake on PENDING_THINKING_CAP and emit Phase::Thinking before the 1 s tick"
+            );
+            assert!(summary.phases.contains(&Phase::Thinking));
         }
     }
 }
