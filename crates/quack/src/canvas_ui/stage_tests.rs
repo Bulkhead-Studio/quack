@@ -6,9 +6,15 @@
 //! HE (RTL), and RU. Set `QUACK_GAME_VISUAL_DIR=/path` to export PNG captures for visual inspection.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
-use quack_agent::canvas::{CanvasSessionSnapshot, GameRevealState};
+use quack_agent::canvas::{
+    BUILTIN_DUCK_STORY_ID, BUILTIN_GUESS_SOUND_ID, BUILTIN_SOUND_MEMORY_ID, CanvasSessionSnapshot,
+    GameRevealState,
+};
 use quack_agent::canvas_templates::{
     ChoiceOption, ChoiceQuizPack, FastPackPayload, MemoryGridPack, MemoryPair, QuizRound,
     TemplateKind, build_default_story_pack,
@@ -17,8 +23,8 @@ use slint::Image;
 use slint::platform::{PointerEventButton, WindowEvent};
 
 use super::stage_view::build_stage_view;
-use crate::ui::Screen;
 use crate::ui::renderer;
+use crate::ui::{CanvasLibraryCardView, CanvasStageView, Screen};
 
 fn sample_quiz(lang: &str) -> FastPackPayload {
     let (title, prompt, choices) = match lang {
@@ -126,6 +132,106 @@ fn tap_at(screen: &impl Screen, x: f32, y: f32) {
 }
 
 #[test]
+fn game_library_and_finish_use_the_duck_and_numbered_actions() {
+    let screen = renderer::prepare_fb(renderer::Kind::Headless, Path::new(""), 0)
+        .unwrap()
+        .screen;
+    Screen::set_still(&screen, true);
+    Screen::set_state(&screen, "home");
+    Screen::set_page(&screen, "play");
+    Screen::set_clock(&screen, "07:24");
+    Screen::set_palette(&screen, "citrus");
+    Screen::set_quack_voice_configured(&screen, true);
+    let games = [
+        (BUILTIN_GUESS_SOUND_ID, "Guess the Sound", "choice_quiz"),
+        (BUILTIN_SOUND_MEMORY_ID, "Sound Memory", "memory_grid"),
+        (
+            BUILTIN_DUCK_STORY_ID,
+            "Little Duck's Story",
+            "spotlight_story",
+        ),
+    ];
+    let cards = games.map(|(id, title, _)| CanvasLibraryCardView {
+        id: id.into(),
+        title: title.into(),
+        builtin: true,
+        ..Default::default()
+    });
+    screen.set_play_cards(&cards);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let talk = Arc::clone(&events);
+    Screen::on_talk_clicked(&screen, move || {
+        talk.lock().unwrap().push("talk".to_string())
+    });
+    let opened = Arc::clone(&events);
+    Screen::on_quack_play_open_pack(&screen, move |id| opened.lock().unwrap().push(id));
+    let actions = Arc::clone(&events);
+    Screen::on_quack_canvas_interact(&screen, move |cmd, _| actions.lock().unwrap().push(cmd));
+    let out = std::env::var_os("QUACK_GAME_VISUAL_DIR").map(PathBuf::from);
+    if let Some(dir) = &out {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    for (w, h) in [(1280usize, 800usize), (800, 1280)] {
+        Screen::window(&screen).set_size(slint::LogicalSize::new(w as f32, h as f32));
+        let capture = |name: &str| {
+            let buf = Screen::window(&screen).take_snapshot().unwrap();
+            if let Some(dir) = &out {
+                crate::ui::screen::save_png(&screen, &dir.join(format!("{name}-{w}x{h}.png")))
+                    .unwrap();
+            }
+            buf
+        };
+        // Count gold plumage away from the warm buttons, story card and status row.
+        let gold = |p: &&slint::Rgba8Pixel| p.r > 245 && p.g > 185 && p.b < 100;
+        screen.set_canvas_stage(&Default::default());
+        let library = capture("games");
+        let duck = library
+            .as_slice()
+            .chunks_exact(w)
+            .skip(h / 3)
+            .take(h / 3)
+            .flat_map(|row| if w > h { &row[w / 3..2 * w / 3] } else { row })
+            .filter(gold)
+            .count();
+        assert!(
+            duck > 1_000,
+            "missing duck on the Sound Memory card at {w}x{h}"
+        );
+        tap_at(&screen, w as f32 - 56.0, 44.0);
+        assert_eq!(std::mem::take(&mut *events.lock().unwrap()), ["talk"]);
+        for (i, (id, _, _)) in games.into_iter().enumerate() {
+            let fraction = (i as f32 + 0.5) / 3.0;
+            let x = if w > h { fraction } else { 0.5 };
+            let y = if w > h { 0.5 } else { fraction };
+            tap_at(&screen, w as f32 * x, h as f32 * y);
+            assert_eq!(std::mem::take(&mut *events.lock().unwrap()), [id]);
+        }
+        for (_, title, kind) in games {
+            screen.set_canvas_stage(&CanvasStageView {
+                active: true,
+                title: title.into(),
+                tier: "builtin_template".into(),
+                template_kind: kind.into(),
+                total_rounds: 3,
+                score: 3,
+                completed: true,
+                ..Default::default()
+            });
+            let finish = capture(&format!("finish-{kind}"));
+            let duck = finish.as_slice()[..w * h / 2].iter().filter(gold).count();
+            assert!(duck > 5_000, "{kind} finish missing the duck at {w}x{h}");
+            tap_at(&screen, w as f32 * 0.25, h as f32 - 112.0);
+            tap_at(&screen, w as f32 * 0.75, h as f32 - 112.0);
+            assert_eq!(
+                std::mem::take(&mut *events.lock().unwrap()),
+                ["restart", "close"]
+            );
+        }
+    }
+}
+
+#[test]
 fn stage_led_game_visual_parity_landscape_and_portrait_en_he_ru() {
     let screen = renderer::prepare_fb(renderer::Kind::Headless, Path::new(""), 0)
         .unwrap()
@@ -227,23 +333,15 @@ fn stage_led_game_visual_parity_landscape_and_portrait_en_he_ru() {
             assert!(count_band_ink(&active_buf, 100, 230) > 2_000, "{lang} {w}x{h} banner blank");
             assert!(count_band_ink(&active_buf, 260, h - 40) > 100_000, "{lang} {w}x{h} grid blank");
 
-            if lang == "en" && w == 1280 {
-                // Actually click the tappable prompt Replay banner AND the Stage Mic Answer button!
-                tap_at(&screen, 640.0, 165.0);
-                assert!(
-                    interact_cmds.lock().unwrap().iter().any(|c| c == "replay_sound"),
-                    "tapping prompt banner must dispatch replay_sound"
+            if lang == "en" {
+                tap_at(&screen, w as f32 / 2.0, 165.0);
+                tap_at(&screen, w as f32 - 154.0, 58.0);
+                assert_eq!(
+                    std::mem::take(&mut *interact_cmds.lock().unwrap()),
+                    ["replay_sound", "show_hint"]
                 );
-                // Stage Mic button sits leftmost in the right-aligned header utility bar (~x=870, y=44).
-                for probe_x in [865.0f32, 885.0, 905.0] {
-                    if talk_hits.load(Ordering::SeqCst) == 0 {
-                        tap_at(&screen, probe_x, 44.0);
-                    }
-                }
-                assert!(
-                    talk_hits.load(Ordering::SeqCst) >= 1,
-                    "tapping Stage Mic Answer button must invoke talk callback"
-                );
+                tap_at(&screen, w as f32 - 74.0, 58.0);
+                assert_eq!(talk_hits.swap(0, Ordering::SeqCst), 1, "tap duck to answer");
             }
 
             if let Some(dir) = &out {
@@ -301,7 +399,7 @@ fn stage_led_game_visual_parity_landscape_and_portrait_en_he_ru() {
             MemoryPair { id: "dog".into(), label: "Dog".into(), emoji: String::new(), image_uri: None, audio_cue: Some("sound:dog".into()) },
         ],
     });
-    let mem_snap = CanvasSessionSnapshot {
+    let mut mem_snap = CanvasSessionSnapshot {
         active: true,
         session_id: 11,
         round_id: 2,
@@ -312,7 +410,6 @@ fn stage_led_game_visual_parity_landscape_and_portrait_en_he_ru() {
         total_rounds: 3,
         score: 1,
         memory_matched: vec![0, 3],
-        memory_revealed: vec![1],
         payload: Some(mem_payload),
         ..Default::default()
     };
@@ -324,7 +421,15 @@ fn stage_led_game_visual_parity_landscape_and_portrait_en_he_ru() {
         (4, "cow".into(), "Cow".into()),
         (5, "dog".into(), "Dog".into()),
     ];
-    let mem_view = build_stage_view(&mem_snap, &deck, &Image::default(), None);
+    // Recordings elsewhere in the deck must not expose a nonfunctional Replay key.
+    let memory =
+        |snap: &CanvasSessionSnapshot| build_stage_view(snap, &deck, &Image::default(), None);
+    assert!(!memory(&mem_snap).has_audio);
+    mem_snap.memory_revealed = vec![1];
+    assert!(!memory(&mem_snap).has_audio);
+    mem_snap.memory_has_audio = true;
+    let mem_view = memory(&mem_snap);
+    assert!(mem_view.has_audio);
 
     let story_payload = build_default_story_pack("he");
     let story_snap = CanvasSessionSnapshot {

@@ -80,7 +80,6 @@ pub(super) fn build_stage_view(
     let mut story_body = String::new();
     let mut story_illustration = Image::default();
     let mut hint_text = String::new();
-    let mut has_audio = false;
     let mut options = Vec::new();
 
     match snap.payload.as_ref() {
@@ -92,7 +91,6 @@ pub(super) fn build_stage_view(
                 } else {
                     round.hint.clone()
                 };
-                has_audio = round.audio_cue.is_some();
 
                 let revealing_choice_id = snap.revealing.as_ref().map(|r| r.choice_id.as_str());
                 let is_revealing = snap.revealing.is_some();
@@ -138,7 +136,6 @@ pub(super) fn build_stage_view(
             } else {
                 mem.subtitle.clone()
             };
-            has_audio = mem.pairs.iter().any(|p| p.audio_cue.is_some());
             options = memory_deck
                 .iter()
                 .map(|(idx, pair_id, label)| {
@@ -172,7 +169,6 @@ pub(super) fn build_stage_view(
                 }) {
                     story_illustration = cameo_illustration.clone();
                 }
-                has_audio = scene.audio_cue.is_some();
                 options = scene
                     .choices
                     .iter()
@@ -290,7 +286,7 @@ pub(super) fn build_stage_view(
         feedback: snap.feedback.clone(),
         hint_text,
         hint_shown: snap.hint_shown,
-        has_audio,
+        has_audio: snap.can_replay(),
         clue_playing: false,
         revealing: snap.revealing.is_some(),
         score: snap.score as i32,
