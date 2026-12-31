@@ -8,7 +8,9 @@ import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
-import { QuackPageHeader, QuackSegmentedBar, QuackToggleSwitch } from "quack-components.slint";
+import { QuackSegmentedBar, QuackToggleSwitch } from "quack-components.slint";
+import { AppHeader } from "quack-libraries.slint";
+import { QuackBentoCard } from "quack-primitives.slint";
 
 // A single strip of solid bars. The host supplies normalized audio samples.
 export component QuackLiveWave inherits Rectangle {
@@ -275,7 +277,11 @@ export component QuackWakeWordsPage inherits Rectangle {
     property <length> pad-x: root.width >= 900px ? 48px : 32px;
     property <length> content-w: root.width - root.pad-x * 2;
     property <length> bottom-dock-h: root.height - voice-feedback.y + 16px;
-    out property <length> record-button-x: root.width - 24px - record-button.width;
+    in-out property <bool> wake-options: false;
+    out property <length> record-button-x: root.is-rtl ? 104px : root.width - 104px - record-button.width;
+    private property <string> lbl-wake-settings: root.is-rtl ? "הגדרות הפעלה" : root.ui-lang == "ru" ? "Настройки активации" : "Wake settings";
+    private property <string> lbl-record: root.is-rtl ? "הקלטה" : root.ui-lang == "ru" ? "Записать" : "Record";
+    private property <length> list-y: root.toast != "" ? 140px : 104px;
 
     property <string> lbl-sensitivity: root.ui-lang == "he" ? "רגישות"
         : root.ui-lang == "ru" ? "ЧУВСТВИТЕЛЬНОСТЬ" : "SENSITIVITY";
@@ -288,47 +294,23 @@ export component QuackWakeWordsPage inherits Rectangle {
 
     background: Theme.screen-bg;
 
-    QuackPageHeader {
-        title: "Wake Words";
-        still: root.still;
-        back => { root.back(); }
-
-        Text {
-            text: root.active-count + " of " + root.max-active + " active";
-            font-size: 15px;
-            font-weight: 500;
-            color: Theme.idle-ink;
-            vertical-alignment: center;
-        }
-
-        record-button := Rectangle {
-            width: max(156px, rec-btn-txt.preferred-width + 32px);
-            height: 44px;
-            border-radius: Grid.track-radius;
-            transform-scale: rec-btn-touch.pressed ? 0.96 : 1.0;
-            background: rec-btn-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
-            border-width: 0px;
-            animate transform-scale {
-                duration: (root.still || Theme.is-night) ? 0ms : 140ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-
-            rec-btn-txt := Text {
-                width: parent.width;
-                height: parent.height;
-                text: "+ Record New";
-                font-size: 18px;
-                font-weight: 600;
-                color: Theme.butter-ink;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            rec-btn-touch := TouchArea {
-                clicked => {
-                    Feedback.tap();
-                    root.record-new-clicked();
-                }
-            }
+    AppHeader {
+        title: root.wake-options ? root.lbl-wake-settings
+            : root.is-rtl ? "מילות הפעלה" : root.ui-lang == "ru" ? "Слова пробуждения" : "Wake words";
+        rtl: root.is-rtl; show-talk: true; talk-label: root.talk-label;
+        talk-clicked => { root.talk-clicked(); }
+        back => { if root.wake-options { root.wake-options = false; } else { root.back(); } }
+    }
+    record-button := QuackBentoCard {
+        visible: !root.wake-options;
+        x: root.record-button-x; y: 12px;
+        width: rec-btn-txt.preferred-width + 46px; height: 64px;
+        role: "butter"; radius: Grid.control-radius; still: root.still;
+        accessible-name: root.lbl-record; interactive: true;
+        clicked => { root.record-new-clicked(); }
+        rec-btn-txt := Text {
+            text: "+  " + root.lbl-record; font-size: 24px; font-weight: 700;
+            color: Theme.butter-ink; horizontal-alignment: center; vertical-alignment: center;
         }
     }
 
@@ -357,7 +339,7 @@ export component QuackWakeWordsPage inherits Rectangle {
     }
 
     // Calm empty state when no wake words are enrolled yet (zero legacy third-party defaults).
-    if root.items.length == 0: Rectangle {
+    if root.items.length == 0 && !root.wake-options: Rectangle {
         x: root.pad-x;
         y: root.toast != "" ? 148px : 116px;
         width: parent.width - root.pad-x * 2;
@@ -373,14 +355,16 @@ export component QuackWakeWordsPage inherits Rectangle {
             alignment: center;
 
             Text {
-                text: "No wake words set up";
+                text: root.is-rtl ? "אין מילות הפעלה" : root.ui-lang == "ru" ? "Нет слов пробуждения" : "No wake words set up";
                 font-size: 22px;
                 font-weight: 600;
                 color: Theme.ink-white;
                 horizontal-alignment: center;
             }
             Text {
-                text: "Tap + Record New to enroll your own wake phrase, or tap Talk anytime.";
+                text: root.is-rtl ? "לחצו על הקלטה להוספת מילת הפעלה, או על הברווז כדי לדבר."
+                    : root.ui-lang == "ru" ? "Нажмите «Записать», чтобы добавить фразу, или на утёнка, чтобы поговорить."
+                    : "Tap Record to add a wake phrase, or tap the duck to talk.";
                 font-size: 16px;
                 color: Theme.idle-ink;
                 horizontal-alignment: center;
@@ -389,10 +373,62 @@ export component QuackWakeWordsPage inherits Rectangle {
         }
     }
 
-    // Scrollable fluid 2-column (landscape) / 1-column (portrait) wake-word card grid.
-    if root.items.length > 0: wake-flick := Flickable {
+    // Keep everyday switches separate from enrollment and destructive controls.
+    if !root.wake-options && root.items.length > 0: phrases := Flickable {
+        x: root.pad-x; y: root.list-y; width: root.content-w;
+        height: root.height - self.y - 126px;
+        property <length> item-h: max(96px, self.height / 4);
+        content-height: max(self.height, self.item-h * root.items.length);
+        for row[i] in root.items: Rectangle {
+            x: 0px; y: i * phrases.item-h; height: phrases.item-h; width: phrases.width;
+            background: toggle.pressed ? Theme.panel : transparent;
+            accessible-role: checkbox; accessible-label: row.phrase;
+            accessible-description: row.subtitle; accessible-checked: row.active;
+            accessible-action-default => { root.wake-toggled(row.id, !row.active); }
+            if i > 0: Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.rule-top; }
+            Text {
+                x: root.is-rtl ? 110px : 22px; width: parent.width - 132px; height: parent.height;
+                text: row.phrase; font-size: 32px; font-weight: 700; color: Theme.ink-white;
+                vertical-alignment: center; horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
+            }
+            toggle := TouchArea {
+                clicked => { Feedback.tap(); root.wake-toggled(row.id, !row.active); }
+            }
+            QuackToggleSwitch {
+                x: root.is-rtl ? 24px : parent.width - self.width - 24px;
+                y: (parent.height - self.height) / 2; transform-scale: 1.35;
+                checked: row.active; still: root.still;
+                toggled(on) => { root.wake-toggled(row.id, on); }
+            }
+        }
+    }
+    if !root.wake-options: QuackBentoCard {
+        x: root.pad-x; y: parent.height - 112px; width: root.content-w; height: 84px;
+        role: "panel"; bordered: false; background: self.pressed ? Theme.panel : transparent;
+        still: root.still; interactive: true; accessible-name: root.lbl-wake-settings;
+        clicked => { root.wake-options = true; }
+        Icon {
+            x: root.is-rtl ? parent.width - self.width - 14px : 14px; y: 26px;
+            width: 32px; height: 32px; source: QuackIcons.sliders; color: Theme.ink-white;
+        }
+        Text {
+            x: root.is-rtl ? 0px : 60px; width: parent.width - 60px; height: parent.height;
+            text: root.lbl-wake-settings; font-size: 26px; font-weight: 700; color: Theme.ink-white;
+            horizontal-alignment: root.is-rtl ? right : left; vertical-alignment: center;
+        }
+        Text {
+            x: 22px; width: parent.width - 44px; height: parent.height;
+            text: root.is-rtl ? root.active-count + " מתוך " + root.max-active + " פעילות"
+                : root.ui-lang == "ru" ? "Активно " + root.active-count + " из " + root.max-active
+                : root.active-count + " of " + root.max-active + " active";
+            font-size: 22px; font-weight: 500; color: Theme.idle-ink;
+            horizontal-alignment: root.is-rtl ? left : right; vertical-alignment: center;
+        }
+    }
+
+    if root.wake-options && root.items.length > 0: wake-flick := Flickable {
         x: root.pad-x;
-        y: root.toast != "" ? 132px : 100px;
+        y: root.list-y;
         width: root.content-w;
         height: (parent.height - root.bottom-dock-h) - self.y;
         property <length> card-w: (self.width - (root.cols - 1) * 20px) / root.cols;
@@ -411,6 +447,7 @@ export component QuackWakeWordsPage inherits Rectangle {
     }
 
     voice-feedback := Rectangle {
+        visible: root.wake-options;
         x: root.pad-x;
         y: sensitivity-card.y - self.height - 16px;
         width: root.content-w;
@@ -471,10 +508,11 @@ export component QuackWakeWordsPage inherits Rectangle {
     }
 
     sensitivity-card := Rectangle {
+        visible: root.wake-options;
         width: root.content-w;
         height: 92px;
         x: root.pad-x;
-        y: parent.height - 116px;
+        y: root.items.length == 0 ? root.list-y + voice-feedback.height + 16px : parent.height - 116px;
         border-radius: 16px;
         background: Theme.panel;
         border-width: 0px;

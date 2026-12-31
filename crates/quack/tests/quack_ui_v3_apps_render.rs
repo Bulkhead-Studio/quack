@@ -86,9 +86,9 @@ fn capture(screen: &impl Screen, name: &str, size: (u32, u32)) -> SharedPixelBuf
         assert_eq!([corner.r, corner.g, corner.b], expected, "{name} shell");
     }
     let role_coverage = match name {
-        "music-lyrics" | "music-cover" => Some(([255, 218, 135], 100_000)),
+        "music-lyrics" | "music-cover" => Some(([45, 41, 37], 100_000)),
         "weather" => Some(([99, 215, 239], 150_000)),
-        "smart-home" => Some(([250, 255, 219], 50_000)),
+        "smart-home" => Some(([255, 218, 135], 100_000)),
         "cameras-split" => Some(([255, 218, 135], 9_000)),
         _ => None,
     };
@@ -149,7 +149,7 @@ fn family_home(w: &impl Screen, size: (u32, u32)) {
         kind: kind.into(),
         detail: detail.into(),
         on,
-        level: -1,
+        level: if id == "kitchen" { 80 } else { -1 },
         available: true,
         has_controls: true,
         ..Default::default()
@@ -169,6 +169,8 @@ fn family_home(w: &impl Screen, size: (u32, u32)) {
         open: true,
         id: "thermostat".into(),
         name: "Climate".into(),
+        room: "Living room".into(),
+        current_temp: "24.5°".into(),
         kind: "climate".into(),
         on: true,
         available: true,
@@ -266,6 +268,10 @@ fn weather(w: &impl Screen, size: (u32, u32)) {
     });
     w.set_page("weather");
     capture(w, "weather", size);
+    // The forecast switch precedes the clock and talk key, or just the key in portrait.
+    let switch_x = size.0 as f32 - if size.0 > size.1 { 290.0 } else { 164.0 };
+    tap(w.window(), switch_x, 44.0);
+    capture(w, "weather-daily", size);
     tap(w.window(), size.0 as f32 * 0.12, size.1 as f32 * 0.89);
     let detail = capture(w, "weather-day-limited", size);
     assert!(

@@ -2,10 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-// Quack OS v3 Settings page: symmetrical 2x4 Bento grid (landscape) and full-width top 4 +
-// balanced 2x2 info grid (portrait, zero orphans), Color Palette 3-swatch recessed track,
-// compact top-right IEC 60417 Power/Restart header icon, and localized EN/HE/RU labels.
-
+// Four settings groups keep secondary controls off the first screen.
+import { AppHeader } from "quack-libraries.slint";
 import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
@@ -92,14 +90,17 @@ export component QuackSettingsPage inherits Rectangle {
     property <bool> is-still: root.still || Theme.is-night;
     property <bool> is-rtl: root.ui-lang == "he";
     property <bool> portrait: root.width < root.height;
-    property <length> pad-x: 24px;
-    property <length> grid-gap: root.portrait ? 14px : 16px;
-    property <length> grid-w: max(320px, root.width - root.pad-x * 2);
-    property <length> half-w: (self.grid-w - self.grid-gap) / 2;
-    property <length> view-h: max(360px, root.height - 96px);
-    property <length> land-row-h: clamp((self.view-h - self.grid-gap * 3 - 12px) / 4, 134px, 176px);
-    property <length> port-top-h: clamp((self.view-h - self.grid-gap * 5 - 12px) / 6, 138px, 182px);
-    property <length> port-info-h: clamp((self.view-h - self.grid-gap * 5 - 12px) / 6, 146px, 194px);
+    // The shell owns the section so its edge swipe pops the inner view first.
+    in-out property <int> settings-section: 0;
+    private property <length> pad-x: root.portrait ? 42px : 96px;
+    private property <length> grid-w: root.width - 2 * root.pad-x;
+    private property <length> view-h: root.height - 128px;
+    private property <length> row-h: min(196px, max(156px, (root.view-h - 32px) / 3));
+    private property <length> step: root.row-h + 16px;
+    private property <int> rows: root.settings-section == 4 ? 1
+        : root.settings-section == 1 || (root.settings-section == 3 && !root.camera-available) ? 2 : 3;
+    private property <length> group-height: root.rows * root.step - 16px;
+    private property <length> first-y: max(0px, (root.view-h - root.group-height) / 2);
 
     // Localized EN / HE / RU labels (defaulting to EN when ui-lang is empty or "en").
     property <string> lbl-settings: root.ui-lang == "he" ? "הגדרות"
@@ -157,191 +158,110 @@ export component QuackSettingsPage inherits Rectangle {
     property <string> lbl-conv-sub: root.ui-lang == "he" ? "היסטוריית שיחות קוליות"
         : root.ui-lang == "ru" ? "История голосовых бесед" : "Voice history & threads";
 
-    property <length> extra-cam-h: root.camera-available ? 104px : 0px;
-    property <length> total-content-h: (root.portrait
-        ? (root.port-top-h * 4 + root.port-info-h * 2 + root.grid-gap * 5)
-        : (root.land-row-h * 4 + root.grid-gap * 3))
-        + (root.camera-available ? root.extra-cam-h + root.grid-gap : 0px) + 16px;
-
+    pure function tr3(en: string, he: string, ru: string) -> string {
+        return root.is-rtl ? he : root.ui-lang == "ru" ? ru : en;
+    }
+    private property <[string]> sections: [
+        root.tr3("Voice", "קול", "Голос"), root.tr3("Display", "תצוגה", "Экран"),
+        root.tr3("Home", "בית", "Дом"), root.tr3("Focus", "מיקוד", "Фокус")
+    ];
+    private property <[string]> summaries: [
+        !root.voice-configured ? root.tr3("Set up Voice in Phone Companion", "הגדרת קול דרך הטלפון", "Настройте голос с телефона")
+            : root.api-usage-over-budget && root.api-usage-summary != "" ? root.api-usage-summary
+            : root.tr3("Wake words and conversations", "מילות הפעלה ושיחות", "Слова пробуждения и диалоги"),
+        root.tr3("Clock, palette and photos", "שעון, צבעים ותמונות", "Часы, палитра и фотографии"),
+        root.companion-pending-approval ? root.tr3("Approve pairing request", "אישור בקשת צימוד", "Подтвердите сопряжение")
+            : root.camera-available ? root.tr3("Presence, camera and phone", "נוכחות, מצלמה וטלפון", "Присутствие, камера и телефон")
+            : root.tr3("Presence and phone", "נוכחות וטלפון", "Присутствие и телефон"),
+        root.focus-subtitle != "" ? root.focus-subtitle : root.tr3("Do not disturb and sleep", "נא לא להפריע ושינה", "Не беспокоить и сон")
+    ];
     background: Theme.screen-bg;
-
-    // ---- Direction B Top Status Bar (Back + Settings | Power/Restart Icon + LTR Clock + Dot) ----
-    Rectangle {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: 76px;
-        z: 10;
-
-        // Back + Settings title (leading edge; mirrored in RTL).
-        Rectangle {
-            x: root.is-rtl ? (parent.width - 20px - self.width) : 20px;
-            y: 8px;
-            width: min(hdr-left.preferred-width, parent.width - 240px);
-            height: 60px;
-            border-radius: Grid.track-radius;
-            transform-scale: back-touch.pressed ? 0.96 : 1.0;
-            background: back-touch.pressed ? Theme.raised-bg : transparent;
-
-            animate transform-scale {
-                duration: root.is-still ? 0ms : 110ms;
-                easing: ease-out;
-            }
-
-            hdr-left := HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 12px;
-                spacing: 12px;
-                alignment: start;
-
-                if !root.is-rtl: VerticalLayout {
-                    alignment: center;
-                    Icon {
-                        width: 24px;
-                        height: 24px;
-                        source: QuackIcons.arrow-left;
-                        color: back-touch.pressed ? Theme.ink-white : Theme.idle-ink;
-                    }
-                }
-
-                Text {
-                    text: root.lbl-settings;
-                    font-size: 30px;
-                    font-weight: 700;
-                    letter-spacing: -0.5px;
-                    color: Theme.ink-white;
-                    vertical-alignment: center;
-                }
-
-                if root.is-rtl: VerticalLayout {
-                    alignment: center;
-                    Icon {
-                        width: 24px;
-                        height: 24px;
-                        source: Icons.chevron-right-28;
-                        color: back-touch.pressed ? Theme.ink-white : Theme.idle-ink;
-                    }
-                }
-            }
-
-            back-touch := TouchArea {
-                accessible-role: button;
-                accessible-label: "Back";
-                clicked => {
-                    Feedback.back();
-                    root.back();
-                }
-            }
+    AppHeader {
+        title: root.settings-section == 0 ? root.lbl-settings : root.sections[root.settings-section - 1];
+        clock: root.clock-text; rtl: root.is-rtl; show-talk: true;
+        talk-label: root.talk-label; talk-clicked => { root.talk-clicked(); }
+        back => { if root.settings-section != 0 { root.settings-section = 0; } else { root.back(); } }
+    }
+    // Power still goes through the host's restart confirmation.
+    QuackBentoCard {
+        x: root.is-rtl ? 230px : parent.width - self.width - 230px;
+        y: 16px; width: 56px; height: 56px; radius: Grid.control-radius;
+        role: "raised"; bordered: false; interactive: true; still: root.is-still;
+        accessible-name: root.restart-label; clicked => { root.restart-requested(); }
+        Path {
+            x: 15px; y: 15px; width: 26px; height: 26px;
+            viewbox-width: 24; viewbox-height: 24;
+            fill: transparent; stroke: Theme.ink-white; stroke-width: 2.2px; stroke-line-cap: round;
+            commands: "M 12 3 L 12 11 M 6.34 6.34 A 8 8 0 1 0 17.66 6.34";
         }
-
-        // Trailing status group: compact IEC 60417 Power/Restart icon + LTR clock + orange dot.
-        HorizontalLayout {
-            width: self.preferred-width;
-            x: root.is-rtl ? 24px : (parent.width - 24px - self.width);
-            y: 12px;
-            height: 52px;
-            spacing: 14px;
-            alignment: center;
-
-            // IEC 60417 Power / Restart icon button (44x44 visual key, 48x48 touch hitbox, Zero-Pill).
-            Rectangle {
-                width: 48px;
-                height: 48px;
-
-                Rectangle {
-                    x: 2px;
-                    y: 2px;
-                    width: 44px;
-                    height: 44px;
-                    border-radius: Grid.control-radius;
-                    background: restart-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-                    border-width: 1px;
-                    border-color: Theme.rule-top;
-                    transform-scale: restart-touch.pressed ? 0.94 : 1.0;
-
-                    animate transform-scale {
-                        duration: root.is-still ? 0ms : Motion.press-ms;
-                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-                    }
-
-                    Path {
-                        x: 10px;
-                        y: 10px;
-                        width: 24px;
-                        height: 24px;
-                        viewbox-width: 24;
-                        viewbox-height: 24;
-                        fill: transparent;
-                        stroke: Theme.ink-white;
-                        stroke-width: 2.2px;
-                        stroke-line-cap: round;
-                        commands: "M 12 3 L 12 11 M 6.34 6.34 A 8 8 0 1 0 17.66 6.34";
+    }
+    if root.settings-section == 0: VerticalLayout {
+        x: root.pad-x; width: root.grid-w; height: root.view-h; y: 104px;
+        for title[i] in root.sections: QuackBentoCard {
+            height: root.view-h / 4;
+            role: "panel"; bordered: false; radius: Grid.control-radius;
+            background: self.pressed ? Theme.panel : transparent;
+            interactive: true; accessible-name: title; still: root.is-still;
+            clicked => { root.settings-section = i + 1; }
+            if i > 0: Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.rule-top; }
+            badge := Rectangle {
+                property <color> ink: Theme.is-night || Theme.palette == "alabaster" ? Theme.panel-accent : Theme.butter;
+                x: root.is-rtl ? parent.width - self.width - 20px : 20px;
+                y: (parent.height - self.height) / 2;
+                width: 76px; height: 76px; border-radius: Grid.control-radius; background: Theme.panel-alt;
+                if i == 0: HorizontalLayout {
+                    x: 14px; y: 14px; width: 48px; height: 48px; spacing: 4px; alignment: center;
+                    for h in [10px, 24px, 40px, 18px, 10px]: Rectangle {
+                        width: 4px;
+                        Rectangle { y: (parent.height - h) / 2; height: h; width: 4px; border-radius: 2px; background: badge.ink; }
                     }
                 }
-
-                restart-touch := TouchArea {
-                    accessible-role: button;
-                    accessible-label: root.restart-label;
-                    accessible-action-default => {
-                        Feedback.tap();
-                        root.restart-requested();
-                    }
-                    clicked => {
-                        Feedback.tap();
-                        root.restart-requested();
-                    }
+                if i == 1: Path {
+                    x: 18px; y: 18px; width: 40px; height: 40px; viewbox-width: 24; viewbox-height: 24;
+                    commands: "M4 3H20Q22 3 22 5V16Q22 18 20 18H4Q2 18 2 16V5Q2 3 4 3ZM8 21H16";
+                    fill: transparent; stroke: badge.ink; stroke-width: 3px; stroke-line-cap: round;
+                }
+                if i >= 2: Icon {
+                    x: 17px; y: 17px; width: 42px; height: 42px;
+                    source: i == 2 ? QuackIcons.home-house : QuackIcons.focus-moon;
+                    color: badge.ink;
                 }
             }
-
-            // Explicit LTR clock readout + live orange status dot.
-            Text {
-                text: root.clock-text;
-                font-family: "DM Sans Tnum";
-                font-size: 21px;
-                font-weight: 600;
-                color: Theme.ink-white;
-                vertical-alignment: center;
-            }
-
             VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 11px;
-                    height: 11px;
-                    border-radius: 5.5px;
-                    background: Theme.orange;
+                x: root.is-rtl ? 68px : 124px;
+                width: parent.width - 192px; height: parent.height;
+                spacing: 5px; alignment: center;
+                Text {
+                    text: title; font-size: 32px; font-weight: 700; color: Theme.ink-white;
+                    horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
+                }
+                Text {
+                    text: root.summaries[i]; font-size: 23px;
+                    accessible-role: text; accessible-label: self.text;
+                    color: i == 0 && root.api-usage-over-budget ? Theme.danger
+                        : i == 2 && root.companion-pending-approval ? Theme.panel-accent : Theme.idle-ink;
+                    horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
                 }
             }
-        }
-
-        // Bottom 1px structural hairline.
-        Rectangle {
-            x: 0px;
-            y: parent.height - 1px;
-            width: parent.width;
-            height: 1px;
-            background: Theme.rule-top;
+            SettingsChevron {
+                rtl: root.is-rtl; x: root.is-rtl ? 24px : parent.width - self.width - 24px;
+                y: (parent.height - self.height) / 2;
+            }
         }
     }
 
-    // ---- Bento Grid Body ----
-    Flickable {
-        x: root.pad-x;
-        y: 88px;
-        width: root.grid-w;
-        height: root.view-h;
-        content-width: self.width;
-        content-height: max(self.height, root.total-content-h);
+    if root.settings-section != 0: Flickable {
+        x: root.pad-x; y: 104px;
+        width: root.grid-w; height: root.view-h;
+        content-width: self.width; content-height: max(self.height, root.group-height);
 
-        // 1. Clock Face (Cream Bento card, Expand gallery button, Sky segmented track)
-        clock-card := QuackBentoCard {
+        // Clock Face
+        if root.settings-section == 2: QuackBentoCard {
             role: "cream";
             radius: Grid.card-radius;
             still: root.is-still;
-            x: root.portrait ? 0px : (root.is-rtl ? (root.half-w + root.grid-gap) : 0px);
-            y: 0px;
-            width: root.portrait ? root.grid-w : root.half-w;
-            height: root.portrait ? root.port-top-h : root.land-row-h;
+            x: 0px; y: root.first-y;
+            width: root.grid-w; height: root.row-h;
 
             Text {
                 x: 20px;
@@ -420,15 +340,13 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 2. Focus (Butter Bento card, Orange segmented track)
-        focus-card := QuackBentoCard {
+        // Focus
+        if root.settings-section == 4: QuackBentoCard {
             role: "butter";
             radius: Grid.card-radius;
             still: root.is-still;
-            x: root.portrait ? 0px : (root.is-rtl ? 0px : (root.half-w + root.grid-gap));
-            y: root.portrait ? (root.port-top-h + root.grid-gap) : 0px;
-            width: root.portrait ? root.grid-w : root.half-w;
-            height: root.portrait ? root.port-top-h : root.land-row-h;
+            x: 0px; y: root.first-y;
+            width: root.grid-w; height: root.row-h;
 
             Text {
                 x: 20px;
@@ -475,17 +393,15 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 3. Color Palette (Panel Bento card with 1px rule-top border + 3-swatch Zero-Pill track)
-        palette-card := QuackBentoCard {
+        // Color Palette
+        if root.settings-section == 2: QuackBentoCard {
             role: "panel";
             bordered: true;
             outline-color: Theme.rule-top;
             radius: Grid.card-radius;
             still: root.is-still;
-            x: root.portrait ? 0px : (root.is-rtl ? (root.half-w + root.grid-gap) : 0px);
-            y: root.portrait ? ((root.port-top-h + root.grid-gap) * 2) : (root.land-row-h + root.grid-gap);
-            width: root.portrait ? root.grid-w : root.half-w;
-            height: root.portrait ? root.port-top-h : root.land-row-h;
+            x: 0px; y: root.first-y + root.step;
+            width: root.grid-w; height: root.row-h;
 
             Text {
                 x: 20px;
@@ -613,8 +529,8 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 4. Screen Saver / Photos (Unified obsidian panel card with lime icon badge)
-        screensaver-card-touch := QuackBentoCard {
+        // Screen Saver / Photos
+        if root.settings-section == 2: QuackBentoCard {
             role: "panel";
             bordered: true;
             outline-color: Theme.rule-top;
@@ -622,10 +538,8 @@ export component QuackSettingsPage inherits Rectangle {
             interactive: true;
             still: root.is-still;
             accessible-name: root.lbl-saver;
-            x: root.portrait ? 0px : (root.is-rtl ? 0px : (root.half-w + root.grid-gap));
-            y: root.portrait ? ((root.port-top-h + root.grid-gap) * 3) : (root.land-row-h + root.grid-gap);
-            width: root.portrait ? root.grid-w : root.half-w;
-            height: root.portrait ? root.port-top-h : root.land-row-h;
+            x: 0px; y: root.first-y + 2 * root.step;
+            width: root.grid-w; height: root.row-h;
             clicked => {
                 root.open-screensaver-setup();
             }
@@ -675,8 +589,8 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 5. Wake Words (Unified obsidian panel card with sky icon badge)
-        wake-card := QuackBentoCard {
+        // Wake Words
+        if root.settings-section == 1: QuackBentoCard {
             role: "panel";
             bordered: true;
             outline-color: Theme.rule-top;
@@ -684,10 +598,8 @@ export component QuackSettingsPage inherits Rectangle {
             interactive: true;
             still: root.is-still;
             accessible-name: root.lbl-wake;
-            x: root.is-rtl ? (root.half-w + root.grid-gap) : 0px;
-            y: root.portrait ? ((root.port-top-h + root.grid-gap) * 4) : ((root.land-row-h + root.grid-gap) * 2);
-            width: root.half-w;
-            height: root.portrait ? root.port-info-h : root.land-row-h;
+            x: 0px; y: root.first-y;
+            width: root.grid-w; height: root.row-h;
             clicked => {
                 root.open-wake-words();
             }
@@ -735,6 +647,7 @@ export component QuackSettingsPage inherits Rectangle {
 
                     Text {
                         text: root.api-usage-summary;
+                        accessible-role: text; accessible-label: self.text;
                         font-family: "DM Sans Tnum";
                         font-size: root.portrait ? 14px : 15px;
                         font-weight: 600;
@@ -775,8 +688,8 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 6. Conversations (Unified obsidian panel card with cream icon badge)
-        conversations-card := QuackBentoCard {
+        // Conversations
+        if root.settings-section == 1: QuackBentoCard {
             role: "panel";
             bordered: true;
             outline-color: Theme.rule-top;
@@ -784,10 +697,8 @@ export component QuackSettingsPage inherits Rectangle {
             interactive: true;
             still: root.is-still;
             accessible-name: root.lbl-conversations;
-            x: root.is-rtl ? 0px : (root.half-w + root.grid-gap);
-            y: root.portrait ? ((root.port-top-h + root.grid-gap) * 4) : ((root.land-row-h + root.grid-gap) * 2);
-            width: root.half-w;
-            height: root.portrait ? root.port-info-h : root.land-row-h;
+            x: 0px; y: root.first-y + root.step;
+            width: root.grid-w; height: root.row-h;
             clicked => {
                 root.open-conversations();
             }
@@ -833,8 +744,8 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 7. Presence (Unified obsidian panel card with ice icon badge)
-        presence-card := QuackBentoCard {
+        // Presence
+        if root.settings-section == 3: QuackBentoCard {
             role: "panel";
             bordered: true;
             outline-color: Theme.rule-top;
@@ -842,12 +753,8 @@ export component QuackSettingsPage inherits Rectangle {
             interactive: true;
             still: root.is-still;
             accessible-name: root.lbl-presence;
-            x: root.is-rtl ? (root.half-w + root.grid-gap) : 0px;
-            y: root.portrait
-                ? ((root.port-top-h + root.grid-gap) * 4 + root.port-info-h + root.grid-gap)
-                : ((root.land-row-h + root.grid-gap) * 3);
-            width: root.half-w;
-            height: root.portrait ? root.port-info-h : root.land-row-h;
+            x: 0px; y: root.first-y;
+            width: root.grid-w; height: root.row-h;
             clicked => {
                 root.open-presence-setup();
             }
@@ -893,8 +800,8 @@ export component QuackSettingsPage inherits Rectangle {
             }
         }
 
-        // 8. Companion QR (Unified obsidian panel card with butter icon badge)
-        companion-card := QuackBentoCard {
+        // Companion QR
+        if root.settings-section == 3: QuackBentoCard {
             role: "panel";
             bordered: true;
             outline-color: Theme.rule-top;
@@ -902,12 +809,8 @@ export component QuackSettingsPage inherits Rectangle {
             interactive: true;
             still: root.is-still;
             accessible-name: root.lbl-companion;
-            x: root.is-rtl ? 0px : (root.half-w + root.grid-gap);
-            y: root.portrait
-                ? ((root.port-top-h + root.grid-gap) * 4 + root.port-info-h + root.grid-gap)
-                : ((root.land-row-h + root.grid-gap) * 3);
-            width: root.half-w;
-            height: root.portrait ? root.port-info-h : root.land-row-h;
+            x: 0px; y: root.first-y + root.step;
+            width: root.grid-w; height: root.row-h;
             clicked => {
                 root.open-companion();
             }
@@ -952,9 +855,10 @@ export component QuackSettingsPage inherits Rectangle {
 
                 Text {
                     text: root.companion-pending-approval
-                        ? "Approve pairing request"
+                        ? root.tr3("Approve pairing request", "אישור בקשת צימוד", "Подтвердите сопряжение")
                         : root.companion-paired-count > 0
-                            ? (root.companion-paired-count == 1 ? "1 phone paired" : root.companion-paired-count + " phones paired")
+                            ? root.tr3(root.companion-paired-count == 1 ? "1 phone paired" : root.companion-paired-count + " phones paired",
+                                  "טלפונים מצומדים " + root.companion-paired-count, "Подключено телефонов " + root.companion-paired-count)
                             : root.lbl-pair-phone;
                     font-size: 18px;
                     font-weight: 500;
@@ -972,24 +876,21 @@ export component QuackSettingsPage inherits Rectangle {
         }
 
         // Optional hardware Camera privacy toggle (only rendered when board camera is present).
-        if root.camera-available: QuackBentoCard {
+        if root.settings-section == 3 && root.camera-available: QuackBentoCard {
             role: "panel";
             bordered: true;
             outline-color: Theme.rule-top;
             radius: Grid.card-radius;
             still: root.is-still;
-            x: 0px;
-            y: (root.portrait
-                ? (root.port-top-h * 4 + root.port-info-h * 2 + root.grid-gap * 5)
-                : (root.land-row-h * 4 + root.grid-gap * 3)) + root.grid-gap;
-            width: root.grid-w;
-            height: root.extra-cam-h;
+            x: 0px; y: root.first-y + 2 * root.step;
+            width: root.grid-w; height: root.row-h;
 
-            Text {
-                x: 20px;
-                y: 22px;
+            camera-label := Text {
+                x: root.is-rtl ? 100px : 20px;
+                y: parent.height / 2 - 30px;
                 width: parent.width - 120px;
-                text: "Allow Camera";
+                horizontal-alignment: root.is-rtl ? right : left;
+                text: root.tr3("Allow Camera", "הרשאת מצלמה", "Разрешить камеру");
                 font-size: 22px;
                 font-weight: 700;
                 color: Theme.ink-white;
@@ -997,24 +898,32 @@ export component QuackSettingsPage inherits Rectangle {
             }
 
             Text {
-                x: 20px;
-                y: 54px;
+                x: root.is-rtl ? 100px : 20px;
+                y: parent.height / 2 + 4px;
                 width: parent.width - 120px;
                 text: root.camera-allow
-                    ? (root.camera-status != "" ? root.camera-status : "Ready")
-                    : "Camera disabled";
+                    ? (root.camera-status != "" ? root.camera-status : root.tr3("Ready", "מוכנה", "Готова"))
+                    : root.tr3("Camera disabled", "מצלמה מושבתת", "Камера отключена");
+                horizontal-alignment: root.is-rtl ? right : left;
                 font-size: 17px;
                 color: root.camera-allow ? Theme.panel-accent : Theme.idle-ink;
                 overflow: elide;
             }
 
-            QuackToggleSwitch {
-                x: parent.width - 24px - 56px;
-                y: (parent.height - 32px) / 2;
-                checked: root.camera-allow;
-                still: root.is-still;
-                toggled(allow) => {
-                    root.camera-allow-changed(allow);
+            // Name the switch's full touch target, keeping taps on the status text inert.
+            Rectangle {
+                x: root.is-rtl ? 18px : parent.width - 18px - self.width;
+                y: (parent.height - self.height) / 2;
+                width: 68px; height: 56px;
+                accessible-role: checkbox;
+                accessible-label: camera-label.text;
+                accessible-checked: root.camera-allow;
+                accessible-action-default => { root.camera-allow-changed(!root.camera-allow); }
+                QuackToggleSwitch {
+                    x: 6px; y: 12px;
+                    checked: root.camera-allow;
+                    still: root.is-still;
+                    toggled(allow) => { root.camera-allow-changed(allow); }
                 }
             }
         }

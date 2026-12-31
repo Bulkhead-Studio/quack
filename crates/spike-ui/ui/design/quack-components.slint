@@ -229,190 +229,51 @@ export component QuackPageHeader inherits Rectangle {
     }
 }
 
-// Legacy architectural dock bar kept compatible with Direction B tokens & Zero-Pill radii.
+// The centre tile stays in the same place as it changes from the duck to a live turn.
 export component QuackHomeDock inherits Rectangle {
-    in property <string> home-label: "Home";
-    in property <string> talk-label: "Talk";
-    in property <string> apps-label: "Apps";
-    in property <bool> voice-configured: true;
-    in property <bool> compact: false;
-    in property <bool> still: Feedback.reduced-motion;
+    in property <bool> rtl;
+    in property <string> home-label;
+    in property <string> apps-label;
     callback home-clicked();
-    callback talk-clicked();
     callback apps-clicked();
-
-    width: root.compact ? 452px : 484px;
-    height: 82px;
-    border-radius: Grid.card-radius;
-    background: Theme.panel;
-    border-width: 1px;
-    border-color: Theme.rule-top;
-
-    animate width {
-        duration: (root.still || Theme.is-night) ? 0ms : 260ms;
-        easing: ease-out;
-    }
-
-    // Left wing: Home
-    Rectangle {
-        x: 6px;
-        y: 6px;
-        width: (parent.width - 96px) / 2;
-        height: 70px;
-        border-radius: Grid.tile-radius;
-        transform-scale: home-touch.pressed ? 0.96 : 1.0;
-        background: home-touch.pressed ? Theme.raised-bg : transparent;
-
-        animate transform-scale {
-            duration: (root.still || Theme.is-night) ? 0ms : 110ms;
-            easing: ease-out;
-        }
-        animate background {
-            duration: (root.still || Theme.is-night) ? 0ms : 140ms;
-            easing: ease-out;
-        }
-
-        HorizontalLayout {
-            width: parent.width;
-            height: parent.height;
-            spacing: 10px;
-            alignment: center;
-
-            VerticalLayout {
-                alignment: center;
+    property <length> gap: 18px;
+    property <length> side: (root.width - 2 * root.gap) * 0.30;
+    for label[i] in [root.home-label, root.apps-label]: tile := Rectangle {
+        width: root.side; height: parent.height;
+        x: (i == 0) != root.rtl ? 0px : parent.width - self.width;
+        property <color> ink: i == 0 ? Theme.butter-ink : Theme.sky-ink;
+        property <color> tone: i == 0 ? Theme.butter : Theme.sky;
+        background: touch.pressed ? self.tone.darker(0.08) : self.tone;
+        border-radius: Grid.card-radius;
+        VerticalLayout {
+            alignment: center; spacing: 12px;
+            Rectangle {
+                height: 58px;
                 Icon {
-                    width: 24px;
-                    height: 24px;
-                    source: QuackIcons.home-house;
-                    color: home-touch.pressed ? Theme.ink-white : Theme.idle-ink;
+                    x: (parent.width - self.width) / 2;
+                    width: 58px; height: 58px;
+                    source: i == 0 ? QuackIcons.home-house : QuackIcons.view-switch;
+                    color: tile.ink;
                 }
             }
-
             Text {
-                text: root.home-label;
-                font-size: 20px;
-                font-weight: 600;
-                color: home-touch.pressed ? Theme.ink-white : Theme.idle-ink;
-                vertical-alignment: center;
+                text: label; font-size: 31px; font-weight: 700;
+                color: tile.ink; horizontal-alignment: center; overflow: elide;
             }
         }
-
-        home-touch := TouchArea {
-            accessible-role: button;
-            accessible-label: root.home-label;
+        touch := TouchArea {
+            accessible-role: button; accessible-label: label;
             clicked => {
                 Feedback.tap();
-                root.home-clicked();
+                if (i == 0) { root.home-clicked(); } else { root.apps-clicked(); }
             }
+            accessible-action-default => { self.clicked(); }
         }
     }
-
-    // Right wing: Apps
     Rectangle {
-        x: parent.width - 6px - self.width;
-        y: 6px;
-        width: (parent.width - 96px) / 2;
-        height: 70px;
-        border-radius: Grid.tile-radius;
-        transform-scale: apps-touch.pressed ? 0.96 : 1.0;
-        background: apps-touch.pressed ? Theme.raised-bg : transparent;
-
-        animate transform-scale {
-            duration: (root.still || Theme.is-night) ? 0ms : 110ms;
-            easing: ease-out;
-        }
-        animate background {
-            duration: (root.still || Theme.is-night) ? 0ms : 140ms;
-            easing: ease-out;
-        }
-
-        HorizontalLayout {
-            width: parent.width;
-            height: parent.height;
-            spacing: 10px;
-            alignment: center;
-
-            VerticalLayout {
-                alignment: center;
-                Icon {
-                    width: 24px;
-                    height: 24px;
-                    source: QuackIcons.view-switch;
-                    color: apps-touch.pressed ? Theme.ink-white : Theme.idle-ink;
-                }
-            }
-
-            Text {
-                text: root.apps-label;
-                font-size: 20px;
-                font-weight: 600;
-                color: apps-touch.pressed ? Theme.ink-white : Theme.idle-ink;
-                vertical-alignment: center;
-            }
-        }
-
-        apps-touch := TouchArea {
-            accessible-role: button;
-            accessible-label: root.apps-label;
-            clicked => {
-                Feedback.tap();
-                root.apps-clicked();
-            }
-        }
-    }
-
-    // Center primary: Talk (mathematically centered at root.width / 2)
-    Rectangle {
-        x: (parent.width - 66px) / 2;
-        y: 8px;
-        width: 66px;
-        height: 66px;
-        border-radius: 33px;
-        background: root.voice-configured
-            ? (talk-touch.pressed ? Theme.orange.darker(0.12) : Theme.orange)
-            : (talk-touch.pressed ? Theme.panel-alt : Theme.raised-bg);
-        border-width: root.voice-configured ? 0px : 1px;
-        border-color: Theme.rule-top;
-        transform-scale: talk-touch.pressed ? 0.96 : 1.0;
-
-        animate transform-scale {
-            duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
-
-        Icon {
-            x: 18px;
-            y: 18px;
-            width: 30px;
-            height: 30px;
-            source: root.voice-configured ? Icons.microphone-44 : Icons.microphone-off-32;
-            color: root.voice-configured ? Theme.orange-ink : Theme.idle-ink;
-        }
-
-        Rectangle {
-            visible: !root.voice-configured;
-            x: 49px;
-            y: 7px;
-            width: 10px;
-            height: 10px;
-            border-radius: 5px;
-            background: Theme.butter;
-            border-width: 2px;
-            border-color: Theme.panel;
-        }
-    }
-
-    talk-touch := TouchArea {
-        x: (parent.width - 84px) / 2;
-        y: 0;
-        width: 84px;
-        height: 82px;
-        accessible-role: button;
-        accessible-label: root.talk-label;
-        clicked => {
-            Feedback.tap();
-            root.talk-clicked();
-        }
+        x: root.side + root.gap; width: root.width - 2 * self.x; height: root.height;
+        border-radius: Grid.card-radius; clip: true;
+        @children
     }
 }
 
@@ -983,55 +844,47 @@ export component ShellKey inherits Rectangle {
 
 export component ShellVoiceBar inherits Rectangle {
     in property <string> title;
-    in property <string> detail;
     in property <string> undo-label;
-    in property <string> close-label: "Close";
+    in property <string> close-label;
     in property <bool> undoable;
     in property <bool> dismissible;
-    in property <bool> compact;
-    in property <bool> show-mic: !root.undoable;
     callback speak();
-    callback read();
     callback undo();
     callback close();
-    background: Theme.orange;
-    border-radius: root.compact ? 0px : Grid.card-radius;
-    property <length> circle-size: root.compact ? 48px : 60px;
-    property <length> trailing-x: root.width - 18px - (root.dismissible ? 58px : 0px) - (root.show-mic ? root.circle-size + 12px : 0px);
-    ShellKey {
-        x: 18px; y: (root.height - self.height) / 2;
-        width: root.circle-size; height: self.width; border-radius: self.width / 2;
-        fill: #151515; ink: #fff9dc; glyph: QuackIcons.brand-duck;
-        glyph-size: self.width * 0.64; name: "Voice";
-        activated => { root.speak(); }
-    }
-    Rectangle {
-        x: root.circle-size + 32px; y: 0px;
-        width: max(0px, root.trailing-x - self.x - (root.undoable ? 118px : 14px)); height: root.height;
-        VerticalLayout {
-            x: 0px; width: parent.width; alignment: center; spacing: 1px;
-            Text { text: root.title; font-size: root.compact || root.detail != "" ? 24px : 34px; font-weight: 700; color: Theme.orange-ink; overflow: elide; }
-            if root.detail != "": Text { text: root.detail; font-size: 19px; color: Theme.orange-ink; overflow: elide; }
+    border-radius: Grid.card-radius;
+    background: touch.pressed ? Theme.orange.darker(0.08) : Theme.orange;
+    if !root.dismissible: Rectangle {
+        y: parent.height / 2 - 75px; height: 98px;
+        for i in 3: Path {
+            width: parent.width * (0.34 + i * 0.19); height: 13px + i * 14px;
+            x: (parent.width - self.width) / 2; y: 74px - self.height / 2;
+            viewbox-width: 200; viewbox-height: 40;
+            commands: "M1 20 A99 19 0 1 0 199 20 A99 19 0 1 0 1 20";
+            fill: transparent; stroke: Theme.orange-ink.with-alpha(0.34 - i * 0.10);
+            stroke-width: 1.6px;
         }
-        TouchArea {
-            accessible-role: button;
-            accessible-label: root.title;
-            clicked => { root.read(); }
+        Icon {
+            x: (parent.width - self.width) / 2; width: 84px; height: 84px;
+            source: QuackIcons.brand-duck; color: Theme.orange-ink;
         }
     }
-    if root.undoable: ShellKey {
-        x: root.trailing-x - self.width; y: (root.height - self.height) / 2;
-        label: root.undo-label; fill: #25211e; ink: #fff9dc; activated => { root.undo(); }
+    Text {
+        x: 12px; width: parent.width - 24px;
+        y: root.dismissible ? 4px : parent.height / 2 + 24px;
+        height: root.dismissible ? parent.height - 76px : 50px;
+        text: root.title; font-size: root.dismissible ? 25px : root.width < 340px ? 28px : 33px;
+        font-weight: 700; color: Theme.orange-ink; overflow: elide; wrap: word-wrap;
+        vertical-alignment: center; horizontal-alignment: center;
     }
-    if root.show-mic: ShellKey {
-        x: parent.width - self.width - 18px - (root.dismissible ? 60px : 0px);
-        y: (root.height - self.height) / 2; width: root.circle-size; height: self.width;
-        border-radius: self.width / 2; fill: #151515; ink: #fff9dc; glyph: Icons.microphone-32;
-        name: "Microphone"; activated => { root.speak(); }
+    touch := TouchArea {
+        accessible-role: button; accessible-label: "Voice";
+        clicked => { Feedback.tap(); root.speak(); }
+        accessible-action-default => { root.speak(); }
     }
-    if root.dismissible: ShellKey {
-        x: parent.width - self.width - 16px; y: (root.height - self.height) / 2;
-        width: 48px; label: "×"; name: root.close-label; fill: #25211e; ink: #fff9dc; activated => { root.close(); }
+    if root.dismissible: HorizontalLayout {
+        y: parent.height - 66px; height: 52px; alignment: center; spacing: 10px;
+        if root.undoable: ShellKey { label: root.undo-label; activated => { root.undo(); } }
+        ShellKey { width: 52px; label: "×"; name: root.close-label; activated => { root.close(); } }
     }
 }
 
@@ -1074,183 +927,63 @@ export component HomeMediaCard inherits Rectangle {
     in property <string> subtitle;
     in property <image> artwork;
     in property <[float]> bands;
-    in property <string> play-label: "Play";
-    in property <string> pause-label: "Pause";
     callback toggle();
     callback next();
     callback opened();
 
-    property <bool> compact: root.height < 300px;
-    property <length> thumb-w: root.compact
-        ? (root.is-youtube ? 104px : min(80px, max(56px, root.height - 92px)))
-        : (root.is-youtube ? max(120px, root.width - 40px) : clamp(min(root.width - 40px, root.height - 208px), 96px, 210px));
-    property <length> thumb-h: root.compact
-        ? (root.is-youtube ? 60px : self.thumb-w)
-        : (root.is-youtube ? min(self.thumb-w * 0.5625, max(80px, root.height - 208px)) : self.thumb-w);
-    background: Theme.raised-bg;
-    border-radius: Grid.card-radius;
-    border-width: 1px;
-    border-color: Theme.tile-outline;
+    property <length> thumb: min(78px, root.height);
+    property <length> controls: root.can-control ? (root.width < 470px ? 68px : 138px) : 0px;
     clip: true;
-
-    if !root.compact: Rectangle {
-        width: parent.width; height: parent.height;
-        TouchArea {
-            x: 0px; y: 0px; width: parent.width; height: parent.height - 76px;
-            accessible-role: button;
-            accessible-label: "Open " + (root.title != "" ? root.title : root.source-label);
-            clicked => { root.opened(); }
+    Rectangle {
+        width: root.thumb; height: self.width;
+        x: root.rtl ? parent.width - self.width : 0px; y: (parent.height - self.height) / 2;
+        border-radius: Grid.control-radius; background: Theme.raised-bg; clip: true;
+        if root.artwork.width > 0: Image { source: root.artwork; image-fit: cover; }
+        if root.artwork.width == 0: Icon {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: 38px; height: 38px; source: root.is-youtube ? QuackIcons.youtube-play : Icons.music-note-32;
+            color: Theme.ink-white;
         }
-        HorizontalLayout {
-            x: 20px; y: 16px; width: parent.width - 40px; height: 26px; spacing: 8px;
-            Text {
-                text: root.source-label; font-size: 18px; font-weight: 700;
-                color: Theme.idle-ink; vertical-alignment: center; overflow: elide;
-                horizontal-stretch: 1; horizontal-alignment: root.rtl ? right : left;
-            }
-            MediaEqBars {
-                playing: root.playing && !root.paused; still: root.still;
-                bands: root.bands; bar-color: Theme.orange;
-            }
-        }
-        Rectangle {
-            x: (parent.width - root.thumb-w) / 2;
-            y: 52px;
-            width: root.thumb-w; height: root.thumb-h;
-            border-radius: Grid.tile-radius;
-            background: Theme.plate-upper;
-            border-width: 1px; border-color: Theme.tile-outline;
-            clip: true;
-            Image {
-                visible: root.artwork.width > 0;
-                width: parent.width; height: parent.height;
-                source: root.artwork; image-fit: ImageFit.cover;
-            }
-            Icon {
-                visible: root.artwork.width == 0;
-                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                width: 44px; height: 44px;
-                source: root.is-youtube ? QuackIcons.youtube-play : Icons.music-note-48;
-                color: root.is-youtube ? Theme.orange : Theme.clock-cyan;
-            }
-        }
+    }
+    VerticalLayout {
+        x: (root.rtl ? root.controls : root.thumb) + 14px;
+        width: max(1px, root.width - root.thumb - root.controls - 28px);
+        alignment: center; spacing: 2px;
         Text {
-            x: 20px; y: 52px + root.thumb-h + 14px;
-            width: parent.width - 40px;
-            text: root.title != "" ? root.title : root.source-label;
-            font-size: 24px; font-weight: 700; color: Theme.ink-white;
-            horizontal-alignment: root.rtl ? right : left; overflow: elide;
-        }
-        if root.subtitle != "": Text {
-            x: 20px; y: 52px + root.thumb-h + 46px;
-            width: parent.width - 40px;
-            text: root.subtitle; font-size: 18px; font-weight: 500;
-            color: Theme.idle-ink; horizontal-alignment: root.rtl ? right : left; overflow: elide;
+            text: root.title == "" ? root.source-label : root.title;
+            font-size: root.width < 470px ? 24px : 30px; font-weight: 700;
+            horizontal-alignment: root.rtl ? right : left; overflow: elide; color: Theme.ink-white;
         }
         HorizontalLayout {
-            x: 20px; y: parent.height - 70px; width: parent.width - 40px; height: 52px; spacing: 12px;
-            if root.can-control: ShellKey {
-                width: min(156px, parent.width * 0.48); height: 52px;
-                glyph: root.paused ? Icons.play-28 : Icons.pause-28;
-                label: root.paused ? root.play-label : root.pause-label;
-                name: root.paused ? "Play media" : "Pause media";
-                fill: Theme.orange; ink: Theme.orange-ink;
-                activated => { root.toggle(); }
+            spacing: 9px;
+            VerticalLayout { width: 34px; alignment: center;
+                MediaEqBars { playing: root.playing && !root.paused; still: root.still; bands: root.bands; bar-color: Theme.sky; }
             }
-            if root.can-control: ShellKey {
-                width: 52px; height: 52px; glyph: Icons.skip-next-36;
-                name: "Next media"; fill: Theme.track-bg; ink: Theme.ink-white;
-                activated => { root.next(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            ShellKey {
-                width: 52px; height: 52px; glyph: Icons.chevron-right-28;
-                name: "Open media player"; fill: Theme.track-bg; ink: Theme.idle-ink;
-                activated => { root.opened(); }
+            Text {
+                text: root.subtitle == "" ? root.source-label : root.subtitle;
+                font-size: 21px; color: Theme.idle-ink; overflow: elide;
+                horizontal-alignment: root.rtl ? right : left; horizontal-stretch: 1;
             }
         }
     }
-
-    if root.compact: Rectangle {
-        width: parent.width; height: parent.height;
-        TouchArea {
-            x: 0px; y: 0px; width: parent.width; height: parent.height - 64px;
-            accessible-role: button;
-            accessible-label: "Open " + (root.title != "" ? root.title : root.source-label);
-            clicked => { root.opened(); }
-        }
-        Rectangle {
-            x: root.rtl ? parent.width - 16px - self.width : 16px;
-            y: 16px;
-            width: root.thumb-w; height: root.thumb-h;
-            border-radius: Grid.track-radius;
-            background: Theme.plate-upper;
-            border-width: 1px; border-color: Theme.tile-outline;
-            clip: true;
-            Image {
-                visible: root.artwork.width > 0;
-                width: parent.width; height: parent.height;
-                source: root.artwork; image-fit: ImageFit.cover;
-            }
-            Icon {
-                visible: root.artwork.width == 0;
-                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                width: 32px; height: 32px;
-                source: root.is-youtube ? QuackIcons.youtube-play : Icons.music-note-32;
-                color: root.is-youtube ? Theme.orange : Theme.clock-cyan;
-            }
-        }
-        Rectangle {
-            x: root.rtl ? 16px : 16px + root.thumb-w + 14px;
-            y: 14px;
-            width: max(40px, parent.width - root.thumb-w - 46px);
-            height: 82px;
-            HorizontalLayout {
-                x: 0px; y: 0px; width: parent.width; height: 22px; spacing: 8px;
-                Text {
-                    text: root.source-label; font-size: 15px; font-weight: 700;
-                    color: Theme.idle-ink; vertical-alignment: center; overflow: elide;
-                    horizontal-stretch: 1; horizontal-alignment: root.rtl ? right : left;
-                }
-                MediaEqBars {
-                    playing: root.playing && !root.paused; still: root.still;
-                    bands: root.bands; bar-color: Theme.orange;
-                }
-            }
-            Text {
-                x: 0px; y: 24px; width: parent.width;
-                text: root.title != "" ? root.title : root.source-label;
-                font-size: 21px; font-weight: 700; color: Theme.ink-white;
-                horizontal-alignment: root.rtl ? right : left; overflow: elide;
-            }
-            if root.subtitle != "": Text {
-                x: 0px; y: 52px; width: parent.width;
-                text: root.subtitle; font-size: 16px; font-weight: 500;
-                color: Theme.idle-ink; horizontal-alignment: root.rtl ? right : left; overflow: elide;
-            }
-        }
-        HorizontalLayout {
-            x: 16px; y: parent.height - 62px; width: parent.width - 32px; height: 48px; spacing: 10px;
-            if root.can-control: ShellKey {
-                width: min(144px, parent.width * 0.46); height: 48px;
-                glyph: root.paused ? Icons.play-28 : Icons.pause-28;
-                label: root.paused ? root.play-label : root.pause-label;
-                name: root.paused ? "Play media" : "Pause media";
-                fill: Theme.orange; ink: Theme.orange-ink;
-                activated => { root.toggle(); }
-            }
-            if root.can-control: ShellKey {
-                width: 48px; height: 48px; glyph: Icons.skip-next-36;
-                name: "Next media"; fill: Theme.track-bg; ink: Theme.ink-white;
-                activated => { root.next(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            ShellKey {
-                width: 48px; height: 48px; glyph: Icons.chevron-right-28;
-                name: "Open media player"; fill: Theme.track-bg; ink: Theme.idle-ink;
-                activated => { root.opened(); }
-            }
-        }
+    TouchArea {
+        x: root.rtl ? root.controls : 0px; width: max(0px, root.width - root.controls);
+        accessible-role: button; accessible-label: "Open media player";
+        clicked => { root.opened(); }
+        accessible-action-default => { root.opened(); }
+    }
+    if root.can-control: ShellKey {
+        x: root.rtl ? root.controls - self.width : root.width - root.controls;
+        y: (parent.height - self.height) / 2; width: 64px; height: 64px; border-radius: 32px;
+        glyph: root.paused ? Icons.play-28 : Icons.pause-28; glyph-size: 32px;
+        name: root.paused ? "Play media" : "Pause media";
+        activated => { root.toggle(); }
+    }
+    if root.controls > 100px: ShellKey {
+        x: root.rtl ? 0px : parent.width - self.width; y: (parent.height - self.height) / 2;
+        width: 64px; height: 64px; border-radius: 32px;
+        glyph: Icons.chevron-right-28; name: "Next media";
+        activated => { root.next(); }
     }
 }
 
@@ -1262,26 +995,27 @@ export component TrayLevel inherits Rectangle {
     in property <bool> rtl;
     in property <color> bg: Theme.panel-alt;
     callback changed(int);
-    height: 82px;
+    in property <color> accent: Theme.butter;
+    min-height: 74px; vertical-stretch: 1;
     background: root.bg;
     border-radius: Grid.control-radius;
     Text {
         x: 16px; y: 7px; width: parent.width - 32px;
-        text: root.label; font-size: 20px; font-weight: 700;
+        text: root.label; font-size: 24px; font-weight: 700;
         horizontal-alignment: root.rtl ? right : left; color: Theme.ink-white;
     }
     Text {
         x: 16px; y: 7px; width: parent.width - 32px;
-        text: root.value + "%"; font-family: "DM Sans Tnum"; font-size: 20px;
+        text: root.value + "%"; font-family: "DM Sans Tnum"; font-size: 24px;
         horizontal-alignment: root.rtl ? left : right; color: Theme.idle-ink;
     }
     rail := Rectangle {
-        x: 16px; y: 54px; width: root.width - 32px; height: 6px;
-        background: Theme.rule-bottom;
+        x: 16px; y: 46px; width: root.width - 32px; height: min(58px, root.height - 52px); border-radius: Grid.control-radius; clip: true;
+        background: Theme.track-bg;
         Rectangle {
             width: parent.width * clamp(root.value, 0, 100) / 100;
             x: root.rtl ? parent.width - self.width : 0px; height: parent.height;
-            background: Theme.panel-accent.with-alpha(root.automatic ? 0.42 : 1.0);
+            background: root.accent.with-alpha(root.automatic ? 0.42 : 1.0);
         }
         Rectangle {
             visible: root.minimum > 0;
@@ -1290,8 +1024,8 @@ export component TrayLevel inherits Rectangle {
         }
         Rectangle {
             x: clamp(parent.width * (root.rtl ? 100 - root.value : root.value) / 100 - self.width / 2, 0px, parent.width - self.width);
-            y: -8px; width: 18px; height: 22px; border-radius: Grid.thumb-radius;
-            background: root.automatic ? Theme.idle-ink : Theme.ink-white;
+            y: 5px; width: 8px; height: parent.height - 10px; border-radius: Grid.thumb-radius;
+            background: Theme.cream-ink;
             border-width: 1px; border-color: Theme.track-bg;
         }
     }

@@ -258,6 +258,22 @@ mod tests {
     }
 
     #[test]
+    fn sounds_feature_stale_tap_never_requests_a_new_pack() {
+        let temp = TestDirectory::new("sounds-feature-stale");
+        let config = config(&temp.0);
+        let controller = QuackApplianceController::from_config_with_override(&config, None).unwrap();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        QuackApplianceController::wire_screen_callbacks(screen, controller.clone());
+
+        screen.invoke_sounds_pack_opened("removed-pack".into());
+        controller.flush_touch_queue();
+        let ctx = &controller.runtime.ctx;
+        assert!(ctx.sounds.active().is_none());
+        assert!(ctx.jobs.list(None, Some("sounds.create")).jobs.is_empty());
+    }
+
+    #[test]
     fn sounds_library_filters_by_category_origin_and_sort_via_sqlite() {
         use quack_agent::pack_index::PackRecord;
         use quack_agent::state::SoundPackEntry;
@@ -338,6 +354,14 @@ mod tests {
         assert_eq!(screen.get_sounds_active_category().as_str(), "all");
         assert_eq!(screen.get_sounds_sort_label().as_str(), "Sort: Latest");
         assert_eq!(screen.get_sounds_source_label().as_str(), "All packs");
+
+        // Voice references must follow the visible featured photo, then the grid.
+        screen.set_sounds_visible_count(1);
+        driver.poll(screen, phase);
+        assert_eq!(ctx.live_surface_state().sounds_library_visible_ids, ["fire-dragon"]);
+        screen.set_sounds_visible_count(6);
+        driver.poll(screen, phase);
+        assert_eq!(ctx.live_surface_state().sounds_library_visible_ids, ids());
 
         // Cycle sort -> A–Z (Dump Truck, Fire Dragon, Zebra).
         controller.cycle_sounds_sort();

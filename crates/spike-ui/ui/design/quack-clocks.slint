@@ -492,14 +492,6 @@ export component QuackFlipClock inherits Rectangle {
     in property <length> slot-gap: self.stacked ? 12px : 24px;
     in property <length> plate-radius: -1px;
     in property <length> digit-size: 0px;
-    // Continuous collision-free 2-phase morph between Home tile and Standby clock.
-    in property <bool> morph-enabled: false;
-    in property <float> morph-t: 0.0;
-    in property <bool> morph-portrait: false;
-    in property <length> tile-start-w: 0px;
-    in property <length> tile-start-h: 0px;
-    in property <length> tile-end-w: 0px;
-    in property <length> tile-end-h: 0px;
     // An opaque rectangle in this clock's coordinates. Its default empty area covers nothing.
     in property <FlipClockCover> opaque-cover;
 
@@ -521,51 +513,13 @@ export component QuackFlipClock inherits Rectangle {
             : ((root.approached ? 468px : 520px) - root.rows * 74px))
         : root.stacked ? 236px : root.compact-stage ? 194px : 228px;
 
-    // 2-phase smoothstep curves separating horizontal and vertical motion so Minutes never
-    // intersects Hours at any point during Home <-> Standby transitions.
-    property <float> mt: clamp(root.morph-t, 0.0, 1.0);
-    property <float> mp1: clamp(root.mt * 2.0, 0.0, 1.0);
-    property <float> ms1: root.mp1 * root.mp1 * (3.0 - 2.0 * root.mp1);
-    property <float> mp2: clamp((root.mt - 0.5) * 2.0, 0.0, 1.0);
-    property <float> ms2: root.mp2 * root.mp2 * (3.0 - 2.0 * root.mp2);
-
-    property <length> l-w0: root.tile-start-w;
-    property <length> l-h0: max(48px, (root.tile-start-h - 10px) / 2);
-    property <length> l-w1: max(48px, (root.tile-end-w - 26px) / 2);
-    property <length> l-h1: root.tile-end-h;
-
-    property <length> p-w0: max(48px, (root.tile-start-w - 26px) / 2);
-    property <length> p-h0: root.tile-start-h;
-    property <length> p-w1: root.tile-end-w;
-    property <length> p-h1: max(48px, (root.tile-end-h - 10px) / 2);
-
-    property <length> morph-tile-w: root.morph-portrait
-        ? root.p-w0 + (root.p-w1 - root.p-w0) * root.ms2
-        : root.l-w0 + (root.l-w1 - root.l-w0) * root.ms1;
-    property <length> morph-tile-h: root.morph-portrait
-        ? root.p-h0 + (root.p-h1 - root.p-h0) * root.ms2
-        : root.l-h0 + (root.l-h1 - root.l-h0) * root.ms2;
-    property <length> morph-min-x: root.morph-portrait
-        ? (root.p-w0 + 26px) * (1.0 - root.ms2)
-        : (root.morph-tile-w + 26px) * root.ms1;
-    property <length> morph-min-y: root.morph-portrait
-        ? (root.morph-tile-h + 10px) * root.ms1
-        : (root.l-h0 + 10px) * (1.0 - root.ms2);
-    property <length> morph-glyph-size: min(root.morph-tile-w * 0.66, root.morph-tile-h * (0.99 - 0.10 * root.mt));
-    property <float> morph-colon-alpha: root.morph-portrait
-        ? clamp((0.25 - root.mt) / 0.25, 0.0, 1.0)
-        : clamp((root.mt - 0.65) / 0.35, 0.0, 1.0);
-
-    property <length> tile-w: root.morph-enabled
-        ? root.morph-tile-w
-        : root.fill-slot
-            ? (root.stacked ? root.width : max(48px, (root.width - root.gap) / 2))
-            : root.auto-tile-w;
-    property <length> tile-h: root.morph-enabled
-        ? root.morph-tile-h
-        : root.fill-slot
-            ? (root.stacked ? max(48px, (root.height - root.gap) / 2) : root.height)
-            : root.auto-tile-h;
+    // Home and the expanded clock keep the same tile order as the slot grows.
+    property <length> tile-w: root.fill-slot
+        ? (root.stacked ? root.width : max(48px, (root.width - root.gap) / 2))
+        : root.auto-tile-w;
+    property <length> tile-h: root.fill-slot
+        ? (root.stacked ? max(48px, (root.height - root.gap) / 2) : root.height)
+        : root.auto-tile-h;
 
     property <color> hour-ink: root.force-night ? #a5bbc7 : Theme.clock-cyan;
     property <color> min-ink: root.force-night ? #ced1d8 : Theme.clock-min;
@@ -590,43 +544,41 @@ export component QuackFlipClock inherits Rectangle {
         outline-color: root.outline-bg;
         hinge-color: root.hinge-bg;
         custom-radius: root.plate-radius;
-        custom-font-size: root.morph-enabled ? root.morph-glyph-size : root.digit-size;
+        custom-font-size: root.digit-size;
         compact-stage: root.compact-stage;
         big: root.big;
         width: root.tile-w;
         height: root.tile-h;
-        stacked-portrait: root.morph-enabled ? (root.morph-portrait ? root.mt >= 0.5 : root.mt < 0.5) : root.stacked;
-        animate-size: !root.morph-enabled && !root.fill-slot;
+        stacked-portrait: root.stacked;
+        animate-size: !root.fill-slot;
         still: root.still || root.force-night;
         gpu-transforms: root.gpu-transforms;
     }
 
     // Two subtle optical separator dots centered between hour and minute plates (horizontal mode).
     Rectangle {
-        visible: root.morph-enabled ? root.morph-colon-alpha > 0.01 : !root.stacked;
-        x: root.tile-w + ((root.morph-enabled ? 26px : root.gap) - 8px) / 2;
-        y: (root.morph-enabled ? root.tile-h / 2 : root.height / 2) - 20px;
+        visible: !root.stacked;
+        x: root.tile-w + (root.gap - 8px) / 2;
+        y: root.height / 2 - 20px;
         width: 8px;
         height: 8px;
         border-radius: 4px;
-        opacity: root.morph-enabled ? root.morph-colon-alpha : 1.0;
         background: root.colon-ink;
     }
     Rectangle {
-        visible: root.morph-enabled ? root.morph-colon-alpha > 0.01 : !root.stacked;
-        x: root.tile-w + ((root.morph-enabled ? 26px : root.gap) - 8px) / 2;
-        y: (root.morph-enabled ? root.tile-h / 2 : root.height / 2) + 12px;
+        visible: !root.stacked;
+        x: root.tile-w + (root.gap - 8px) / 2;
+        y: root.height / 2 + 12px;
         width: 8px;
         height: 8px;
         border-radius: 4px;
-        opacity: root.morph-enabled ? root.morph-colon-alpha : 1.0;
         background: root.colon-ink;
     }
 
     // Minutes tile (always trailing / bottom in strict LTR order).
     QuackFlipTile {
-        x: root.morph-enabled ? root.morph-min-x : (root.stacked ? 0px : root.tile-w + root.gap);
-        y: root.morph-enabled ? root.morph-min-y : (root.stacked ? root.tile-h + root.gap : 0px);
+        x: root.stacked ? 0px : root.tile-w + root.gap;
+        y: root.stacked ? root.tile-h + root.gap : 0px;
         visible: root.tile-visible(self.x, self.y, self.width, self.height);
         digits: root.minutes;
         digit-color: root.min-ink;
@@ -635,13 +587,13 @@ export component QuackFlipClock inherits Rectangle {
         outline-color: root.outline-bg;
         hinge-color: root.hinge-bg;
         custom-radius: root.plate-radius;
-        custom-font-size: root.morph-enabled ? root.morph-glyph-size : root.digit-size;
+        custom-font-size: root.digit-size;
         compact-stage: root.compact-stage;
         big: root.big;
         width: root.tile-w;
         height: root.tile-h;
-        stacked-portrait: root.morph-enabled ? (root.morph-portrait ? root.mt >= 0.5 : root.mt < 0.5) : root.stacked;
-        animate-size: !root.morph-enabled && !root.fill-slot;
+        stacked-portrait: root.stacked;
+        animate-size: !root.fill-slot;
         still: root.still || root.force-night;
         gpu-transforms: root.gpu-transforms;
         debug-flip-t: root.debug-flip-t;

@@ -467,6 +467,7 @@ fn test_settings_focus_segments_select_each_mode() {
     let mut app = Appliance::new(false);
     app.app("settings");
     app.settle(ANIMATE);
+    app.gesture(&[button_center(&app, "Focus")]);
     for (label, mode) in [("Sleep", "sleep"), ("DND", "do_not_disturb"), ("Off", "off")] {
         app.gesture(&[button_center(&app, label)]);
         assert!(app.wait(Duration::from_secs(2), |a| {
@@ -490,19 +491,20 @@ fn test_wake_enrollment_from_settings_in_both_orientations() {
     app.controller.attach_wake_enrollment(mic.clone(), frame_rx);
     let enrollment = app.controller.wake_enroll_controller().unwrap();
     let timeout = Duration::from_secs(2);
-    for (orientation, record, chip, gutter, start, close) in [
+    for (orientation, chip, gutter, start, close) in [
         (
-            "landscape", [1170.0, 45.0], [818.0, 309.0],
+            "landscape", [818.0, 309.0],
             [1004.0, 309.0], [883.0, 621.0], [976.0, 162.0],
         ),
         (
-            "portrait", [690.0, 45.0], [576.0, 549.0],
+            "portrait", [576.0, 549.0],
             [760.0, 549.0], [639.0, 861.0], [732.0, 402.0],
         ),
     ] {
         app.call("display.orientation_set", json!({"mode": orientation}));
         app.app("settings");
         app.settle(ANIMATE);
+        app.gesture(&[button_center(&app, "Voice")]);
         let center = element_center(&app, "Wake Words management control", |element| {
             element["role"] == "Button"
                 && (element["id"] == "QuackSettingsPage::wake-touch"
@@ -511,7 +513,7 @@ fn test_wake_enrollment_from_settings_in_both_orientations() {
         app.gesture(&[center]);
         app.settle(ANIMATE);
         assert_eq!(app.snap()["page"], "wake-words", "{orientation}");
-        app.gesture(&[record]);
+        app.gesture(&[button_center(&app, "Record")]);
         assert!(
             app.wait(timeout, |_| enrollment.snapshot().phase == "choose_preset"),
             "Record New did not open enrollment in {orientation}"
@@ -531,6 +533,15 @@ fn test_wake_enrollment_from_settings_in_both_orientations() {
         app.gesture(&[close]);
         assert!(app.wait(timeout, |_| !enrollment.snapshot().open), "{orientation}");
         assert_eq!(mic.mode(), MicMode::Wake);
+        app.settle(ANIMATE);
+        app.gesture(&[button_center(&app, "Back")]);
+        app.settle(ANIMATE);
+        assert_eq!(app.snap()["page"], "quack-settings");
+        button_center(&app, "Wake Words");
+        app.gesture(&[[24.0, 400.0], [112.0, 400.0], [224.0, 400.0]]);
+        app.settle(ANIMATE);
+        assert_eq!(app.snap()["page"], "quack-settings");
+        button_center(&app, "Voice");
     }
 }
 
@@ -545,6 +556,7 @@ fn test_home_focus_changes_respect_a_local_override() {
 
     app.app("settings");
     app.settle(ANIMATE);
+    app.gesture(&[button_center(&app, "Focus")]);
     app.gesture(&[button_center(&app, "Off")]);
     assert!(app.wait(Duration::from_secs(2), |a| a.snap()["focus_mode"] == "off"));
 
@@ -637,8 +649,8 @@ fn test_portrait_orientation_switch_gestures_and_16ms_budget() {
     assert_eq!(tray["control_open"], true, "{tray}");
     assert_eq!(tray["control_y"], 0.0, "{tray}");
 
-    // Open Settings from the last tile and keep the installed portrait orientation.
-    app.gesture(&[[659.0, 176.0]]);
+    // Open Settings from the tray header and keep the installed portrait orientation.
+    app.gesture(&[button_center(&app, "Settings")]);
     assert!(
         app.wait(Duration::from_secs(2), |a| {
             let snap = a.snap();
@@ -690,14 +702,18 @@ fn test_system_wide_orientation_animation_across_apps_and_overlays() {
         rgb
     }
 
-    fn mean_abs_rgb_delta(a: &[u8], b: &[u8]) -> f64 {
+    fn mean_abs_rgb_delta(a: &[u8], b: &[u8], min_channel: u8) -> f64 {
         assert_eq!(a.len(), b.len());
-        let sum: u64 = a
-            .iter()
-            .zip(b.iter())
-            .map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64)
-            .sum();
-        sum as f64 / a.len() as f64
+        let mut sum = 0u64;
+        let mut count = 0usize;
+        for (&mid, &end) in a.iter().zip(b) {
+            if end >= min_channel {
+                sum += u64::from(mid.abs_diff(end));
+                count += 1;
+            }
+        }
+        assert!(count > 1_000, "missing foreground during orientation change");
+        sum as f64 / count as f64
     }
 
     fn verify_flip(
@@ -726,7 +742,24 @@ fn test_system_wide_orientation_animation_across_apps_and_overlays() {
         let settled_path = qa_dir.join(format!("{label}-settled.png"));
         app.save(&settled_path);
 
-        let delta = mean_abs_rgb_delta(&decode_rgb(&mid_path), &decode_rgb(&settled_path));
+        let mid = decode_rgb(&mid_path);
+        let settled = decode_rgb(&settled_path);
+        let delta = if label == "settings" {
+            // Only the labels and icons fade on the plain Settings background.
+            // Check the foreground in each row independently of its empty margins.
+            let stride = settled_snap["viewport_width"].as_u64().unwrap() as usize * 3;
+            ["Voice", "Display", "Home", "Focus"]
+                .into_iter()
+                .map(|name| {
+                    let y = button_center(app, name)[1] as usize;
+                    let range = (y - 38) * stride..(y + 38) * stride;
+                    mean_abs_rgb_delta(&mid[range.clone()], &settled[range], 128)
+                })
+                .reduce(f64::min)
+                .unwrap()
+        } else {
+            mean_abs_rgb_delta(&mid, &settled, 0)
+        };
         eprintln!(
             "{label}: mean_abs_rgb_delta={delta:.3}, mid_orient_settle={}, settled_orient_settle={}",
             mid_snap["orient_settle"], settled_snap["orient_settle"]
@@ -849,8 +882,7 @@ fn test_home_climate_sheet_opens_controls_and_closes() {
     assert_eq!(app.snap()["page"], "home-app");
     assert_eq!(app.snap()["home_sheet_open"], false);
 
-    // Tile 0 sits at x=82..346, y=156..352 (no scenes -> grid-y=156px).
-    // Tapping the tile body outside the top-left 76x76 badge opens the control sheet without toggling.
+    // The featured tile body opens controls, separately from the power badge.
     app.gesture(&[[252.0, 266.0]]);
     assert!(
         app.wait(Duration::from_secs(2), |a| {
@@ -880,7 +912,7 @@ fn test_home_climate_sheet_opens_controls_and_closes() {
     );
     app.settle(ANIMATE);
 
-    // Climate '+' stepper, HVAC 'Heat' mode, and Fan 'High' mode inside the 840x560 modal.
+    // Temperature stays directly accessible. Mode, fan and swing options are under More controls.
     let plus_center = element_center(&app, "Climate '+' stepper", |e| {
         e["label"].as_str() == Some("+")
             || e["id"].as_str().is_some_and(|id| id.ends_with("::plus-touch"))
@@ -896,6 +928,8 @@ fn test_home_climate_sheet_opens_controls_and_closes() {
         home.get_entity("climate.living_room")
     );
 
+    app.gesture(&[button_center(&app, "More controls")]);
+    app.settle(ANIMATE);
     app.gesture(&[button_center(&app, "Heat")]);
     assert!(
         app.wait(Duration::from_secs(2), |_| {
@@ -918,8 +952,7 @@ fn test_home_climate_sheet_opens_controls_and_closes() {
         home.get_entity("climate.living_room")
     );
 
-    // Backdrop tap outside the centered modal (x=250..1030) and left-edge swipe hotzone (x=0..64)
-    // dismisses the sheet cleanly.
+    // A backdrop tap outside the modal and left-edge swipe hotzone dismisses the sheet.
     app.gesture(&[[120.0, 400.0]]);
     assert!(
         app.wait(Duration::from_secs(2), |a| a.snap()["home_sheet_open"] == false),
@@ -1046,7 +1079,7 @@ fn test_edge_swipe_back_to_home_does_not_jerk_stage_left() {
         app.settle(ANIMATE);
         assert_eq!(app.snap()["page"], "quack-settings");
 
-        // Record Home dock "Sounds" x during the live back-drag preview before release.
+        // Record Home dock "Apps" x during the live back-drag preview before release.
         let start = slint::LogicalPosition::new(30.0, 400.0);
         let mid = slint::LogicalPosition::new(130.0, 400.0);
         let end = slint::LogicalPosition::new(230.0, 400.0);
@@ -1061,17 +1094,17 @@ fn test_edge_swipe_back_to_home_does_not_jerk_stage_left() {
         app.ui.screen.window().dispatch_event(WindowEvent::PointerMoved { position: end });
         app.tick();
 
-        let sounds_x = |app: &Appliance| -> f32 {
+        let apps_x = |app: &Appliance| -> f32 {
             let tree = app.ui.screen.qa_ui_tree().0;
             tree["elements"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|el| el["role"] == "Button" && el["label"] == "Sounds")
+                .find(|el| el["role"] == "Button" && el["label"] == "Apps")
                 .map(|el| el["bounds"][0].as_f64().unwrap() as f32)
-                .unwrap_or_else(|| panic!("{mode}: missing Home Sounds button during back-drag"))
+                .unwrap_or_else(|| panic!("{mode}: missing Home Apps button during back-drag"))
         };
-        let drag_x = sounds_x(&app);
+        let drag_x = apps_x(&app);
 
         // Release commits back-to-Home slide-out; check immediately without full settle.
         app.ui.screen.window().dispatch_event(WindowEvent::PointerReleased {
@@ -1080,7 +1113,7 @@ fn test_edge_swipe_back_to_home_does_not_jerk_stage_left() {
         });
         app.tick();
         assert_eq!(app.snap()["page"], "home", "{mode}: swipe did not commit Home");
-        let release_x = sounds_x(&app);
+        let release_x = apps_x(&app);
         assert!(
             (release_x - drag_x).abs() <= 2.0,
             "{mode}: Home stage jumped horizontally on back-swipe release (drag_x={drag_x}, release_x={release_x})"

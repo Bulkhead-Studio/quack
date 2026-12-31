@@ -466,9 +466,14 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_sounds_pack_opened(move |pack_id| {
+                // The feature, Surprise me and grid all select installed packs. A stale
+                // card must never turn a deleted pack into a request for a new take.
+                if c.runtime.ctx.sounds.get_pack(&pack_id).is_none() {
+                    return;
+                }
                 c.invoke_touch(
                     "sounds.play",
-                    json!({ "subject": pack_id, "parent_surface": "sounds" }),
+                    json!({ "subject": pack_id, "parent_surface": "sounds", "auto_create": false }),
                 );
             });
         }

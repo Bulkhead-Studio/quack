@@ -815,6 +815,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_character_swap_t(&self, t: f32);
     fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]);
     fn sounds_first_visible(&self) -> usize;
+    fn sounds_visible_count(&self) -> usize;
     fn set_sounds_library_filters(&self, category: &str, sort_label: &str, source_label: &str);
     fn upsert_sounds_tile(&self, tile: SoundPackTileView) -> usize;
     fn sounds_tile_count(&self) -> usize;
@@ -2018,6 +2019,9 @@ macro_rules! impl_screen {
             fn set_timer_rows(&self, rows: &[TimerLineView]) {
                 set_timer_model!($m, self, rows, get_timer_rows, set_timer_rows);
                 let quack_rows = self.get_quack_timer_rows_vec();
+                let (index, urgent_dock) = home_timer(rows, &quack_rows);
+                self.set_primary_index(index);
+                self.set_home_timer_urgent(urgent_dock);
                 let (text, urgent) = format_active_timer_glance(rows, &quack_rows);
                 self.set_active_timer_glance(&text, urgent);
             }
@@ -2037,6 +2041,9 @@ macro_rules! impl_screen {
             fn set_quack_timer_rows(&self, rows: &[TimerLineView]) {
                 set_timer_model!($m, self, rows, get_quack_timer_rows, set_quack_timer_rows);
                 let core_rows = self.get_timer_rows_vec();
+                let (index, urgent_dock) = home_timer(&core_rows, rows);
+                self.set_primary_index(index);
+                self.set_home_timer_urgent(urgent_dock);
                 let (text, urgent) = format_active_timer_glance(&core_rows, rows);
                 self.set_active_timer_glance(&text, urgent);
             }
@@ -2699,6 +2706,9 @@ macro_rules! impl_screen {
             }
             fn sounds_first_visible(&self) -> usize {
                 $m::CompanionWindow::get_sounds_first_visible(self).max(0) as usize
+            }
+            fn sounds_visible_count(&self) -> usize {
+                $m::CompanionWindow::get_sounds_visible_count(self).clamp(1, 6) as usize
             }
             fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]) {
                 let framing: Vec<_> = packs.iter().map(SoundPackTileView::framing).collect();
@@ -4087,6 +4097,15 @@ pub fn parse_timer_left_secs(left: &str) -> Option<u64> {
     }
 }
 
+// Keep the compact clock row and its action on the same running timer. Slint
+// indexes Quack timers before core timers, regardless of which model changed.
+fn home_timer(core: &[TimerLineView], quack: &[TimerLineView]) -> (i32, bool) {
+    quack.iter().chain(core).enumerate()
+        .map(|(index, row)| (row.paused, parse_timer_left_secs(&row.left).unwrap_or(u64::MAX), index))
+        .min()
+        .map_or((0, false), |(paused, secs, index)| (index as i32, !paused && secs <= 10))
+}
+
 /// Compute the soonest-first active timer glance label and `<= 60 s` urgency flag across
 /// both core `timer_rows` and Quack agent `quack_timer_rows`.
 pub fn format_active_timer_glance(
@@ -4400,6 +4419,10 @@ mod tests {
             paused,
         };
         assert_eq!(format_active_timer_glance(&[], &[]), (String::new(), false));
+        let paused = row("Paused", "00:02", true);
+        assert_eq!(super::home_timer(&[row("Core", "00:10", false)], &[paused]), (1, true));
+        assert_eq!(super::home_timer(&[], &[row("Tea", "00:11", false)]), (0, false));
+        assert_eq!(super::home_timer(&[], &[row("Paused", "00:03", true)]), (0, false));
         assert_eq!(parse_timer_left_secs("07:42"), Some(462));
         assert_eq!(parse_timer_left_secs("1:02:03"), Some(3723));
         assert_eq!(

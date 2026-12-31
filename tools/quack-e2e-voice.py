@@ -29,10 +29,10 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
         x, y = target["center"]
         client.call("qa.act", action="tap", dispatch=dispatch, x=round(x), y=round(y), settle_ms=100)
 
-    def app_visible(portrait):
+    def app_visible(portrait, title="Settings"):
         client.call("qa.wait_for", page="quack-settings", portrait=portrait,
                     state="home", settled=True, timeout_ms=4000)
-        require_label("Settings")
+        require_label(title)
 
     def capture_image():
         capture = client.call("qa.screenshot", annotate=False, include_base64=True)
@@ -315,6 +315,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
 
         client.call("app.open", app="settings")
         app_visible(portrait)
+        tap("Voice")
         tap("Conversations")
         client.call("qa.wait_for", page="chat", settled=True, timeout_ms=3000)
         expect_saving(False)
@@ -353,6 +354,9 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             raise AssertionError("turning saving off left the previous reply in history")
         expect_file(False)
         grab(f"09-conversation-history-deleted-{orientation}", annotate=False, expected_size=size)
+        tap("Back")
+        app_visible(portrait, title="Voice")
+        require_label("Conversations", "Button")
         tap("Back")
         app_visible(portrait)
         check(f"09-conversation-history-privacy-{orientation}", True,
@@ -426,7 +430,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 if client.call("qa.snapshot")["state"] != "home":
                     client.call("qa.voice", step="finish")
 
-            # Home tiles route active voice automatically to Full Voice Display (voice_bar_height == 0).
+            # Home keeps voice in the center tile, with no top bar or full-screen overlay.
             client.call("app.open", app="clock")
             client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000)
             client.call("qa.voice", step="start")
@@ -434,9 +438,12 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 home_voice = client.call("qa.wait_for", page="home", state="listening",
                                          voice_bar_height=0.0, settled=True, timeout_ms=3000)["snapshot"]
                 if home_voice.get("voice_bar_height", -1) != 0:
-                    raise AssertionError(f"Home active voice must use Full Voice Display, got {home_voice}")
+                    raise AssertionError(f"Home voice must leave the header in place, got {home_voice}")
                 require_label("Stop", "Button")
-                grab(f"09-voice-home-fullscreen-{orientation}", annotate=False, expected_size=size)
+                if require_label("Voice bar", "Button")["center"][1] < size[1] * 0.7:
+                    raise AssertionError("Home must keep voice in the bottom dock")
+                require_label("Apps", "Button")
+                grab(f"09-voice-home-dock-{orientation}", annotate=False, expected_size=size)
                 tap("Stop", "Button")
                 client.call("qa.wait_for", page="home", state="home", settled=True, timeout_ms=3000)
             finally:
@@ -446,7 +453,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             app_visible(portrait)
 
             check(f"09-voice-conversation-{orientation}", True,
-                  "Settings keeps the text-free 112px Voice Top Bar across taps/swipes, Home opens Full Voice Display, and Stop restores cleanly")
+                  "Settings keeps the text-free 112px Voice Top Bar across taps/swipes, Home keeps the dock, and Stop restores cleanly")
 
             # Issue #47 (UI): Docked voice bar swipe-up-to-cancel (>= 28px) returns cleanly to Idle.
             client.call("qa.voice", step="start")

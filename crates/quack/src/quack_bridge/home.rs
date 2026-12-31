@@ -186,7 +186,7 @@ impl QuackApplianceController {
                     "on" | "open" | "playing" | "heat" | "cool" | "heat_cool" | "auto" | "dry" | "fan_only" | "locked"
                 );
                 let show = match selected_room {
-                    "" => true,
+                    "" | "__all__" => true,
                     "__active__" => is_on,
                     BENTO_SWITCHES => matches!(ent.domain.as_str(), "light" | "switch" | "fan")
                         && recent.as_ref().is_some_and(|ids| ids.contains(&ent.entity_id)),
@@ -809,6 +809,27 @@ mod tests {
         // Seed initial cache synchronously from the mock adapter.
         let _ = controller.runtime.ctx.home_entities_cached(Duration::ZERO);
         (controller, dir)
+    }
+
+    #[test]
+    fn all_devices_preserves_order_and_includes_devices_past_the_favorites_cap() {
+        use quack_agent::state::{HomeEntity, MockHomeAdapter};
+
+        let home = MockHomeAdapter::with_entities((0..HOME_FAVORITES_LIMIT + 3).map(|i| HomeEntity {
+            entity_id: format!("light.test_{i:02}"),
+            friendly_name: format!("Test {i:02}"),
+            domain: "light".into(),
+            device_class: String::new(),
+            state: "off".into(),
+            attributes: json!({}),
+        }));
+        let (controller, dir) = make_test_controller("all-devices", Arc::new(home));
+        let favorites = controller.build_home_projection("").tiles;
+        let all = controller.build_home_projection("__all__").tiles;
+        assert_eq!(favorites.len(), HOME_FAVORITES_LIMIT);
+        assert_eq!(all.len(), HOME_FAVORITES_LIMIT + 3);
+        assert!(favorites.iter().zip(&all).all(|(a, b)| a.id == b.id));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

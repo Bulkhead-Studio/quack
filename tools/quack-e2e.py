@@ -131,7 +131,7 @@ def run_shell_gesture_checks(client, dispatch, check, grab, record_clip):
             touch("tap", label="Apps")
             client.call("qa.wait_for", page="apps", timeout_ms=3000)
             touch("tap", label="Settings")
-            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
 
             def observe(step, page, control_open=False):
                 snap = client.call("qa.snapshot")
@@ -175,7 +175,7 @@ def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_ti
     timer_id = None
     mic_overridden = False
     standby_controls = {"Voice", "Home", "Apps"}
-    bento_dock = {"Sounds", "YouTube", "Music", "Apps"}
+    bento_dock = {"Home", "Voice", "Apps"}
     label = "Clock test timer"
     try:
         if seed_timer:
@@ -219,6 +219,7 @@ def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_ti
             mic_clear = (
                 mic_bounds is not None and date_bounds is not None and (
                     mic_bounds[1] + mic_bounds[3] + 8.0 <= date_bounds[1]
+                    or date_bounds[1] + date_bounds[3] + 8.0 <= mic_bounds[1]
                     or date_bounds[0] + date_bounds[2] + 8.0 <= mic_bounds[0]
                     or mic_bounds[0] + mic_bounds[2] + 8.0 <= date_bounds[0]
                 )
@@ -253,7 +254,7 @@ def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_ti
             grab(f"clock-flip-revealed-{orientation}", annotate=False, expected_size=size)
 
             client.call("app.open", app="settings")
-            client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3500)
+            open_settings_group(client, dispatch, "Display")
             client.call("qa.act", action="tap", dispatch=dispatch, label="Analog", settle_ms=300)
             selected = client.call("settings.get")["settings"]["clock_face"]
             client.call("app.open", app="clock")
@@ -289,12 +290,33 @@ def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_ti
         client.call("app.open", app="clock")
 
 
-def open_now_playing(client, dispatch, width, artwork):
+def open_settings_group(client, dispatch, group):
+    """Target the full-width settings row after the outgoing page has left."""
+    client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3500)
+    buttons = [e for e in client.call("qa.ui_tree")["elements"] if e.get("role") == "Button"]
+    # Rotating while viewing Home preserves the current section.
+    if group == "Home" and any(e.get("label") == "Presence" for e in buttons):
+        return
+    target = max((e for e in buttons if e.get("label") == group),
+                 key=lambda e: e["bounds"][2], default=None)
+    if target is None:
+        raise RuntimeError(f"Missing Settings group {group!r}")
+    client.call("qa.act", action="tap", dispatch=dispatch, ref=target["ref"], settle_ms=200)
+
+
+def open_tray_updates(client, dispatch, width):
     client.call("qa.act", action="swipe", dispatch=dispatch,
                 points=[[width // 2, 18], [width // 2, 310]], duration_ms=220, settle_ms=300)
     client.call("qa.wait_for", control_open=True, settled=True, timeout_ms=3000)
+    client.call("qa.act", action="tap", dispatch=dispatch, label="Updates", settle_ms=200)
+
+
+def open_now_playing(client, dispatch, width, artwork):
+    open_tray_updates(client, dispatch, width)
     items = client.call("qa.ui_tree")["elements"]
-    card = next(e for e in items if e.get("label") == "Open Now Playing")
+    card = next((e for e in items if e.get("label") == "Open Now Playing"), None)
+    if card is None:
+        raise RuntimeError("Now Playing card missing from tray Updates")
     x, y, w, h = card["bounds"]
     client.call("qa.act", action="tap", dispatch=dispatch,
                 x=int(x + (52 if artwork else w / 2)), y=int(y + h / 2), settle_ms=350)
@@ -309,7 +331,7 @@ def run_music_player_checks(client, dispatch, grab, check):
             client.call("qa.wait_for", portrait=orientation == "portrait", settled=True, timeout_ms=4000)
             client.call("qa.music_sim", action="play", title="Golden Hour", lyrics_open=False)
             client.call("app.open", app="settings")
-            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            client.call("qa.wait_for", page="quack-settings", music_active=True, settled=True, timeout_ms=3000)
             open_now_playing(client, dispatch, size[0], artwork=True)
             grab(f"14-player-{orientation}", annotate=False, expected_size=size)
             client.call("qa.act", action="tap", dispatch=dispatch, label="Lyrics", settle_ms=350)
@@ -373,9 +395,7 @@ def run_music_player_checks(client, dispatch, grab, check):
                   "paused replacement track reopened from the center of the card")
             client.call("app.open", app="clock")
             client.call("qa.wait_for", page="home", music_active=True, timeout_ms=3000)
-            client.call("qa.act", action="swipe", dispatch=dispatch,
-                        points=[[size[0] // 2, 18], [size[0] // 2, 310]], duration_ms=220, settle_ms=300)
-            client.call("qa.wait_for", control_open=True, settled=True, timeout_ms=3000)
+            open_tray_updates(client, dispatch, size[0])
             client.call("qa.act", action="tap", dispatch=dispatch, label="Dismiss Second Track", settle_ms=350)
             stopped = client.call("qa.wait_for", music_active=False, timeout_ms=3000)["snapshot"]
             if stopped.get("control_open"):
@@ -582,6 +602,9 @@ def check_weather_details(client, dispatch, grab, portrait):
                 if e.get("role") == "Button" and e.get("label", "").startswith(prefix)]
 
     day_prefix = "Daily forecast, "
+    switch = next(e for e in elements() if e.get("role") == "Button"
+                  and e.get("label") in ("5 days", "Daily"))
+    tap(switch["label"])
     days = forecast_rows(day_prefix)
     assert len(days) >= 2, "Need two daily forecast entries for touch replay"
 
@@ -622,12 +645,14 @@ def check_weather_details(client, dispatch, grab, portrait):
     daily_overview()
     grab(f"weather-{orientation}-daily-back", annotate=False, expected_size=size)
 
-    hour_prefix = "Hourly forecast, "
-    hours = forecast_rows(hour_prefix)
+    tap("Hourly")
+    hours = [e for e in elements() if e.get("role") == "Text"
+             and e.get("label", "").startswith("Hourly forecast, ")]
     assert len(hours) >= 2, "Need two hourly forecast entries for touch replay"
-    tap(hour_prefix + hours[0])
+    x, y = hours[0]["center"]
+    client.call("qa.act", action="tap", dispatch=dispatch, x=round(x), y=round(y), settle_ms=160)
     assert not visible("Done") and not visible("Next"), "Hourly forecast tile must not open a modal popup"
-    daily_overview()
+    assert not forecast_rows(day_prefix), "Tapping an hour switched to daily forecasts"
     grab(f"weather-{orientation}-hourly", annotate=False, expected_size=size)
 
     tap("Forecast location, ")
@@ -2184,7 +2209,7 @@ def run_workflows(
             # Legacy drawers and Camera/Music overlays can close onto an app
             # whose runtime setting already says "clock".
             client.call("app.open", app="settings")
-            client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+            client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
             client.call("app.open", app="clock")
         client.call("qa.wait_for", page="home", timeout_ms=3000)
 
@@ -2233,19 +2258,22 @@ def run_workflows(
             check(workflow, True, f"{route} reached {page} by {dispatch} touch")
 
     def check_control_grid(snap, orientation):
-        expected_labels = ["Mic", "Focus", "Brightness", "Settings"]
-        tiles = {
-            el["label"]: el["center"]
-            for el in client.call("qa.ui_tree")["elements"]
-            if el.get("label") in expected_labels and el.get("role") == "Button"
-        }
-        centers = [tiles[label] for label in expected_labels if label in tiles]
-        aligned = (
-            len(centers) == len(expected_labels)
-            and max(y for _, y in centers) - min(y for _, y in centers) <= 2.0
-            and centers[0][0] < centers[1][0] < centers[2][0] < centers[3][0]
-        )
-        check(f"01-control-grid-{orientation}", aligned, f"centers={tiles}")
+        elements = client.call("qa.ui_tree")["elements"]
+        buttons = {el["label"]: el["bounds"] for el in elements if el.get("role") == "Button"}
+        sliders = {el["label"]: el["bounds"] for el in elements if el.get("role") == "Slider"}
+        keys = ["Settings", "Mic", "Focus", "Brightness", "Updates"]
+        levels = ["Volume", "Brightness", "Alarm volume"]
+        aligned = all(key in buttons for key in keys) and all(key in sliders for key in levels)
+        if aligned:
+            settings, mic, focus, auto, updates = (buttons[key] for key in keys)
+            volume, brightness, alarm = (sliders[key] for key in levels)
+            aligned = (
+                settings[1] + settings[3] <= mic[1] and abs(mic[1] - focus[1]) <= 2.0
+                and mic[0] + mic[2] < focus[0] and mic[1] + mic[3] <= volume[1]
+                and volume[1] + volume[3] <= brightness[1] and brightness[1] + brightness[3] <= alarm[1]
+                and alarm[1] + alarm[3] <= min(auto[1], updates[1]) and auto[0] + auto[2] < updates[0]
+            )
+        check(f"01-control-grid-{orientation}", aligned, f"buttons={buttons} sliders={sliders}")
 
     def check_app_inventory(tree, orientation):
         buttons = {el.get("label") for el in tree["elements"] if el.get("role") == "Button"}
@@ -2256,36 +2284,20 @@ def run_workflows(
               f"buttons={sorted(label for label in buttons if label)}")
 
     def tap_clock_timer_card(label: str):
-        snap = client.call("qa.snapshot")
-        cards = client.call("qa.ui_tree")["elements"]
-        title = next((element for element in cards
-                      if element.get("role") == "Text" and element.get("label") == label), None)
-        if title is None:
-            client.call(
-                "qa.act",
-                action="tap",
-                dispatch=dispatch,
-                x=snap["viewport_width"] // 2,
-                y=snap["viewport_height"] // 2,
-                settle_ms=220,
-            )
-            deadline = time.monotonic() + 3.0
-            while title is None:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("no visible timer card on the Clock")
-                time.sleep(0.08)
-                cards = client.call("qa.ui_tree")["elements"]
-                title = next((element for element in cards
-                              if element.get("role") == "Text" and element.get("label") == label), None)
-        # Wait for the Home middle-column expansion (`middle-share`) to settle so
-        # the timer card does not slide >14px under the stationary tap press/release.
         client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000)
         cards = client.call("qa.ui_tree")["elements"]
-        title = next((element for element in cards
-                      if element.get("role") == "Text" and element.get("label") == label), None)
-        if title is None:
-            raise RuntimeError("timer card disappeared before settling on the Clock")
-        client.call("qa.act", action="tap", dispatch=dispatch, ref=title["ref"], settle_ms=300)
+        if not any(el.get("role") == "Button" and el.get("label") == "Open Timers" for el in cards):
+            snap = client.call("qa.snapshot")
+            client.call("qa.act", action="tap", dispatch=dispatch, x=snap["viewport_width"] // 2,
+                        y=snap["viewport_height"] // 2, settle_ms=320)
+            client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000)
+            cards = client.call("qa.ui_tree")["elements"]
+        # The soonest running timer owns the status row and shows a count for the rest.
+        if client.call("qa.snapshot")["timer_count"] == 1 and not any(
+            el.get("role") == "Text" and el.get("label") == label for el in cards
+        ):
+            raise RuntimeError("missing timer label on the Clock")
+        client.call("qa.act", action="tap", dispatch=dispatch, label="Open Timers", settle_ms=300)
         client.call("qa.wait_for", page="timers", timeout_ms=3000)
 
     def record_clip(clip_id: str, title: str, fn, fps: int = 14, max_frames: int = 24, filmstrip_name: str | None = None):
@@ -2396,15 +2408,22 @@ def run_workflows(
                         )
                         if rooms_toggle is not None:
                             client.call("qa.act", action="tap", dispatch=dispatch, ref=rooms_toggle["ref"], settle_ms=220)
-                    client.call("qa.act", action="tap", dispatch=dispatch, label=room_name, settle_ms=260)
+                        room_btn = next(
+                            (el for el in client.call("qa.ui_tree")["elements"]
+                             if el.get("role") == "Button" and el.get("label") == room_name),
+                            None,
+                        )
+                    if room_btn is None:
+                        raise RuntimeError(f"no visible room button for {room_name!r}")
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=room_btn["ref"], settle_ms=260)
 
                 def tap_home_badge(tree, tile):
                     button = next((el for el in tree.get("elements", [])
                                    if tile and el.get("role") == "Button" and el.get("label") == tile["name"]), None)
                     if button:
-                        bx, by, _, _ = button["bounds"]
+                        bx, by, bw, _ = button["bounds"]
                         client.call("qa.act", action="tap", dispatch=dispatch,
-                                    x=round(bx + 48), y=round(by + 48), settle_ms=320)
+                                    x=round(bx + bw - 44), y=round(by + 48), settle_ms=320)
                         return
                     raise RuntimeError("no visible semantic UI target for a home tile icon")
 
@@ -2590,7 +2609,7 @@ def run_workflows(
                     else:
                         check("04-gate3-climate-sheet", False, "Climate sheet is absent from this build")
 
-                    # Long-press directly on a device tile's left icon badge opens its detail sheet
+                    # Long-press directly on a device tile's trailing icon badge opens its detail sheet
                     # without toggling power, and left-to-right edge-swipe dismisses the sheet 1 level back.
                     open_home_room("Kitchen")
                     lp_entity_id = "light.kitchen_island"
@@ -2607,12 +2626,12 @@ def run_workflows(
                     lp_swipe_dismissed = False
                     lp_stayed_home = False
                     if lp_tile is not None:
-                        bx, by, _, _ = lp_tile["bounds"]
+                        bx, by, bw, _ = lp_tile["bounds"]
                         client.call(
                             "qa.act",
                             action="long_press",
                             dispatch=dispatch,
-                            x=round(bx + 44),
+                            x=round(bx + bw - 44),
                             y=round(by + 44),
                             hold_ms=600,
                             settle_ms=300,
@@ -3091,9 +3110,10 @@ def run_workflows(
 
                 before_vol = snap["volume"]
                 before_bri = snap["brightness"]
-                was_auto_bri = any(el.get("label") == "Auto" for el in tree.get("elements", []))
+                was_auto_bri = any(el.get("label") == "Auto on" for el in tree.get("elements", []))
+                auto = next(el for el in tree["elements"] if el.get("role") == "Button" and el.get("label") == "Brightness")
                 if was_auto_bri:
-                    client.call("qa.act", action="tap", dispatch=dispatch, label="Brightness", settle_ms=220)
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=auto["ref"], settle_ms=220)
                 slider_tree = client.call("qa.ui_tree")["elements"]
                 bri_slider = next(
                     (el for el in slider_tree if el.get("role") == "Slider" and el.get("label") == "Brightness"),
@@ -3117,7 +3137,7 @@ def run_workflows(
                                 duration_ms=240, settle_ms=160)
                 after_sliders = client.call("qa.snapshot")
                 if was_auto_bri:
-                    client.call("qa.act", action="tap", dispatch=dispatch, label="Brightness", settle_ms=180)
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=auto["ref"], settle_ms=180)
                 check(
                     "01-control-sliders",
                     bri_slider is not None and vol_slider is not None
@@ -3191,13 +3211,22 @@ def run_workflows(
 
                 verify_touch_entry("02-settings-semantic-launcher-tap", "Apps → Settings",
                                    lambda: tap_grid_tile("Settings", "quack-settings"), "settings", "quack-settings")
-                time.sleep(0.32)
+                client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3500)
                 grab("06-settings", annotate=True, expect_non_black=0.015)
                 settings_elements = client.call("qa.ui_tree")["elements"]
                 settings_labels = {el.get("label") for el in settings_elements}
-                segments = [el["center"] for el in settings_elements if el.get("type") == "QuackSegmentedTrack"]
-                check("02-settings-no-runtime-orientation",
-                      len(segments) == 2, f"remaining Clock Face and Focus bars={segments}")
+                groups = {"Voice", "Display", "Home", "Focus"}
+                settings_buttons = {e.get("label") for e in settings_elements if e.get("role") == "Button"}
+                check("02-settings-groups", groups <= settings_buttons,
+                      f"missing groups={groups - settings_buttons}")
+
+                def settings_buttons_on_screen():
+                    return {e.get("label") for e in client.call("qa.ui_tree")["elements"]
+                            if e.get("role") == "Button"}
+
+                open_settings_group(client, dispatch, "Display")
+                display_buttons = settings_buttons_on_screen()
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Back", settle_ms=200)
                 hidden_character_controls = {"Characters", "Library & Group", "Makers", "Show Character"}
                 check("02-settings-no-character-controls",
                       not (hidden_character_controls & settings_labels),
@@ -3267,11 +3296,23 @@ def run_workflows(
                 settings_tree = client.call("qa.ui_tree")
                 check("02-settings-no-legacy-code", "482-910" not in json.dumps(settings_tree), "no legacy code in UI tree")
 
+                open_settings_group(client, dispatch, "Focus")
+                focus_buttons = settings_buttons_on_screen()
+                orientation_buttons = {"Orientation", "Portrait", "Landscape", "Auto-rotate"}
+                unexpected = orientation_buttons & (settings_buttons | display_buttons | focus_buttons)
+                check("02-settings-no-runtime-orientation",
+                      not unexpected and {"Flip", "Minimal", "Analog", "Night"} <= display_buttons
+                      and {"Off", "DND", "Sleep"} <= focus_buttons,
+                      f"orientation={unexpected}, display={display_buttons}, focus={focus_buttons}")
                 client.call("qa.act", action="tap", dispatch=dispatch, label="Sleep", settle_ms=220)
                 s_sleep = client.call("qa.wait_for", focus_mode="sleep", timeout_ms=2500)["snapshot"]
                 client.call("qa.act", action="tap", dispatch=dispatch, label="Off", settle_ms=220)
                 s_off = client.call("qa.wait_for", focus_mode="off", timeout_ms=2500)["snapshot"]
                 check("02-settings-focus-segments", s_sleep["night"] is True and s_off["focus_mode"] == "off", "Focus segments OK")
+                client.call("qa.act", action="swipe", dispatch=dispatch,
+                            points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
+                assert any(e.get("label") == "Display" and e.get("role") == "Button"
+                           for e in client.call("qa.ui_tree")["elements"]), "Focus swipe should return to Settings"
 
                 client.call("qa.act", action="swipe", dispatch=dispatch,
                             points=[[24, 400], [220, 400]], duration_ms=220, settle_ms=260)
@@ -3407,6 +3448,10 @@ def run_workflows(
                     client.call("sounds.play", subject="duck")
                     test_sound_active = True
                 else:
+                    # A live filter or background job may already have opened the catalog.
+                    if any(el.get("role") == "Button" and el.get("label") == "All sounds"
+                           for el in client.call("qa.ui_tree")["elements"]):
+                        client.call("qa.act", action="tap", dispatch=dispatch, label="All sounds", settle_ms=220)
                     # A real card press spans multiple periodic catalog refreshes.
                     client.call("qa.act", action="long_press", dispatch=dispatch, label="Duck",
                                 hold_ms=700, settle_ms=240)
@@ -4193,7 +4238,7 @@ def run_workflows(
                       f"viewport={p_tray['viewport_width']}x{p_tray['viewport_height']} control={p_tray['control_open']}")
                 check_control_grid(p_tray, "portrait")
                 client.call("qa.act", action="tap", dispatch=dispatch, label="Settings", settle_ms=320)
-                client.call("qa.wait_for", page="quack-settings", portrait=True, control_open=False, timeout_ms=3000)
+                client.call("qa.wait_for", page="quack-settings", portrait=True, control_open=False, settled=True, timeout_ms=3000)
                 check("09-portrait-settings-touch-entry", True, "Portrait Control Tray opened Settings")
                 reset_clock()
                 open_apps_from_clock()
@@ -4237,28 +4282,8 @@ def run_workflows(
                 reset_clock()
 
                 client.call("app.open", app="settings")
-                client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
-                time.sleep(0.25)
-
-                settings_tree = client.call("qa.ui_tree")
-                ss_card = (
-                    next(
-                        (el for el in settings_tree.get("elements", [])
-                         if "configure-touch" in el.get("id", "")
-                         or "screensaver-card-touch" in el.get("id", "")),
-                        None,
-                    )
-                    or next(
-                        (el for el in settings_tree.get("elements", [])
-                         if el.get("label") in ("Screen Saver", "Configure", "SCREEN SAVER")),
-                        None,
-                    )
-                )
-                if ss_card is not None:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=ss_card["ref"], settle_ms=300)
-                else:
-                    # Balanced 4x2 Landscape Settings layout: Row 4 Left card spans x=82..626, y=458..562.
-                    client.call("qa.act", action="tap", dispatch=dispatch, x=354, y=510, settle_ms=300)
+                open_settings_group(client, dispatch, "Display")
+                client.call("qa.act", action="tap", dispatch=dispatch, label="Screen Saver / Photos", settle_ms=300)
 
                 setup_snap = client.call("qa.wait_for", screensaver_setup_open=True, timeout_ms=3000)["snapshot"]
                 grab("21-screensaver-setup", annotate=True, expect_non_black=0.02)
@@ -4696,9 +4721,7 @@ def run_workflows(
                 reset_clock()
 
                 client.call("app.open", app="settings")
-                client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
-                time.sleep(0.25)
-
+                open_settings_group(client, dispatch, "Home")
                 comp_btn = find_ui_el("companion-card", ("Companion QR", "Phone Companion", "Phone"))
                 if comp_btn is None:
                     comp_btn = find_ui_el("companion-touch", ("Companion QR", "Phone Companion", "Phone"))
@@ -5120,18 +5143,10 @@ def run_workflows(
                             companion_linked_count=1,
                             timeout_ms=4000,
                         )["snapshot"]
-                        # Family Note renders as a Bento Tray notice; pull down the Control Tray to view & dismiss it.
+                        # Family Notes share the tray's Updates view with media and timers.
                         vw = note_snap["viewport_width"]
                         vh = note_snap["viewport_height"]
-                        client.call(
-                            "qa.act",
-                            action="swipe",
-                            dispatch=dispatch,
-                            points=[[vw // 2, 18], [vw // 2, 310]],
-                            duration_ms=240,
-                            settle_ms=260,
-                        )
-                        client.call("qa.wait_for", control_open=True, settled=True, timeout_ms=3000)
+                        open_tray_updates(client, dispatch, vw)
                         grab("27-clock-family-note", annotate=True, expect_non_black=0.05)
 
                         dismiss_title = f"Dismiss {note_snap.get('calendar_glance_title', '')}".strip()
@@ -5166,8 +5181,7 @@ def run_workflows(
 
                         # Re-open Companion overlay and verify linked pill ("1 phone · 1 linked")
                         client.call("app.open", app="settings")
-                        client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
-                        time.sleep(0.2)
+                        open_settings_group(client, dispatch, "Home")
                         reopen_comp = find_ui_el("companion-touch", ("Companion QR", "Phone Companion", "Phone"))
                         if reopen_comp is None:
                             raise RuntimeError("Settings 'Phone Companion' button not found for linked pill check")
@@ -5247,9 +5261,7 @@ def run_workflows(
                     client.call("display.orientation_set", mode="portrait")
                     client.call("qa.wait_for", portrait=True, viewport_width=800, viewport_height=1280, timeout_ms=4000)
                     client.call("app.open", app="settings")
-                    client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
-                    time.sleep(0.25)
-
+                    open_settings_group(client, dispatch, "Home")
                     p_comp_btn = find_ui_el("companion-touch", ("Companion QR", "Phone Companion", "Phone"))
                     if p_comp_btn is None:
                         raise RuntimeError("Portrait 'Phone Companion' button not found in qa.ui_tree")
@@ -5406,9 +5418,7 @@ def run_workflows(
                 reset_clock()
 
                 client.call("app.open", app="settings")
-                client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
-                time.sleep(0.2)
-
+                open_settings_group(client, dispatch, "Home")
                 settings_tree = client.call("qa.ui_tree")
                 auto_wake_btn = (
                     next(
@@ -5554,7 +5564,7 @@ def run_workflows(
                                 morphed = (
                                     far_el is not None
                                     and near_snap.get("standby") is False
-                                    and {"Sounds", "YouTube", "Music", "Apps"} <= near_face_labels
+                                    and {"Home", "Voice", "Apps"} <= near_face_labels
                                 )
                             check(
                                 f"11-clock-morph-{face_id}-{orientation}",
@@ -5589,7 +5599,7 @@ def run_workflows(
                     "11-presence-near-reveals-dock",
                     near_snap.get("presence_near") is True
                     and near_snap.get("standby") is False
-                    and {"Sounds", "YouTube", "Music", "Apps"} <= near_labels
+                    and {"Home", "Voice", "Apps"} <= near_labels
                     and "Near" not in near_labels,
                     f"near={near_snap.get('presence_near')} zone={near_snap.get('presence_zone')} standby={near_snap.get('standby')}",
                 )
@@ -5716,30 +5726,16 @@ def run_workflows(
 
                     # 11 & 12. Settings overlays (Phone Companion & Screen Saver Setup) step back 1 level to Settings.
                     client.call("app.open", app="settings")
-                    client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
-                    time.sleep(0.2)
-                    st_tree = client.call("qa.ui_tree")
-                    comp_el = next(
-                        (el for el in st_tree.get("elements", [])
-                         if "companion-card" in el.get("id", "") or "companion-touch" in el.get("id", "")
-                         or (el.get("role") == "Button" and el.get("label") in ("Companion QR", "Phone Companion"))),
-                        None,
-                    )
-                    if comp_el is not None:
-                        client.call("qa.act", action="tap", dispatch=dispatch, ref=comp_el["ref"], settle_ms=240)
-                        client.call("qa.wait_for", companion_open=True, timeout_ms=3500)
-                        swipe_back("companion_overlay", y=400, expect={"companion_open": False, "page": "quack-settings"})
-                        client.call("qa.wait_for", settled=True, timeout_ms=3000)
-                    else:
-                        swipe_results["companion_overlay"] = False
-
-                    ss_el = next((el for el in st_tree.get("elements", []) if "screensaver-card-touch" in el.get("id", "") or "configure-touch" in el.get("id", "")), None)
-                    if ss_el is not None:
-                        client.call("qa.act", action="tap", dispatch=dispatch, ref=ss_el["ref"], settle_ms=240)
-                        client.call("qa.wait_for", screensaver_setup_open=True, timeout_ms=3500)
-                        swipe_back("screensaver_setup_overlay", y=400, expect={"screensaver_setup_open": False, "page": "quack-settings"})
-                    else:
-                        swipe_results["screensaver_setup_overlay"] = False
+                    open_settings_group(client, dispatch, "Home")
+                    client.call("qa.act", action="tap", dispatch=dispatch, label="Companion QR", settle_ms=240)
+                    client.call("qa.wait_for", companion_open=True, timeout_ms=3500)
+                    swipe_back("companion_overlay", y=400, expect={"companion_open": False, "page": "quack-settings"})
+                    client.call("qa.wait_for", settled=True, timeout_ms=3000)
+                    client.call("qa.act", action="tap", dispatch=dispatch, label="Back", settle_ms=200)
+                    open_settings_group(client, dispatch, "Display")
+                    client.call("qa.act", action="tap", dispatch=dispatch, label="Screen Saver / Photos", settle_ms=240)
+                    client.call("qa.wait_for", screensaver_setup_open=True, timeout_ms=3500)
+                    swipe_back("screensaver_setup_overlay", y=400, expect={"screensaver_setup_open": False, "page": "quack-settings"})
 
                     # 13. Portrait top-left corner swipe-back from Apps -> Clock.
                     reset_clock()
@@ -6183,6 +6179,17 @@ def run_self_test() -> int:
     assert tiles == grid, f"Home compared {len(tiles)} opening tiles against {len(grid)} displayed tiles"
     assert same_tile_order(tiles, grid)
     assert not same_tile_order(tiles, grid[:-2] + grid[-2:][::-1]), "Missed a reorder beyond the shortcuts"
+
+    # On a second visit, the selected room is both a header caption and a filter button.
+    trace = []
+    client.call.return_value = {"snapshot": {}, "elements": [
+        {"label": "Living Room", "role": "Text", "bounds": [500, 20, 150, 48]},
+        {"label": "Living Room", "role": "Button", "bounds": [556, 96, 106, 44]},
+        {"label": "Window Blinds", "role": "Text", "bounds": [430, 520, 185, 48]},
+        {"label": "Window Blinds", "role": "Button", "bounds": [420, 500, 340, 320]},
+    ]}
+    TouchJourney(client, None, trace).open_sheet("Living Room", "Window Blinds", "cover.living_blinds")
+    assert [tap["point"] for tap in trace] == [[609, 118], [675, 676]]
 
     class FailingSetupClient(McpClient):
         def __init__(self):

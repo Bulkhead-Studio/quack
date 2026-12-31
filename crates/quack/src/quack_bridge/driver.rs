@@ -83,6 +83,9 @@ pub struct QuackUiDriver {
     pub(super) sound_library_projection:
         Option<(u64, Option<u64>, LocaleConfig, quack_agent::pack_index::PackLibraryQuery)>,
     pub(super) sound_asset_request: Option<(u64, quack_agent::pack_index::PackLibraryQuery, usize)>,
+    pub(super) sound_feature: Option<Image>,
+    pub(super) sound_feature_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
+    pub(super) sound_featured: bool,
     pub(super) sound_library_rows: Vec<SoundPackEntry>,
     pub(super) sound_thumbs_changed: bool,
     pub(super) last_sync: Instant,
@@ -226,6 +229,9 @@ impl QuackUiDriver {
             sound_thumbs: SoundThumbCache::default(),
             sound_library_projection: None,
             sound_asset_request: None,
+            sound_feature: None,
+            sound_feature_rx: None,
+            sound_featured: false,
             sound_library_rows: Vec::new(),
             sound_thumbs_changed: false,
             last_sync: Instant::now() - Duration::from_secs(10),
@@ -503,6 +509,14 @@ impl QuackUiDriver {
             self.sound_thumbs_changed = true;
         }
         if on_sounds_library {
+            if let Some(rx) = &mut self.sound_feature_rx
+                && let Ok(image) = rx.try_recv()
+            {
+                self.sound_feature_rx = None;
+                self.sound_feature = image.map(DecodedRgba::into_image);
+                self.sound_thumbs_changed = true;
+                ready = true;
+            }
             self.project_sound_library_if_changed(screen);
         }
         // A disconnected decode worker has no pending asset and must release the idle hold.
@@ -580,7 +594,7 @@ impl QuackUiDriver {
                         .sync_observed_active_app(observed_app);
                     self.last_active_app = observed_app.to_string();
                 }
-                if observed_app == "sounds" {
+                if observed_app == "sounds" && !on_sounds_library {
                     self.controller.sync_sounds_library_surface_context(None);
                 }
                 let moment_label = match observed_app {

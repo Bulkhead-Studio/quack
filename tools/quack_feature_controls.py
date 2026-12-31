@@ -48,11 +48,12 @@ class TouchJourney:
     def elements(self):
         return self.call("qa.ui_tree")["elements"]
 
-    def tap(self, name, *, label=None, element_id=None, point=None, offset=(0.5, 0.5), hold_ms=None):
+    def tap(self, name, *, label=None, element_id=None, role=None, point=None, offset=(0.5, 0.5), hold_ms=None):
         if point is None:
             target = next(
                 (element for element in self.elements()
                  if (label is None or element.get("label") == label)
+                 and (role is None or element.get("role") == role)
                  and (element_id is None or element.get("id") == element_id)),
                 None,
             )
@@ -79,10 +80,11 @@ class TouchJourney:
         elements = self.elements()
         if not any(e.get("role") == "Button" and e.get("label") == room for e in elements):
             if any(e.get("role") == "Button" and e.get("label") == "Rooms" for e in elements):
-                self.tap("Rooms", label="Rooms")
-        self.tap(room, label=room)
+                self.tap("Rooms", label="Rooms", role="Button")
+        # Selecting the header's copy of the room name would collapse the room rail.
+        self.tap(room, label=room, role="Button")
         self.wait(home_room=room)
-        self.tap(f"{name} tile body", label=name, offset=(0.75, 0.55))
+        self.tap(f"{name} tile body", label=name, role="Button", offset=(0.75, 0.55))
         self.wait(home_sheet_open=True, home_sheet_entity_id=entity)
 
     def close_sheet(self):

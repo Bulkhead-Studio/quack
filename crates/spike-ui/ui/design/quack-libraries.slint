@@ -11,34 +11,54 @@ import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
 import { QuackCornerButton, QuackPageHeader, GlassActionButton } from "quack-components.slint";
 
+// The same one-touch voice action on app headers and on full-bleed photos.
+export component QuackTalkKey inherits QuackBentoCard {
+    width: 64px;
+    height: 64px;
+    role: "orange";
+    radius: Grid.control-radius;
+    interactive: true;
+    accessible-name: @tr("Talk");
+    Icon {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        width: 38px; height: 38px;
+        source: QuackIcons.brand-duck; color: root.surface-ink;
+    }
+}
+
 // Shared app status row. The clock is supplied by the shell's minute ticker.
 export component AppHeader inherits Rectangle {
     in property <string> title;
     in property <string> clock;
     in property <bool> rtl;
+    in property <bool> show-talk;
+    in property <bool> over-photo;
+    private property <color> ink: root.over-photo ? white : Theme.ink-white;
+    in property <string> talk-label: @tr("Talk");
+    callback talk-clicked();
     in property <string> back-label: @tr("Back");
     callback back();
-    x: 0px; y: 0px; width: 100%; height: 64px;
+    x: 0px; y: 0px; width: 100%; height: root.show-talk ? 88px : 64px;
     Rectangle {
         x: root.rtl ? parent.width - self.width - 24px : 24px;
-        width: heading.preferred-width + 46px; height: parent.height;
+        width: heading.preferred-width + (root.show-talk ? 62px : 46px); height: parent.height;
         Path {
             visible: root.rtl;
             x: parent.width - self.width; y: (parent.height - self.height) / 2;
             width: 22px; height: 22px; viewbox-width: 24; viewbox-height: 24;
-            commands: "M4 12h15m-7-7 7 7-7 7"; stroke: Theme.ink-white; stroke-width: 2px; fill: transparent;
+            commands: "M4 12h15m-7-7 7 7-7 7"; stroke: root.ink; stroke-width: 2px; fill: transparent;
         }
         Icon {
             visible: !root.rtl;
             x: 0px;
             y: (parent.height - self.height) / 2;
             width: 22px; height: 22px;
-            source: QuackIcons.arrow-left; color: Theme.ink-white;
+            source: QuackIcons.arrow-left; color: root.ink;
         }
         heading := Text {
-            x: root.rtl ? 0px : 34px; height: parent.height;
-            text: root.title; font-size: 24px; font-weight: 700;
-            color: Theme.ink-white; vertical-alignment: center;
+            x: root.rtl ? 0px : root.show-talk ? 46px : 34px; height: parent.height;
+            text: root.title; font-size: root.show-talk ? 35px : 24px; font-weight: 700;
+            color: root.ink; vertical-alignment: center;
         }
         TouchArea {
             accessible-role: button; accessible-label: root.back-label;
@@ -46,13 +66,27 @@ export component AppHeader inherits Rectangle {
             clicked => { Feedback.back(); root.back(); }
         }
     }
-    if root.clock != "": HorizontalLayout {
+    if root.show-talk: QuackTalkKey {
         x: root.rtl ? 24px : parent.width - self.width - 24px;
-        width: self.preferred-width; height: parent.height; spacing: 10px;
-        Text { text: root.clock; font-family: "DM Sans Tnum"; font-size: 22px; color: Theme.ink-white; vertical-alignment: center; }
-        Rectangle { width: 11px; Rectangle { y: (parent.height - 11px) / 2; width: 11px; height: 11px; border-radius: 5.5px; background: Theme.orange; } }
+        y: (parent.height - self.height) / 2;
+        still: Feedback.reduced-motion;
+        accessible-name: root.talk-label;
+        clicked => { root.talk-clicked(); }
     }
-    Rectangle { x: 24px; y: parent.height - 1px; width: parent.width - 48px; height: 1px; background: Theme.rule-top; }
+    if root.clock != "": HorizontalLayout {
+        property <length> inset: root.show-talk ? 104px : 24px;
+        x: root.rtl ? self.inset : parent.width - self.width - self.inset;
+        width: min(112px, self.preferred-width); height: parent.height; spacing: 10px;
+        Text {
+            text: root.clock; font-family: "DM Sans Tnum"; font-size: root.show-talk ? 26px : 22px;
+            color: root.ink; vertical-alignment: center; overflow: elide;
+        }
+        if !root.show-talk: Rectangle {
+            width: 11px;
+            Rectangle { y: (parent.height - 11px) / 2; width: 11px; height: 11px; border-radius: 5.5px; background: Theme.orange; }
+        }
+    }
+    if !root.show-talk: Rectangle { x: 24px; y: parent.height - 1px; width: parent.width - 48px; height: 1px; background: Theme.rule-top; }
 }
 
 // Software-rendered Image children need the same rounded silhouette as GPU clips.
@@ -472,10 +506,13 @@ export component QuackAppsLauncher inherits Rectangle {
     in property <bool> cameras-available: false;
     in property <bool> still: false;
     in property <string> clock;
+    in property <string> talk-label: @tr("Talk");
+    in property <bool> rtl;
+    callback talk-clicked();
     callback app-opened(string);
     callback back();
     private property <int> count: 7 + (root.ha-configured ? 1 : 0) + (root.cameras-available ? 1 : 0);
-    private property <int> columns: root.count == 9 ? 3 : (root.width < root.height ? 2 : 4);
+    private property <int> columns: 3;
     private property <[LauncherApp]> apps: [
         { id: "sounds", label: @tr("Sounds"), glyph: "M3 10v4m4-9v14m5-17v20m5-16v12m4-8v4", tone: "butter" },
         { id: "youtube", label: "YouTube", glyph: "M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2z M10 9l6 3-6 3z", tone: "sky" },
@@ -495,15 +532,22 @@ export component QuackAppsLauncher inherits Rectangle {
         return (id != "home" || root.ha-configured) && (id != "cameras" || root.cameras-available);
     }
     background: Theme.screen-bg;
-    AppHeader { title: @tr("Apps"); clock: root.clock; back => { root.back(); } }
+    AppHeader {
+        title: @tr("Apps"); clock: root.clock; rtl: root.rtl;
+        show-talk: true; talk-label: root.talk-label;
+        talk-clicked => { root.talk-clicked(); }
+        back => { root.back(); }
+    }
     for app[i] in root.apps: QuackBentoCard {
         property <int> slot: i - (i > 4 && !root.ha-configured ? 1 : 0)
             - (i > 7 && !root.cameras-available ? 1 : 0);
         visible: root.available(app.id);
         width: (root.width - 48px - 16px * (root.columns - 1)) / root.columns;
-        height: (root.height - 102px - 16px * (ceil(root.count / root.columns) - 1)) / ceil(root.count / root.columns);
-        x: 24px + mod(slot,root.columns) * (self.width + 16px);
-        y: 78px + floor(slot / root.columns) * (self.height + 16px);
+        height: (root.height - 124px - 2 * 16px) / 3;
+        property <length> leading: 24px + (mod(slot, root.columns)
+            + (slot >= 6 ? (9 - root.count) / 2.0 : 0)) * (self.width + 16px);
+        x: root.rtl ? parent.width - self.leading - self.width : self.leading;
+        y: 100px + floor(slot / root.columns) * (self.height + 16px);
         radius: 28px; role: app.tone; interactive: true; still: root.still;
         accessible-name: app.label; clicked => { root.app-opened(app.id); }
         Path {
@@ -703,12 +747,44 @@ struct SoundCategoryChip {
     label: string,
 }
 
+component SoundPhotoAction inherits QuackBentoCard {
+    in property <string> label;
+    in property <image> icon;
+    radius: 16px; bordered: false;
+    background: #090b0faa;
+    height: 72px; width: row.preferred-width;
+    interactive: true;
+    accessible-name: root.label;
+    row := HorizontalLayout {
+        padding-left: 22px; padding-right: 22px;
+        alignment: center; spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Icon { width: 31px; height: 31px; source: root.icon; color: white; }
+        }
+        Text { text: root.label; font-size: 25px; font-weight: 700; color: white; vertical-alignment: center; }
+    }
+}
+
 export component QuackSoundsLibrary inherits Rectangle {
     in property <[SoundPackTile]> packs: [];
     in property <string> active-category: "all";
     in property <string> sort-label: "Sort: Latest";
     in property <string> source-label: "All packs";
     in-out property <length> scroll-y: 0px;
+    in property <bool> busy;
+    // A live filter, pending job, or retained scroll position takes precedence over the feature.
+    private property <bool> browsing;
+    changed scroll-y => { if root.scroll-y < -3px { root.browsing = true; } }
+    private property <bool> featured: !root.browsing && !root.busy && root.scroll-y == 0px
+        && root.active-category == "all" && root.source-index == 0 && root.sort-index == 0
+        && root.packs.length > 0 && root.packs[0].thumb.width > 0
+        && !root.pending(0) && !root.pending(1) && !root.pending(2)
+        && !root.pending(3) && !root.pending(4) && !root.pending(5);
+    out property <int> visible-count: root.featured ? 1 : 6;
+    pure function pending(i: int) -> bool {
+        return i < root.packs.length && root.packs[i].generating;
+    }
     out property <int> first-visible: max(0, floor(-root.scroll-y / (root.card-h + root.card-gap))) * root.grid-cols;
     in property <bool> still: false;
     in property <string> talk-label: "Talk";
@@ -751,6 +827,7 @@ export component QuackSoundsLibrary inherits Rectangle {
         return root.rtl ? he : root.russian ? ru : en;
     }
     function cycle-sort-to(index: int) {
+        root.browsing = true;
         let steps = mod(index - root.requested-sort + 5, 5);
         root.requested-sort = index;
         if (steps >= 1) { root.sort-cycled(); }
@@ -788,159 +865,235 @@ export component QuackSoundsLibrary inherits Rectangle {
     property <length> grid-x: (root.width - root.grid-w) / 2;
     property <length> grid-y: root.content-y + max(0px, (root.content-height - root.grid-h) / 2);
     background: Theme.screen-bg;
-    AppHeader { title: root.tri("Sounds", "צלילים", "Звуки"); rtl: root.rtl; back => { root.back(); } }
-    sort-key := SoundLibraryKey {
-        x: root.rtl ? 24px : root.width - self.width - 24px;
-        y: root.portrait ? 75px : 8px; width: self.preferred-width;
-        label: "⇅ " + root.orders[root.requested-sort].label + " ▾";
-        key-height: 48px; label-size: 20px; still: root.still;
-        clicked => { root.sort-open = !root.sort-open; }
-    }
-    source-track := QuackSegmentedTrack {
-        width: min(440px, root.rail-width - sort-key.width - 18px);
-        x: root.portrait ? (root.rtl ? root.width - self.width - 24px : 24px)
-            : (root.rtl ? sort-key.x + sort-key.width + 16px : sort-key.x - self.width - 16px);
-        y: sort-key.y;
-        options: root.rtl ? [root.source-options[3], root.source-options[2], root.source-options[1], root.source-options[0]]
-            : root.source-options;
-        selected-id: root.source-options[root.source-index].id;
-        key-height: 40px;
-        tone: "butter";
-        still: root.still;
-        selected(id) => {
-            let index = id == "custom" ? 1 : id == "built_in" ? 2 : id == "pinned" ? 3 : 0;
-            let steps = mod(index - root.requested-source + 4, 4);
-            root.requested-source = index;
-            root.scroll-y = 0px;
-            if (steps >= 1) { root.source-cycled(); }
-            if (steps >= 2) { root.source-cycled(); }
-            if (steps >= 3) { root.source-cycled(); }
+    if root.featured: Rectangle {
+        property <SoundPackTile> pack: root.packs[0];
+        property <bool> framed: root.pack-framing.length > 0 && root.pack-framing[0].id == self.pack.id;
+        QuackSoundPhotoFace {
+            image: parent.pack.thumb;
+            focal-x: parent.framed ? root.pack-framing[0].focal-x : 0.5;
+            focal-y: parent.framed ? root.pack-framing[0].focal-y : 0.25;
+            still: root.still;
+        }
+        Rectangle {
+            y: 0px;
+            height: 200px;
+            background: @linear-gradient(180deg, #000000a0 0%, #00000000 100%);
+        }
+        // The photograph is a single large play target. Browsing never starts audio.
+        TouchArea {
+            accessible-role: button; accessible-label: parent.pack.title;
+            accessible-action-default => { root.pack-opened(parent.pack.id); }
+            clicked => { Feedback.tap(); root.pack-opened(parent.pack.id); }
+        }
+        AppHeader {
+            title: root.tri("Sounds", "צלילים", "Звуки");
+            rtl: root.rtl; show-talk: true; talk-label: root.talk-label;
+            over-photo: true;
+            talk-clicked => { root.talk-clicked(); }
+            back => { root.back(); }
+        }
+        SoundPhotoAction {
+            x: root.rtl ? 110px : parent.width - self.width - 110px;
+            y: 10px; still: root.still;
+            icon: QuackIcons.view-switch;
+            label: root.tri("All sounds", "כל הצלילים", "Все звуки");
+            clicked => { root.browsing = true; }
+        }
+        if root.packs.length > 1: SoundPhotoAction {
+            x: root.rtl == root.portrait ? parent.width - self.width - 44px : 44px;
+            y: parent.height - self.height - (root.portrait ? 52px : 72px);
+            still: root.still; icon: QuackIcons.dice;
+            label: root.tri("Surprise me", "הפתעה", "Случайный звук");
+            clicked => {
+                // Choose a different installed pack. Never request a generated take.
+                let i = 1 + mod(floor(animation-tick() / 1ms), max(1, root.packs.length - 1));
+                root.pack-opened(root.packs[root.pending(i) ? 1 : i].id);
+            }
+        }
+        play-key := GlassActionButton {
+            x: root.rtl ? parent.width - self.width - 44px : 44px;
+            y: parent.height - self.height - (root.portrait && root.packs.length > 1 ? 158px : 56px);
+            diameter: root.portrait ? 98px : 108px;
+            icon-size: 52px; icon: Icons.play-44;
+            fill-color: Theme.butter; ring-width: 0px; icon-color: Theme.butter-ink;
+            still: root.still; accessible-role: button;
+            accessible-label: root.tri("Play", "ניגון", "Слушать") + " " + parent.pack.title;
+            clicked => { root.pack-opened(parent.pack.id); }
+        }
+        VerticalLayout {
+            x: root.rtl ? parent.width - self.width - play-key.width - 68px : play-key.width + 68px;
+            y: play-key.y + (play-key.height - self.height) / 2;
+            width: parent.width - play-key.width - (root.portrait || root.packs.length == 1 ? 112px : 434px);
+            height: self.preferred-height; spacing: 6px;
+            Text {
+                text: root.packs[0].title; color: white; font-size: root.portrait ? 49px : 60px;
+                font-weight: 700; letter-spacing: -1.4px;
+                horizontal-alignment: root.rtl ? right : left; overflow: elide;
+            }
+            if root.packs[0].subtitle != "": Text {
+                text: root.packs[0].subtitle; color: #ffffffeb; font-size: 25px;
+                horizontal-alignment: root.rtl ? right : left; overflow: elide;
+            }
         }
     }
-    changed requested-source => { source-track.selected-id = root.source-options[root.requested-source].id; }
+    if !root.featured: Rectangle {
+        AppHeader { title: root.tri("Sounds", "צלילים", "Звуки"); rtl: root.rtl; back => { root.back(); } }
+        sort-key := SoundLibraryKey {
+            x: root.rtl ? 24px : root.width - self.width - 24px;
+            y: root.portrait ? 75px : 8px; width: self.preferred-width;
+            label: "⇅ " + root.orders[root.requested-sort].label + " ▾";
+            key-height: 48px; label-size: 20px; still: root.still;
+            clicked => { root.sort-open = !root.sort-open; }
+        }
+        source-track := QuackSegmentedTrack {
+            width: min(440px, root.rail-width - sort-key.width - 18px);
+            x: root.portrait ? (root.rtl ? root.width - self.width - 24px : 24px)
+                : (root.rtl ? sort-key.x + sort-key.width + 16px : sort-key.x - self.width - 16px);
+            y: sort-key.y;
+            options: root.rtl ? [root.source-options[3], root.source-options[2], root.source-options[1], root.source-options[0]]
+                : root.source-options;
+            property <int> observed-source: root.requested-source;
+            selected-id: root.source-options[self.observed-source].id;
+            changed observed-source => { self.selected-id = root.source-options[self.observed-source].id; }
+            key-height: 40px;
+            tone: "butter";
+            still: root.still;
+            selected(id) => {
+                let index = id == "custom" ? 1 : id == "built_in" ? 2 : id == "pinned" ? 3 : 0;
+                let steps = mod(index - root.requested-source + 4, 4);
+                root.requested-source = index;
+                root.browsing = true;
+                root.scroll-y = 0px;
+                if (steps >= 1) { root.source-cycled(); }
+                if (steps >= 2) { root.source-cycled(); }
+                if (steps >= 3) { root.source-cycled(); }
+            }
+        }
 
-    // 7-category horizontal chip rail (+ All); fits on one row in Landscape, scrolls in Portrait.
-    Flickable {
-        x: root.rail-inset;
-        y: root.rail-y;
-        width: root.rail-width;
-        height: 44px;
-        content-width: max(self.width, category-row.preferred-width);
-        content-height: 44px;
-        content-x: root.rtl ? self.width - self.content-width : 0px;
+        // 7-category horizontal chip rail (+ All); fits on one row in Landscape, scrolls in Portrait.
+        Flickable {
+            x: root.rail-inset;
+            y: root.rail-y;
+            width: root.rail-width;
+            height: 44px;
+            content-width: max(self.width, category-row.preferred-width);
+            content-height: 44px;
+            content-x: root.rtl ? self.width - self.content-width : 0px;
 
-        category-row := HorizontalLayout {
-            x: 0px;
-            y: 2px;
-            height: 40px;
-            spacing: 10px;
-            alignment: root.rtl ? end : start;
+            category-row := HorizontalLayout {
+                x: 0px;
+                y: 2px;
+                height: 40px;
+                spacing: 10px;
+                alignment: root.rtl ? end : start;
 
-            for index in root.categories.length: SoundLibraryKey {
-                property <SoundCategoryChip> cat: root.categories[root.rtl ? root.categories.length - index - 1 : index];
-                label: cat.label;
-                selected: root.active-category == cat.id;
-                key-height: 40px;
-                label-size: 18px;
-                still: root.still || Theme.is-night;
-                clicked => {
-                    root.scroll-y = 0px;
-                    root.category-selected(cat.id);
+                for index in root.categories.length: SoundLibraryKey {
+                    property <SoundCategoryChip> cat: root.categories[root.rtl ? root.categories.length - index - 1 : index];
+                    label: cat.label;
+                    selected: root.active-category == cat.id;
+                    key-height: 40px;
+                    label-size: 18px;
+                    still: root.still || Theme.is-night;
+                    clicked => {
+                        root.browsing = true;
+                        root.scroll-y = 0px;
+                        root.category-selected(cat.id);
+                    }
                 }
             }
         }
-    }
 
-    // Empty state when the active origin/category filter yields zero packs.
-    if root.packs.length == 0: VerticalLayout {
-        x: root.grid-x;
-        y: root.grid-y;
-        width: root.grid-w;
-        height: root.grid-h;
-        alignment: center;
-        spacing: 10px;
+        // Empty state when the active origin/category filter yields zero packs.
+        if root.packs.length == 0: VerticalLayout {
+            x: root.grid-x;
+            y: root.grid-y;
+            width: root.grid-w;
+            height: root.grid-h;
+            alignment: center;
+            spacing: 10px;
 
-        Text {
-            text: "No sounds in this filter";
-            font-size: 26px;
-            font-weight: 500;
-            color: Theme.text;
-            horizontal-alignment: center;
-        }
-
-        Text {
-            text: "Tap All or switch origin to browse your full library.";
-            font-size: 18px;
-            color: Theme.text-2;
-            horizontal-alignment: center;
-        }
-    }
-
-    // Both orientations fit six native-resolution images before scrolling.
-    if root.packs.length > 0: Flickable {
-        x: root.grid-x;
-        y: root.grid-y;
-        width: root.grid-w;
-        height: root.grid-h;
-        content-height: max(self.height, ceil(root.packs.length * 1.0 / root.grid-cols) * (root.card-h + root.card-gap) - root.card-gap);
-        content-y <=> root.scroll-y;
-
-        for p[i] in root.packs: SoundLibraryCard {
-            width: root.card-w;
-            height: root.card-h;
-            x: (root.rtl ? root.grid-cols - 1 - mod(i, root.grid-cols) : mod(i, root.grid-cols)) * (root.card-w + root.card-gap);
-            y: floor(i / root.grid-cols) * (root.card-h + root.card-gap);
-            property <bool> has-framing: i < root.pack-framing.length && root.pack-framing[i].id == p.id;
-            rtl: root.rtl;
-            stamp: p.generated ? root.tri("CUSTOM ✦", "מותאם ✦", "СВОИ ✦")
-                : self.has-framing && root.pack-framing[i].category != "" ? root.pack-framing[i].category
-                : root.active-category != "all" ? root.active-category : "";
-            pack: p;
-            still: root.still || Theme.is-night;
-            opened(id) => {
-                root.pack-opened(id);
-            }
-            pin-toggled(id) => {
-                root.pin-toggled(id);
-            }
-        }
-    }
-
-    if root.sort-open: TouchArea {
-        z: 11;
-        clicked => { root.sort-open = false; }
-    }
-    if root.sort-open: Rectangle {
-        z: 12;
-        x: root.rtl ? root.grid-x : root.width - root.grid-x - self.width;
-        y: sort-key.y + sort-key.height + 4px;
-        width: 320px;
-        height: menu.preferred-height;
-        border-radius: Grid.track-radius;
-        border-width: 1px;
-        border-color: Theme.track-border;
-        background: Theme.track-bg;
-        menu := VerticalLayout {
-            padding: 8px;
-            spacing: 4px;
             Text {
-                height: 38px;
-                text: root.tri("Order by", "מיון לפי", "Сортировка");
-                color: Theme.idle-ink;
-                font-size: 18px;
-                font-weight: 700;
+                text: "No sounds in this filter";
+                font-size: 26px;
+                font-weight: 500;
+                color: Theme.text;
                 horizontal-alignment: center;
-                vertical-alignment: center;
             }
-            for option[index] in root.orders: SoundLibraryKey {
-                label: option.label;
-                selected: index == root.requested-sort;
-                key-height: 46px;
-                still: root.still;
-                clicked => {
-                    root.sort-open = false;
-                    root.scroll-y = 0px;
-                    root.cycle-sort-to(index);
+
+            Text {
+                text: "Tap All or switch origin to browse your full library.";
+                font-size: 18px;
+                color: Theme.text-2;
+                horizontal-alignment: center;
+            }
+        }
+
+        // Both orientations fit six native-resolution images before scrolling.
+        if root.packs.length > 0: Flickable {
+            x: root.grid-x;
+            y: root.grid-y;
+            width: root.grid-w;
+            height: root.grid-h;
+            content-height: max(self.height, ceil(root.packs.length * 1.0 / root.grid-cols) * (root.card-h + root.card-gap) - root.card-gap);
+            content-y <=> root.scroll-y;
+
+            for p[i] in root.packs: SoundLibraryCard {
+                width: root.card-w;
+                height: root.card-h;
+                x: (root.rtl ? root.grid-cols - 1 - mod(i, root.grid-cols) : mod(i, root.grid-cols)) * (root.card-w + root.card-gap);
+                y: floor(i / root.grid-cols) * (root.card-h + root.card-gap);
+                property <bool> has-framing: i < root.pack-framing.length && root.pack-framing[i].id == p.id;
+                rtl: root.rtl;
+                stamp: p.generated ? root.tri("CUSTOM ✦", "מותאם ✦", "СВОИ ✦")
+                    : self.has-framing && root.pack-framing[i].category != "" ? root.pack-framing[i].category
+                    : root.active-category != "all" ? root.active-category : "";
+                pack: p;
+                still: root.still || Theme.is-night;
+                opened(id) => {
+                    root.pack-opened(id);
+                }
+                pin-toggled(id) => {
+                    root.pin-toggled(id);
+                }
+            }
+        }
+
+        if root.sort-open: TouchArea {
+            z: 11;
+            clicked => { root.sort-open = false; }
+        }
+        if root.sort-open: Rectangle {
+            z: 12;
+            x: root.rtl ? root.grid-x : root.width - root.grid-x - self.width;
+            y: sort-key.y + sort-key.height + 4px;
+            width: 320px;
+            height: menu.preferred-height;
+            border-radius: Grid.track-radius;
+            border-width: 1px;
+            border-color: Theme.track-border;
+            background: Theme.track-bg;
+            menu := VerticalLayout {
+                padding: 8px;
+                spacing: 4px;
+                Text {
+                    height: 38px;
+                    text: root.tri("Order by", "מיון לפי", "Сортировка");
+                    color: Theme.idle-ink;
+                    font-size: 18px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                for option[index] in root.orders: SoundLibraryKey {
+                    label: option.label;
+                    selected: index == root.requested-sort;
+                    key-height: 46px;
+                    still: root.still;
+                    clicked => {
+                        root.sort-open = false;
+                        root.scroll-y = 0px;
+                        root.cycle-sort-to(index);
+                    }
                 }
             }
         }

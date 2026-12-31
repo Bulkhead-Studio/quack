@@ -446,8 +446,11 @@ impl QuackApplianceController {
         self.sounds_library_query.lock().unwrap().clone()
     }
 
-    pub(crate) fn sync_sounds_library_surface_context(&self, visible_ids: Option<Vec<String>>) {
-        let q = self.sounds_library_query();
+    pub(crate) fn sync_sounds_library_surface_context(&self, featured: Option<(u64, String)>) {
+        let mut q = self.sounds_library_query();
+        if featured.is_some() {
+            q.limit = Some(1);
+        }
         let cat = q.category.as_deref().unwrap_or("all");
         let filter = format!(
             "category={cat}, source={}, sort={}",
@@ -456,7 +459,10 @@ impl QuackApplianceController {
         );
         // Capture `packs_revision` BEFORE querying SQLite so a concurrent pin/unpin/delete cannot
         // stamp stale query rows with the new catalog revision.
-        let observed_rev = self.runtime.ctx.sounds.packs_revision();
+        let (observed_rev, visible_ids) = match featured {
+            Some((revision, id)) => (revision, Some(vec![id])),
+            None => (self.runtime.ctx.sounds.packs_revision(), None),
+        };
         let ids = visible_ids.unwrap_or_else(|| {
             let mut sql_q = q.clone();
             sql_q.limit = Some(6);
@@ -628,6 +634,9 @@ impl QuackUiDriver {
     pub(super) fn pause_sound_library_assets(&mut self, screen: &impl Screen) {
         self.asset_rx = None;
         self.sound_asset_request = None;
+        self.sound_feature_rx = None;
+        self.sound_feature = None;
+        self.sound_featured = false;
         if self.sound_library_projection.take().is_some() {
             screen.set_sounds_library_packs(&[]);
         }
@@ -710,14 +719,52 @@ impl QuackUiDriver {
             self.load_sound_library_assets(first_visible, opening_library);
             self.sound_asset_request = Some(asset_request);
         }
+        // The large photo is decoded off-thread, separately from the bounded thumbnail LRU.
+        // Changing the visible item drops the old receiver before any late reply can be used.
+        let featured = screen.sounds_visible_count() == 1 && first_visible == 0
+            && !screen.is_sounds_overlay_active() && !self.sound_library_rows.is_empty();
+        let feature_changed = featured != self.sound_featured;
+        // Re-entry may restore a scrolled grid after leaving on a single photo.
+        if feature_changed || (featured && rows_changed) || self.sound_library_projection.is_none() {
+            self.sound_featured = featured;
+            self.sound_feature = None;
+            self.sound_feature_rx = None;
+            if featured {
+                let pack = &self.sound_library_rows[0];
+                let path = PathBuf::from(&pack.visual_path);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.sound_feature_rx = Some(rx);
+                let dirty = self.controller.ui_dirty.clone();
+                self.controller.tokio_handle().spawn_blocking(move || {
+                    if !tx.is_closed() && tx.send(decode_pack_image(&path, SOUND_ARTWORK_BOUNDS)).is_ok() {
+                        dirty.mark();
+                    }
+                });
+                self.controller.sync_sounds_library_surface_context(Some((revision, pack.id.clone())));
+            } else {
+                self.controller.sync_sounds_library_surface_context(None);
+            }
+            log::debug!(
+                event = "quack_sounds_library_view",
+                featured = featured;
+                "Sounds library viewport changed"
+            );
+        }
         let thumbnails_changed = std::mem::take(&mut self.sound_thumbs_changed);
-        if rows_changed || thumbnails_changed {
+        if rows_changed || thumbnails_changed || (feature_changed && !featured) {
             QuackApplianceController::project_sound_library_with_thumbs(
                 screen,
                 &self.sound_library_rows,
                 &projection.2,
                 &query,
-                |id| self.sound_thumbs.image(id),
+                |id| {
+                    if let Some(image) = &self.sound_feature
+                        && self.sound_library_rows.first().is_some_and(|pack| pack.id == id)
+                    {
+                        return image.clone();
+                    }
+                    self.sound_thumbs.image(id)
+                },
             );
             self.sound_library_projection = Some(projection);
         }
