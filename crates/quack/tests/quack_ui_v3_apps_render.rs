@@ -341,7 +341,34 @@ fn cameras(w: &impl Screen, size: (u32, u32)) {
         "tap focuses Entrance"
     );
     w.set_camera_wall(&wall(tiles().into_iter().skip(1).collect(), 1));
-    capture(w, "cameras-expanded", size);
+    let expanded = capture(w, "cameras-expanded", size);
+    let center = (size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+    tap(w.window(), center.0, center.1);
+    assert!(actions.borrow().contains(&("back".into(), 0)), "restore the grid");
+
+    // With one camera already selected, Fit is purely visual. It must not
+    // replace the stream or leave Cameras when tapped a second time.
+    actions.borrow_mut().clear();
+    let overview = capture(w, "cameras-single", size);
+    tap(w.window(), center.0, center.1);
+    let fit = w.window().take_snapshot().unwrap();
+    assert!(fit.as_bytes() == expanded.as_bytes(), "both paths should show the same full frame");
+    assert!(fit.as_bytes() != overview.as_bytes(), "the camera header must disappear");
+    tap(w.window(), center.0, center.1);
+    let restored = w.window().take_snapshot().unwrap();
+    assert!(restored.as_bytes() == overview.as_bytes(), "restore one-camera overview");
+    assert!(actions.borrow().iter().all(|(action, _)| action == "touch"));
+
+    let mut grid = Vec::from(tiles());
+    for (id, name) in [("garden", "Garden"), ("living", "Living room")] {
+        let mut tile = tiles().into_iter().next().unwrap();
+        tile.id = id.into();
+        tile.name = name.into();
+        tile.unmuted = false;
+        grid.push(tile);
+    }
+    w.set_camera_wall(&wall(grid, 4));
+    capture(w, "cameras-four", size);
 }
 
 fn sound_packs() -> [SoundPackTileView; 6] {

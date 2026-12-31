@@ -363,10 +363,8 @@ fn test_settings_brightness_writes_hardware_backlight() {
     app.gesture(&[[640.0, 20.0], [640.0, 90.0], [640.0, 180.0], [640.0, 260.0]]);
     app.settle(ANIMATE);
     assert_eq!(app.snap()["control_open"], true);
-    // Bento v3 Control Tray locks the Brightness TrayLevel while Auto Brightness is on;
-    // toggle the "Brightness" quick-control tile to Manual first, then drag the slider.
-    app.gesture(&[button_center(&app, "Brightness")]);
-    app.settle(Duration::from_millis(80));
+    // First contact must work even when the light sensor owns the backlight.
+    assert!(app.ui.screen.get_brightness_auto());
     let before = std::fs::read_to_string(&app.backlight).unwrap();
     let brightness = app.snap()["brightness"].clone();
     let (tree, _) = app.ui.screen.qa_ui_tree();
@@ -401,6 +399,20 @@ fn test_settings_brightness_writes_hardware_backlight() {
         immediate, before,
         "Control Tray slider changed but hardware brightness remained {before} during the drag"
     );
+    assert!(!app.ui.screen.get_brightness_auto());
+    let level = app.ui.screen.get_brightness();
+    assert!((60..=72).contains(&level), "unexpected drag level: {level}");
+    app.gesture(&[button_center(&app, "Increase brightness")]);
+    app.settle(Duration::from_millis(80));
+    assert_eq!(app.ui.screen.get_brightness(), level + 5);
+    app.gesture(&[button_center(&app, "Brightness")]);
+    app.settle(Duration::from_millis(80));
+    assert!(app.ui.screen.get_brightness_auto());
+    let automatic = app.ui.screen.get_brightness();
+    app.gesture(&[button_center(&app, "Decrease brightness")]);
+    app.settle(Duration::from_millis(80));
+    assert!(!app.ui.screen.get_brightness_auto());
+    assert_eq!(app.ui.screen.get_brightness(), (automatic - 5).max(5));
 }
 
 #[test]
@@ -410,8 +422,8 @@ fn test_settings_volume_never_flashes_hud() {
     app.settle(ANIMATE);
     assert_eq!(app.snap()["control_open"], true);
     let before = app.snap()["volume"].clone();
-    // Control Tray Volume LevelBar spans y=264..336, x=238..1042.
-    let points: Vec<_> = (0..=10).map(|i| [360.0 + i as f32 * 36.0, 300.0]).collect();
+    let [x, y] = element_center(&app, "Volume slider", |e| e["role"] == "Slider" && e["label"] == "Volume");
+    let points: Vec<_> = (0..=10).map(|i| [x - 150.0 + i as f32 * 30.0, y]).collect();
     app.gesture(&points);
     let mut flashes = Vec::new();
     for tick in 0..4 {

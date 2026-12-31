@@ -60,7 +60,7 @@ import {
     YouTubeVideoRow, VideoCategory, ScrubberBand, QuackYouTubeApp, QuackAirPlayApp
 } from "design/quack-media.slint";
 export { VideoCategory, YouTubeVideoRow, ScrubberBand } from "design/quack-media.slint";
-import { QuackSettingsPage } from "design/quack-settings.slint";
+import { QuackSettingsPage, SettingsChatMark } from "design/quack-settings.slint";
 import {
     WakeWordRow, WakePresetRow, QuackLiveWave, QuackWakeWordsPage, QuackWakeEnrollOverlay,
     QuackPresenceSetupOverlay
@@ -4040,22 +4040,22 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // ---- Conversations: grouped by session (newest session first); tap a session card to read
-    // that thread cleanly, with a calm opt-in privacy history toggle instead of a bulky banner.
+    // ---- Conversations: newest sessions first. Keep the opt-in and its deletion warning together.
     if root.subscreen-mounted("chat"): chat-page := Rectangle {
         x: root.subscreen-offset("chat"); y: 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
-        property <length> margin: 48px;
+        property <length> margin: root.portrait ? 32px : 82px;
         property <length> column-width: parent.width - 2 * self.margin;
-        property <length> middle-slot: (parent.width - Grid.slot-width) / 2;
         property <bool> has-sessions: root.chat.length > 0 && root.chat[0].kind == "card";
         property <bool> viewing-session: self.has-sessions && root.chat-open-session-id != "";
         property <bool> legacy-flat: root.chat.length > 0 && !self.has-sessions;
         property <bool> show-session-strip: self.viewing-session && root.chat-open-session-title != "";
-        property <length> list-y: Grid.page-y + (self.show-session-strip ? 42px : 0px);
+        property <bool> show-saving: !self.viewing-session && (root.save-chat || !self.legacy-flat);
+        property <length> saving-height: root.portrait ? 150px : 105px;
+        property <length> list-y: Grid.page-y + (self.show-saving ? self.saving-height + 20px : self.show-session-strip ? 42px : 0px);
         property <length> pill-lift: root.now-playing-mini-pill-visible ? 48px : 0px;
-        property <length> band-y: (root.portrait ? (parent.height - 152px) : min(Grid.band-y, parent.height - 152px)) - self.pill-lift;
+        property <length> band-y: parent.height - 133px - self.pill-lift;
         property <length> list-height: self.band-y - self.list-y - 20px;
 
         QuackPageHeader {
@@ -4066,47 +4066,6 @@ export component CompanionWindow inherits Window {
                     root.chat-open-session-id = "";
                 } else {
                     root.move-shell(-1);
-                }
-            }
-            if root.save-chat && !chat-page.viewing-session: Rectangle {
-                height: 52px;
-                width: min(210px, history-pill.preferred-width);
-                border-radius: 26px;
-                background: Theme.surface;
-                border-width: 1px;
-                border-color: Theme.line;
-                history-pill := HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 10px;
-                    height: parent.height;
-                    spacing: 6px;
-                    alignment: center;
-                    Text {
-                        text: "History";
-                        font-size: 18px;
-                        font-weight: 500;
-                        color: Theme.text-2;
-                        vertical-alignment: center;
-                    }
-                    Toggle {
-                        y: (parent.height - self.height) / 2;
-                        on: root.save-chat;
-                        accessible-role: switch;
-                        accessible-label: root.t.save-conversations;
-                        accessible-checkable: true;
-                        accessible-checked: root.save-chat;
-                        accessible-value: root.save-chat ? "true" : "false";
-                        accessible-action-default => {
-                            root.chat-open-session-id = "";
-                            root.save-chat-toggled(!root.save-chat);
-                        }
-                        toggled(keep) => {
-                            if (!keep) {
-                                root.chat-open-session-id = "";
-                            }
-                            root.save-chat-toggled(keep);
-                        }
-                    }
                 }
             }
             if chat-page.viewing-session && root.chat-open-session-meta != "": Text {
@@ -4149,93 +4108,47 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        // Calm minimal opt-in empty state when device history saving is off.
-        if !root.save-chat && !chat-page.legacy-flat: Rectangle {
-            x: chat-page.margin;
-            y: chat-page.list-y;
-            width: chat-page.column-width;
-            height: chat-page.list-height;
+        if chat-page.show-saving: Rectangle {
+            x: chat-page.margin; y: Grid.page-y;
+            width: chat-page.column-width; height: chat-page.saving-height;
+            background: Theme.raised-bg; border-radius: 19px;
             VerticalLayout {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: min(560px, parent.width);
-                height: self.preferred-height;
-                spacing: 14px;
-                alignment: center;
-                Rectangle {
-                    height: 56px;
-                    Rectangle {
-                        x: (parent.width - 56px) / 2;
-                        width: 56px;
-                        height: 56px;
-                        border-radius: 28px;
-                        background: Theme.surface;
-                        border-width: 1px;
-                        border-color: Theme.line;
-                        Icon {
-                            x: 12px;
-                            y: 12px;
-                            width: 32px;
-                            height: 32px;
-                            source: Icons.forum-32;
-                            color: Theme.text-3;
-                        }
-                    }
+                x: root.ui-lang == "he" ? 140px : 24px;
+                width: parent.width - 164px; height: parent.height; alignment: center; spacing: 5px;
+                Text {
+                    text: root.t.save-conversations; font-size: 29px; font-weight: 700; color: Theme.ink-white;
+                    horizontal-alignment: root.ui-lang == "he" ? right : left; overflow: elide;
                 }
                 Text {
-                    text: root.t.chat-saving-off;
-                    accessible-role: text;
-                    accessible-label: self.text;
-                    font-size: 26px;
-                    font-weight: 600;
-                    color: Theme.text;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
+                    text: root.t.save-conversations-help; font-size: 21px; color: Theme.idle-ink;
+                    horizontal-alignment: root.ui-lang == "he" ? right : left; wrap: word-wrap;
                 }
-                Text {
-                    text: "Voice replies stay private and aren't saved on this device unless you turn history on.";
-                    font-size: 19px;
-                    color: Theme.text-2;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-                Rectangle {
-                    height: 68px;
-                    Rectangle {
-                        x: (parent.width - self.width) / 2;
-                        y: 6px;
-                        width: off-pill.preferred-width + 28px;
-                        height: 56px;
-                        border-radius: 28px;
-                        background: Theme.surface;
-                        border-width: 1px;
-                        border-color: Theme.line;
-                        off-pill := HorizontalLayout {
-                            x: 20px;
-                            height: parent.height;
-                            spacing: 8px;
-                            alignment: center;
-                            Text {
-                                text: "Turn on history";
-                                font-size: 20px;
-                                font-weight: 500;
-                                color: Theme.text;
-                                vertical-alignment: center;
-                            }
-                            Toggle {
-                                y: (parent.height - self.height) / 2;
-                                on: root.save-chat;
-                                accessible-role: switch;
-                                accessible-label: root.t.save-conversations;
-                                accessible-checkable: true;
-                                accessible-checked: root.save-chat;
-                                accessible-value: root.save-chat ? "true" : "false";
-                                accessible-action-default => { root.save-chat-toggled(!root.save-chat); }
-                                toggled(keep) => { root.save-chat-toggled(keep); }
-                            }
-                        }
-                    }
-                }
+            }
+            // Only the switch can change saving. Disabling it deletes saved sessions.
+            Toggle {
+                x: root.ui-lang == "he" ? 22px : parent.width - self.width - 22px;
+                y: (parent.height - self.height) / 2; transform-scale: 1.2;
+                on: root.save-chat; still: root.quiet-motion;
+                accessible-role: switch; accessible-label: root.t.save-conversations;
+                accessible-description: root.t.save-conversations-help;
+                accessible-checkable: true; accessible-checked: root.save-chat;
+                accessible-value: root.save-chat ? "true" : "false";
+                accessible-action-default => { root.chat-open-session-id = ""; root.save-chat-toggled(!root.save-chat); }
+                toggled(keep) => { root.chat-open-session-id = ""; root.save-chat-toggled(keep); }
+            }
+        }
+        if !root.save-chat && !chat-page.legacy-flat: Rectangle {
+            x: chat-page.margin; y: chat-page.list-y;
+            width: chat-page.column-width; height: chat-page.list-height;
+            SettingsChatMark {
+                x: (parent.width - self.width) / 2; y: parent.height / 2 - 117px;
+                ink: Theme.panel-accent; paper: Theme.screen-bg;
+            }
+            Text {
+                y: parent.height / 2 + 75px; width: parent.width;
+                text: root.t.chat-saving-off; accessible-role: text; accessible-label: self.text;
+                font-size: 30px; font-weight: 500; color: Theme.idle-ink;
+                horizontal-alignment: center; wrap: word-wrap;
             }
         }
 
@@ -4275,28 +4188,26 @@ export component CompanionWindow inherits Window {
                     padding-bottom: 12px;
                     for line[i] in root.chat: Rectangle {
                         visible: line.kind == "card";
-                        height: line.kind == "card" ? 128px : 0px;
+                        height: line.kind == "card" ? (root.portrait ? 184px : 140px) : 0px;
                         if line.kind == "card": Rectangle {
                             width: parent.width - 10px;
-                            height: 114px;
-                            border-radius: 16px;
-                            background: card-touch.pressed ? Theme.surface-2 : Theme.surface;
-                            border-width: 1px;
-                            border-color: Theme.line;
+                            height: parent.height - 2px;
+                            background: card-touch.pressed ? Theme.raised-bg : transparent;
+                            Rectangle { width: parent.width; y: parent.height - 1px; height: 1px; background: Theme.rule-top; }
                             HorizontalLayout {
                                 x: 22px;
-                                y: 18px;
+                                y: parent.height / 2 - 50px;
                                 width: parent.width - 74px;
-                                height: 32px;
+                                height: 42px;
                                 spacing: 16px;
                                 Text {
                                     horizontal-stretch: 1;
                                     text: line.text;
                                     accessible-role: text;
                                     accessible-label: line.text;
-                                    font-size: 22px;
+                                    font-size: 29px;
                                     font-weight: 600;
-                                    color: Theme.text;
+                                    color: Theme.ink-white;
                                     horizontal-alignment: self.text.starts-with("\u{2067}") ? right : left;
                                     vertical-alignment: center;
                                     overflow: elide;
@@ -4305,21 +4216,21 @@ export component CompanionWindow inherits Window {
                                     text: i + 1 < root.chat.length ? root.chat[i + 1].text : "";
                                     accessible-role: text;
                                     accessible-label: self.text;
-                                    font-size: 16px;
+                                    font-size: 18px;
                                     color: Theme.text-3;
                                     vertical-alignment: center;
                                 }
                             }
                             Text {
                                 x: 22px;
-                                y: 56px;
+                                y: parent.height / 2 + 5px;
                                 width: parent.width - 74px;
                                 height: 40px;
                                 text: i + 2 < root.chat.length ? root.chat[i + 2].text : "";
                                 accessible-role: text;
                                 accessible-label: self.text;
-                                font-size: 19px;
-                                color: Theme.text-2;
+                                font-size: 24px;
+                                color: Theme.idle-ink;
                                 horizontal-alignment: self.text.starts-with("\u{2067}") ? right : left;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -4505,40 +4416,26 @@ export component CompanionWindow inherits Window {
             }
         }
 
-        if root.save-chat: BareButton {
-            x: chat-page.middle-slot - Grid.slot-dx;
-            y: chat-page.band-y;
-            icon: Icons.message-plus-48;
-            label: root.t.start-over;
-            clicked => {
-                root.chat-open-session-id = "";
-                root.chat-new();
-            }
-        }
-        PrimaryButton {
-            x: chat-page.middle-slot;
-            y: chat-page.band-y;
-            icon: Icons.microphone-44;
-            label: root.t.talk;
-            clicked => {
-                root.talk-clicked();
-            }
-        }
-        if root.save-chat || root.chat.length > 0: BareButton {
-            x: chat-page.middle-slot + Grid.slot-dx;
-            y: chat-page.band-y;
-            icon: Icons.delete-48;
-            label: root.t.clear;
-            accessible-role: button;
-            accessible-label: root.t.clear-conversations;
-            accessible-action-default => {
-                if (root.chat.length > 0) {
-                    root.dialog = "clear";
+        Rectangle {
+            x: chat-page.margin; y: chat-page.band-y; width: chat-page.column-width; height: 92px;
+            for label[i] in [root.t.start-over, root.t.talk, root.t.clear]: chat-key := QuackBentoCard {
+                property <bool> has-action: i == 1 || (i == 0 ? root.save-chat : root.chat.length > 0);
+                x: parent.width * (i == 1 ? 0.31 : (i == 0) != (root.ui-lang == "he") ? 0.0 : 0.71);
+                width: parent.width * (i == 1 ? 0.38 : 0.29); height: parent.height;
+                role: i == 1 ? "orange" : "raised"; radius: 19px; bordered: false;
+                visible: i == 1 || root.save-chat || (i == 2 && root.chat.length > 0);
+                opacity: self.has-action ? 1 : 0.45; still: root.quiet-motion;
+                interactive: self.has-action; accessible-name: i == 2 ? root.t.clear-conversations : label;
+                clicked => {
+                    if (i == 0) { root.chat-open-session-id = ""; root.chat-new(); }
+                    else if (i == 1) { root.talk-clicked(); }
+                    else if (root.chat.length > 0) { root.dialog = "clear"; }
                 }
-            }
-            enabled: root.chat.length > 0;
-            clicked => {
-                root.dialog = "clear";
+                Text {
+                    x: 8px; width: parent.width - 16px; height: parent.height;
+                    text: label; font-size: root.portrait ? 26px : 30px; font-weight: 700; color: chat-key.surface-ink;
+                    horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                }
             }
         }
     }
@@ -6377,7 +6274,7 @@ export component CompanionWindow inherits Window {
             easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
         }
         y: (self.open-t - 1.0) * self.height;
-        width: parent.width; height: root.portrait ? min(1140px, parent.height - 140px) : max(300px, parent.height - 108px);
+        width: parent.width; height: root.portrait ? min(1140px, parent.height - 140px) : max(300px, parent.height - 93px);
         visible: root.desk && !root.ask-shown && !root.ask-done && self.y > -self.height;
         clip: true;
         Rectangle {
@@ -6387,89 +6284,108 @@ export component CompanionWindow inherits Window {
             border-width: 1px;
             border-color: Theme.rule-top;
         }
+        property <length> edge: root.portrait ? 39px : 46px;
         Text {
-            x: control.rtl ? 240px : 42px; y: 26px; width: parent.width - 282px;
+            x: control.rtl ? parent.width - control.edge - self.width : control.edge;
+            y: 29px; height: 62px; width: parent.width - 2 * control.edge - updates-key.width - 178px;
             text: control.updates ? root.localized("Updates","Уведомления","עדכונים")
                 : root.localized("Control tray","Панель управления","מרכז הבקרה");
-            color: Theme.ink-white; font-size: 34px; font-weight: 700;
+            color: Theme.ink-white; font-size: root.portrait ? 32px : 40px; font-weight: 700;
+            vertical-alignment: center;
             horizontal-alignment: control.rtl ? right : left; overflow: elide;
         }
         ShellKey {
-            x: control.rtl ? 36px : parent.width - self.width - 36px; y: 22px; width: 56px; height: 56px;
-            label: "×"; name: "Close tray"; activated => { root.control-open = false; }
+            x: control.rtl ? control.edge : parent.width - self.width - control.edge;
+            y: 29px; width: 62px; height: 62px; border-radius: 13px;
+            glyph: Icons.close-36; glyph-size: 32px; name: "Close tray";
+            activated => { root.control-open = false; }
         }
         ShellKey {
-            x: control.rtl ? 108px : parent.width - self.width - 108px; y: 22px; width: 56px; height: 56px;
-            glyph: QuackIcons.sliders; name: root.localized("Settings","Настройки","הגדרות");
+            x: control.rtl ? control.edge + 80px : parent.width - self.width - control.edge - 80px;
+            y: 29px; width: 62px; height: 62px; border-radius: 13px;
+            glyph: QuackIcons.sliders; glyph-size: 31px; name: root.localized("Settings","Настройки","הגדרות");
             activated => { root.control-open = false; root.page = "quack-settings"; root.app-opened("settings"); }
         }
-        ShellKey {
-            x: control.rtl ? 42px : parent.width - self.width - 42px; y: parent.height - 101px;
+        updates-key := ShellKey {
+            x: control.rtl ? control.edge + 162px : parent.width - self.width - control.edge - 162px;
+            y: 29px; width: root.ui-lang == "ru" ? 252px : 201px; height: 62px; border-radius: 14px;
+            glyph: control.updates ? (control.rtl ? Icons.chevron-right-28 : Icons.chevron-left-40) : Icons.bell-32;
+            glyph-size: 27px; type-size: 24px;
             label: control.updates ? root.localized("Controls","Управление","בקרה")
-                : root.localized("Updates","Уведомления","עדכונים") + " (" + control.update-count + ")";
+                : root.localized("Updates","Уведомления","עדכונים") + " " + control.update-count;
             name: control.updates ? "Controls" : "Updates";
-            type-size: 23px; height: 58px;
             activated => { control.updates = !control.updates; }
         }
         if !control.updates: quick := Rectangle {
-            x: 42px; y: 96px; width: parent.width - 84px; height: parent.height - 210px;
+            x: control.edge; y: root.portrait ? 112px : 100px;
+            width: parent.width - 2 * control.edge; height: parent.height - self.y;
+            property <length> half-width: (self.width - 16px) / 2;
+            property <length> key-height: root.portrait ? 143px : 91px;
             ShellKey {
-                x: control.rtl ? parent.width - self.width : 0px; y: parent.height + 13px; height: 58px;
-                name: root.localized("Brightness","Яркость","בהירות");
-                label: root.brightness-auto ? root.localized("Auto on","Авто вкл.","אוטומטי מופעל")
-                    : root.localized("Auto off","Авто выкл.","אוטומטי כבוי");
-                type-size: 23px;
-                activated => { root.control-brightness-auto(); }
+                x: control.rtl ? parent.width - self.width : 0px;
+                y: 0px; width: quick.half-width; height: quick.key-height; border-radius: 19px;
+                name: root.localized("Mic","Микрофон","מיקרופון");
+                label: root.mic-off ? root.localized("Mic off","Микрофон выкл.","מיקרופון כבוי")
+                    : root.localized("Mic on","Микрофон вкл.","מיקרופון פעיל");
+                glyph: root.mic-off ? Icons.microphone-off-32 : Icons.microphone-32;
+                glyph-size: 35px; type-size: root.portrait ? 26px : 30px;
+                fill: root.mic-off ? Theme.panel-alt : Theme.butter;
+                ink: root.mic-off ? Theme.ink-white : Theme.butter-ink;
+                activated => { root.control-tile("mic"); }
             }
-            for item[i] in [root.localized("Mic","Микрофон","מיקרופון"),root.localized("Focus","Фокус","ריכוז")]: key := Rectangle {
-                x: (control.rtl ? 1 - i : i) * (self.width + 16px); y: 0px;
-                width: (parent.width - 16px) / 2; height: root.portrait ? 194px : 122px;
-                property <bool> active: i == 0 ? !root.mic-off : root.quack-focus-mode != "off";
-                property <color> ink: self.active ? Theme.butter-ink : Theme.ink-white;
-                border-radius: Grid.track-radius; border-width: 1px; border-color: Theme.rule-top;
-                background: self.active ? Theme.butter : Theme.panel-alt;
-                VerticalLayout { alignment: center; spacing: 4px;
-                    Rectangle {
-                        height: 30px;
-                        if i == 0: Path {
-                            x: (parent.width - self.width) / 2; y: 0px; width: 30px; height: 30px;
-                            viewbox-width: 24; viewbox-height: 24; fill: key.ink;
-                            commands: "M12,2A3,3 0 0,1 15,5V11A3,3 0 0,1 12,14A3,3 0 0,1 9,11V5A3,3 0 0,1 12,2M19,11C19,14.53 16.39,17.44 13,17.93V21H11V17.93C7.61,17.44 5,14.53 5,11H7A5,5 0 0,0 12,16A5,5 0 0,0 17,11H19Z";
-                        }
-                        if i == 1: Path {
-                            x: (parent.width - self.width) / 2; y: 2px; width: 26px; height: 26px;
-                            viewbox-width: 24; viewbox-height: 24; fill: transparent;
-                            stroke: key.ink; stroke-width: 2.3px; stroke-line-cap: round; stroke-line-join: round;
-                            commands: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z";
-                        }
-                    }
-                    Text { text: item; color: key.ink; horizontal-alignment: center; font-size: 25px; font-weight: 700; }
-                    Text {
-                        text: i == 0 ? (root.mic-off ? root.localized("Muted","Без звука","מושתק") : root.localized("On","Вкл.","פעיל"))
-                            : root.quack-focus-mode == "off" ? root.localized("Off","Выкл.","כבוי")
-                            : root.quack-focus-mode == "sleep" ? root.localized("Sleep","Сон","שינה") : "DND";
-                        color: key.ink; font-size: 18px; horizontal-alignment: center;
-                    }
-                }
-                TouchArea {
-                    accessible-role: button; accessible-label: item;
-                    clicked => {
-                        if (i == 0) { root.control-tile("mic"); }
-                        else if (i == 1) { root.focus-changed(root.quack-focus-mode == "off" ? "do_not_disturb" : root.quack-focus-mode == "do_not_disturb" ? "sleep" : "off"); }
-                    }
+            ShellKey {
+                x: control.rtl ? 0px : parent.width - self.width;
+                y: 0px; width: quick.half-width; height: quick.key-height; border-radius: 19px;
+                name: root.localized("Focus","Фокус","ריכוז");
+                label: root.quack-focus-mode == "off" ? root.localized("Focus off","Фокус выкл.","ריכוז כבוי")
+                    : root.quack-focus-mode == "sleep" ? root.localized("Sleep","Сон","שינה")
+                    : root.localized("Do not disturb","Не беспокоить","נא לא להפריע");
+                glyph: QuackIcons.focus-moon; glyph-size: 35px; type-size: root.portrait ? 26px : 30px;
+                fill: root.quack-focus-mode == "off" ? Theme.panel-alt : Theme.ice-blue;
+                ink: root.quack-focus-mode == "off" ? Theme.ink-white : Theme.ice-ink;
+                activated => { root.focus-changed(root.quack-focus-mode == "off" ? "do_not_disturb" : root.quack-focus-mode == "do_not_disturb" ? "sleep" : "off"); }
+            }
+            brightness-card := TrayLevel {
+                y: quick.key-height + (root.portrait ? 19px : 18px);
+                width: parent.width; height: root.portrait ? 288px : 234px;
+                portrait: root.portrait; rtl: control.rtl;
+                glyph: Icons.weather-sunny-32;
+                label: root.localized("Brightness","Яркость","בהירות");
+                auto-label: root.localized(root.brightness-label,"Авто","אוטו׳");
+                decrease-label: root.localized("Decrease brightness","Уменьшить яркость","הפחתת בהירות");
+                increase-label: root.localized("Increase brightness","Увеличить яркость","הגברת בהירות");
+                value: root.brightness; minimum: 5; automatic: root.brightness-auto;
+                toggle-auto => { root.control-brightness-auto(); }
+                changed(v) => {
+                    if (root.quack-character-managed) { root.quack-brightness-changed(v); }
+                    else { root.control-brightness(v); }
                 }
             }
-            VerticalLayout {
-                y: root.portrait ? 228px : 144px;
-                width: parent.width; height: parent.height - self.y;
-                spacing: root.portrait ? 32px : 8px;
-                TrayLevel { bg: transparent; label: root.localized(root.t.volume,"Громкость","עוצמת קול"); value: root.volume; rtl: control.rtl; changed(v) => { if (root.quack-character-managed) { root.quack-volume-changed(v); } else { root.control-volume(v); } } }
-                TrayLevel { bg: transparent; accent: Theme.sky; label: root.localized("Brightness","Яркость","בהירות"); value: root.brightness; minimum: 5; automatic: root.brightness-auto; rtl: control.rtl; changed(v) => { if (root.quack-character-managed) { root.quack-brightness-changed(v); } else { root.control-brightness(v); } } }
-                TrayLevel { bg: transparent; label: root.localized("Alarm volume","Громкость будильника","עוצמת שעון מעורר"); value: root.alarm-volume; minimum: 30; rtl: control.rtl; changed(v) => { root.alarm-volume = v; root.control-alarm-volume(v); } }
+            volume-card := TrayLevel {
+                x: control.rtl ? parent.width - self.width : 0px;
+                y: brightness-card.y + brightness-card.height + (root.portrait ? 21px : 18px);
+                width: root.portrait ? parent.width : quick.half-width; height: root.portrait ? 219px : 193px;
+                portrait: root.portrait; rtl: control.rtl;
+                glyph: root.volume == 0 ? Icons.volume-off-28 : Icons.volume-high-28;
+                label: root.localized(root.t.volume,"Громкость","עוצמת קול"); value: root.volume;
+                changed(v) => {
+                    if (root.quack-character-managed) { root.quack-volume-changed(v); }
+                    else { root.control-volume(v); }
+                }
+            }
+            TrayLevel {
+                x: control.rtl ? 0px : parent.width - self.width;
+                y: volume-card.y + (root.portrait ? volume-card.height + 21px : 0px);
+                width: volume-card.width; height: volume-card.height;
+                portrait: root.portrait; rtl: control.rtl;
+                glyph: Icons.alarm-32;
+                label: root.localized("Alarm volume","Громкость будильника","עוצמת שעון מעורר");
+                value: root.alarm-volume; minimum: 30;
+                changed(v) => { root.alarm-volume = v; root.control-alarm-volume(v); }
             }
         }
         if control.updates: Flickable {
-            x: 42px; y: 96px; width: parent.width - 84px; height: parent.height - 210px;
+            x: control.edge; y: 110px; width: parent.width - 2 * control.edge; height: parent.height - 176px;
             content-width: self.width; content-height: max(self.height, history.preferred-height);
             history := VerticalLayout {
                 width: parent.width; alignment: start; spacing: 10px;
@@ -6539,7 +6455,7 @@ export component CompanionWindow inherits Window {
                 if control.update-count == 0: Text { text: root.localized("All caught up","Новых уведомлений нет","אין עדכונים חדשים"); font-size: 20px; color: Theme.idle-ink; horizontal-alignment: control.rtl ? right : left; }
             }
         }
-        Rectangle { x: (parent.width - self.width) / 2; y: parent.height - 16px; width: 48px; height: 5px; border-radius: 2.5px; background: Theme.idle-ink; }
+        Rectangle { x: (parent.width - self.width) / 2; y: parent.height - (root.portrait ? 50px : 25px); width: 82px; height: 7px; border-radius: 3.5px; background: Theme.idle-ink; }
     }
     // Stationary top-z bottom grabber TouchArea (lives outside `control` so moving `control.y`
     // never causes self-moving TouchArea coordinate oscillation during swipe-up-to-close).
@@ -6740,6 +6656,7 @@ export component CompanionWindow inherits Window {
         height: root.height;
         portrait: root.portrait;
         still: root.motion-snap;
+        ui-lang: root.ui-lang;
         zone-label: root.quack-presence-zone;
         sensor-status: root.quack-presence-sensor-status;
         auto-wake <=> root.quack-presence-auto-wake;

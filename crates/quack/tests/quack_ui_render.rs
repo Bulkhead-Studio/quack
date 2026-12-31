@@ -1530,6 +1530,9 @@ fn render_voice_feedback() {
     let toggles = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let wake_log = toggles.clone();
     Screen::on_wake_word_toggled(w, move |id, on| wake_log.borrow_mut().push((id, on)));
+    let deleted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let deleted_ids = deleted.clone();
+    Screen::on_wake_word_deleted(w, move |id| deleted_ids.borrow_mut().push(id));
 
     for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
         fb.set_size(slint::PhysicalSize::new(size.0, size.1));
@@ -1564,6 +1567,23 @@ fn render_voice_feedback() {
                 ],
                 "{orientation} {lang}"
             );
+            if lang == "en" {
+                let tap = |label| {
+                    w.window().take_snapshot().expect("wake phrase actions");
+                    let (x, y) = accessible_center(w, label, "Button");
+                    lane_b_dispatch_tap(w.window(), x, y);
+                };
+                tap("Hey Quack …");
+                tap("Delete wake word");
+                assert!(deleted.borrow().is_empty(), "first tap only asks for confirmation");
+                tap("Close");
+                tap("Hey Quack …");
+                tap("Delete wake word");
+                assert!(deleted.borrow().is_empty(), "closing forgets confirmation");
+                tap("Delete?");
+                assert_eq!(deleted.take(), ["hey_quack"]);
+                assert!(toggles.borrow().is_empty(), "opening the menu must not toggle a phrase");
+            }
             page.wake_chime = false;
             page.thinking_chime = !page.thinking_chime;
             page.conversation_end_chime = true;
@@ -2863,6 +2883,16 @@ fn lane_b_conversations_states_both_orientations() {
     Screen::set_page(w, "chat");
     Screen::set_state(w, "home");
 
+    let saves = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let changes = saves.clone();
+    Screen::on_save_chat_toggled(w, move |on| changes.borrow_mut().push(on));
+    let change_saving = |expected: bool| {
+        let (x, y) = accessible_center(w, "Save conversations on this device", "Switch");
+        lane_b_dispatch_tap(w.window(), x - 200.0, y);
+        assert!(saves.borrow().is_empty(), "tapping privacy copy must not change saving");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert_eq!(saves.take(), [expected]);
+    };
     let mut history = History::in_memory();
     history.push(
         1_000,
@@ -2915,6 +2945,8 @@ fn lane_b_conversations_states_both_orientations() {
             "{orient}: chat off state must render empty prompt and enable-history action"
         );
 
+        change_saving(true);
+
         // 2. History ON — Session list view (3 distinct session cards).
         w.set_save_chat(true);
         w.set_chat_open_session_id("".into());
@@ -2936,6 +2968,8 @@ fn lane_b_conversations_states_both_orientations() {
             ) > 3_000,
             "{orient}: session list must render distinct session cards"
         );
+
+        change_saving(false);
 
         // 3. History ON — Open single session thread (session "0" with 2 exchanges).
         w.set_chat_open_session_title("What's the weather like this afternoon?".into());
@@ -4641,10 +4675,30 @@ fn render_bento_shell_reference_states() {
         }
         Screen::set_ui_language(w, "en");
         tap_button("Display");
-        capture("settings-display");
+        let display = capture("settings-display");
+        let (left, top) = if orientation == "portrait" { (29, 308) } else { (360, 119) };
+        assert!(
+            count_bright_pixels(&display, left, top, left + 300, top + 56, 160) > 300,
+            "the clock heading must sit above the faces, clear of the palette heading"
+        );
         tap_button("Alabaster");
         assert_eq!(w.get_palette().as_str(), "alabaster");
         tap_button("Citrus");
+        // Move between categories without returning to the index. Sleep delays appear on demand.
+        tap_button("Home");
+        Screen::set_quack_auto_presence(w, &quack::ui::QuackAutoPresenceView::default());
+        tap_button("Presence");
+        assert!(Screen::get_quack_presence_setup_open(w));
+        capture("settings-presence");
+        let (x, y) = accessible_center(w, "Sleep When Dark or Empty", "Checkbox");
+        lane_b_dispatch_tap(w.window(), x, y);
+        tap_button("Empty sleep 2m");
+        assert_eq!(w.get_quack_presence_empty_sleep_secs(), 120);
+        tap_button("Done");
+        assert!(!Screen::get_quack_presence_setup_open(w));
+        button_center("Presence");
+        tap_button("Voice");
+        button_center("Wake Words");
         tap_button("Back");
         for (name, control) in [("Voice", "Wake Words"), ("Home", "Presence"), ("Focus", "Sleep")] {
             tap_button(name);

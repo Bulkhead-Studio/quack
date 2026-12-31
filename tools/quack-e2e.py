@@ -2261,17 +2261,21 @@ def run_workflows(
         elements = client.call("qa.ui_tree")["elements"]
         buttons = {el["label"]: el["bounds"] for el in elements if el.get("role") == "Button"}
         sliders = {el["label"]: el["bounds"] for el in elements if el.get("role") == "Slider"}
-        keys = ["Settings", "Mic", "Focus", "Brightness", "Updates"]
+        keys = ["Settings", "Mic", "Focus", "Brightness", "Updates",
+                "Decrease brightness", "Increase brightness"]
         levels = ["Volume", "Brightness", "Alarm volume"]
         aligned = all(key in buttons for key in keys) and all(key in sliders for key in levels)
         if aligned:
-            settings, mic, focus, auto, updates = (buttons[key] for key in keys)
+            settings, mic, focus, auto, updates, minus, plus = (buttons[key] for key in keys)
             volume, brightness, alarm = (sliders[key] for key in levels)
             aligned = (
                 settings[1] + settings[3] <= mic[1] and abs(mic[1] - focus[1]) <= 2.0
-                and mic[0] + mic[2] < focus[0] and mic[1] + mic[3] <= volume[1]
-                and volume[1] + volume[3] <= brightness[1] and brightness[1] + brightness[3] <= alarm[1]
-                and alarm[1] + alarm[3] <= min(auto[1], updates[1]) and auto[0] + auto[2] < updates[0]
+                and updates[1] + updates[3] <= mic[1] and mic[0] + mic[2] < focus[0]
+                and mic[1] + mic[3] <= auto[1] and auto[1] + auto[3] <= brightness[1]
+                and minus[0] + minus[2] <= brightness[0] and brightness[0] + brightness[2] <= plus[0]
+                and brightness[1] + brightness[3] <= min(volume[1], alarm[1])
+                and (volume[1] + volume[3] <= alarm[1] if orientation == "portrait"
+                     else abs(volume[1] - alarm[1]) <= 2 and volume[0] + volume[2] < alarm[0])
             )
         check(f"01-control-grid-{orientation}", aligned, f"buttons={buttons} sliders={sliders}")
 
@@ -3110,10 +3114,11 @@ def run_workflows(
 
                 before_vol = snap["volume"]
                 before_bri = snap["brightness"]
-                was_auto_bri = any(el.get("label") == "Auto on" for el in tree.get("elements", []))
-                auto = next(el for el in tree["elements"] if el.get("role") == "Button" and el.get("label") == "Brightness")
-                if was_auto_bri:
-                    client.call("qa.act", action="tap", dispatch=dispatch, ref=auto["ref"], settle_ms=220)
+                def auto_button():
+                    return next(el for el in client.call("qa.ui_tree")["elements"]
+                                if el.get("role") == "Button" and el.get("label") == "Brightness")
+
+                was_auto_bri = auto_button()["checked"]
                 slider_tree = client.call("qa.ui_tree")["elements"]
                 bri_slider = next(
                     (el for el in slider_tree if el.get("role") == "Slider" and el.get("label") == "Brightness"),
@@ -3136,11 +3141,13 @@ def run_workflows(
                                 points=[[round(vx + vw * 0.28), sy], [round(vx + vw * 0.72), sy]],
                                 duration_ms=240, settle_ms=160)
                 after_sliders = client.call("qa.snapshot")
-                if was_auto_bri:
+                auto = auto_button()
+                if was_auto_bri and not auto["checked"]:
                     client.call("qa.act", action="tap", dispatch=dispatch, ref=auto["ref"], settle_ms=180)
                 check(
                     "01-control-sliders",
                     bri_slider is not None and vol_slider is not None
+                    and not auto["checked"] and auto_button()["checked"] == was_auto_bri
                     and after_sliders["brightness"] != before_bri
                     and after_sliders["volume"] != before_vol
                     and not after_sliders["volume_shown"]
@@ -4016,12 +4023,18 @@ def run_workflows(
                             f"slots={info['slots']} snapshot_sources={sorted(snapshots)} "
                             f"frame_diffs={[round(diff, 2) for diff in diffs]}",
                         )
-                        client.call("qa.act", action="double_tap", dispatch=dispatch, x=960, y=400, settle_ms=300)
+                        client.call("qa.act", action="tap", dispatch=dispatch, x=960, y=400, settle_ms=300)
                         focused = client.call("cameras.list")
                         grab("17c-camera-single", annotate=False, expect_non_black=0.10)
                         check("08-gate5-camera-focus-gesture",
                               focused.get("layout") == 1 and focused.get("slots") == ["garden_go2rtc"],
                               f"layout={focused.get('layout')} slots={focused.get('slots')}")
+                        client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=300)
+                        restored = client.call("cameras.list")
+                        check("08-camera-fit-tap-returns-to-grid",
+                              restored.get("layout") == 2 and restored.get("slots") == info["slots"],
+                              f"layout={restored.get('layout')} slots={restored.get('slots')}")
+                        client.call("qa.act", action="tap", dispatch=dispatch, x=960, y=400, settle_ms=300)
                         for expected_page, expected_open in (("cameras", True), ("home", False)):
                             client.call("qa.act", action="swipe", dispatch=dispatch,
                                         points=[[32, 400], [240, 400]], duration_ms=260, settle_ms=320)

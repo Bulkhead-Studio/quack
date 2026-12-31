@@ -853,26 +853,17 @@ export component ShellVoiceBar inherits Rectangle {
     callback close();
     border-radius: Grid.card-radius;
     background: touch.pressed ? Theme.orange.darker(0.08) : Theme.orange;
-    if !root.dismissible: Rectangle {
-        y: parent.height / 2 - 75px; height: 98px;
-        for i in 3: Path {
-            width: parent.width * (0.34 + i * 0.19); height: 13px + i * 14px;
-            x: (parent.width - self.width) / 2; y: 74px - self.height / 2;
-            viewbox-width: 200; viewbox-height: 40;
-            commands: "M1 20 A99 19 0 1 0 199 20 A99 19 0 1 0 1 20";
-            fill: transparent; stroke: Theme.orange-ink.with-alpha(0.34 - i * 0.10);
-            stroke-width: 1.6px;
-        }
-        Icon {
-            x: (parent.width - self.width) / 2; width: 84px; height: 84px;
-            source: QuackIcons.brand-duck; color: Theme.orange-ink;
-        }
+    if !root.dismissible: Icon {
+        x: (parent.width - self.width) / 2;
+        y: parent.height / 2 - 58px;
+        width: 64px; height: 64px;
+        source: QuackIcons.brand-duck; color: Theme.orange-ink;
     }
     Text {
         x: 12px; width: parent.width - 24px;
-        y: root.dismissible ? 4px : parent.height / 2 + 24px;
+        y: root.dismissible ? 4px : parent.height / 2 + 9px;
         height: root.dismissible ? parent.height - 76px : 50px;
-        text: root.title; font-size: root.dismissible ? 25px : root.width < 340px ? 28px : 33px;
+        text: root.title; font-size: root.dismissible ? 25px : root.width < 340px ? 30px : 31px;
         font-weight: 700; color: Theme.orange-ink; overflow: elide; wrap: word-wrap;
         vertical-alignment: center; horizontal-alignment: center;
     }
@@ -989,55 +980,145 @@ export component HomeMediaCard inherits Rectangle {
 
 export component TrayLevel inherits Rectangle {
     in property <string> label;
+    in property <image> glyph;
     in property <int> value;
     in property <int> minimum;
-    in property <bool> automatic;
     in property <bool> rtl;
-    in property <color> bg: Theme.panel-alt;
+    in property <bool> portrait;
+    in property <bool> automatic;
+    in property <string> auto-label;
+    in property <string> decrease-label;
+    in property <string> increase-label;
     callback changed(int);
-    in property <color> accent: Theme.butter;
-    min-height: 74px; vertical-stretch: 1;
-    background: root.bg;
-    border-radius: Grid.control-radius;
+    callback toggle-auto();
+
+    private property <bool> stepped: root.auto-label != "";
+    private property <color> accent: root.stepped ? Theme.sky : Theme.butter;
+    private property <color> accent-ink: Theme.is-night || Theme.palette == "alabaster"
+        ? (root.stepped ? Theme.sky-ink : Theme.butter-ink) : root.accent;
+    private property <length> title-y: root.stepped ? (root.portrait ? 67px : 57px) : (root.portrait ? 58px : 51px);
+    private property <length> rail-y: root.stepped ? (root.portrait ? 190px : 152px) : (root.portrait ? 145px : 129px);
+    private property <length> key-size: root.portrait ? 114px : 95px;
+    private property <length> thumb-size: (root.stepped ? 50px : 40px) * (root.portrait ? 1.2 : 1);
+    private property <length> travel: max(1px, touch.width - root.thumb-size);
+    private property <float> level: clamp((root.value - root.minimum) / (100 - root.minimum), 0, 1);
+    private property <float> position: touch.pressed ? touch.drag-position : root.level;
+    animate position {
+        duration: touch.pressed || Feedback.reduced-motion || Theme.is-night ? 0ms : Motion.press-ms;
+        easing: ease-out;
+    }
+    private property <length> value-inset: root.stepped ? 232px : 30px;
+
+    background: root.stepped && Theme.palette == "citrus" && !Theme.is-night ? Theme.sky-ink : Theme.panel-alt;
+    border-radius: 24px;
+    Icon {
+        width: root.stepped ? 44px : root.portrait ? 40px : 36px; height: self.width;
+        x: root.rtl ? parent.width - self.width - 28px : 28px; y: root.title-y - self.height / 2;
+        source: root.glyph; color: root.accent-ink;
+    }
     Text {
-        x: 16px; y: 7px; width: parent.width - 32px;
-        text: root.label; font-size: 24px; font-weight: 700;
+        property <length> start: root.stepped ? 95px : 80px;
+        x: root.rtl ? root.value-inset + 106px : self.start; y: root.title-y - self.height / 2;
+        width: max(1px, parent.width - self.start - root.value-inset - 106px);
+        text: root.label; font-weight: 700; overflow: elide;
+        font-size: root.stepped ? (root.portrait ? 34px : 36px) : (root.portrait ? 32px : 30px);
         horizontal-alignment: root.rtl ? right : left; color: Theme.ink-white;
     }
     Text {
-        x: 16px; y: 7px; width: parent.width - 32px;
-        text: root.value + "%"; font-family: "DM Sans Tnum"; font-size: 24px;
-        horizontal-alignment: root.rtl ? left : right; color: Theme.idle-ink;
+        x: root.rtl ? root.value-inset : parent.width - self.width - root.value-inset;
+        y: root.title-y - self.height / 2; width: 98px;
+        text: (touch.pressed ? touch.drag-value : root.value) + "%";
+        font-family: "DM Sans Tnum"; font-size: root.stepped || root.portrait ? 33px : 30px;
+        font-weight: root.stepped ? 700 : 500;
+        horizontal-alignment: root.rtl ? left : right;
+        color: root.stepped ? root.accent-ink : Theme.ink-white;
     }
-    rail := Rectangle {
-        x: 16px; y: 46px; width: root.width - 32px; height: min(58px, root.height - 52px); border-radius: Grid.control-radius; clip: true;
-        background: Theme.track-bg;
-        Rectangle {
-            width: parent.width * clamp(root.value, 0, 100) / 100;
-            x: root.rtl ? parent.width - self.width : 0px; height: parent.height;
-            background: root.accent.with-alpha(root.automatic ? 0.42 : 1.0);
+    if root.stepped: Rectangle {
+        x: root.rtl ? 30px : root.width - self.width - 30px; y: root.title-y - self.height / 2;
+        width: 179px; height: 62px; border-radius: self.height / 2;
+        border-width: 2px; border-color: root.automatic ? root.accent-ink : Theme.rule-top;
+        background: root.automatic ? root.accent.with-alpha(0.08) : Theme.raised-bg;
+        Text {
+            x: root.rtl ? 83px : 10px; width: 86px; height: parent.height;
+            horizontal-alignment: center; vertical-alignment: center;
+            text: root.auto-label; font-size: 26px; font-weight: 700;
+            color: root.automatic ? root.accent-ink : Theme.idle-ink; overflow: elide;
         }
         Rectangle {
-            visible: root.minimum > 0;
-            x: parent.width * (root.rtl ? 100 - root.minimum : root.minimum) / 100;
-            y: -4px; width: 2px; height: 14px; background: Theme.idle-ink;
+            x: root.rtl ? 19px : 100px; y: 14px; width: 60px; height: 34px;
+            border-radius: 17px; background: root.automatic ? root.accent-ink : Theme.idle-ink;
+            Rectangle {
+                x: root.automatic != root.rtl ? 30px : 4px; y: 4px;
+                width: 26px; height: 26px; border-radius: 13px;
+                background: root.automatic ? Theme.panel : Theme.ink-white;
+                animate x { duration: Feedback.reduced-motion || Theme.is-night ? 0ms : Motion.press-ms; easing: ease-out; }
+            }
         }
-        Rectangle {
-            x: clamp(parent.width * (root.rtl ? 100 - root.value : root.value) / 100 - self.width / 2, 0px, parent.width - self.width);
-            y: 5px; width: 8px; height: parent.height - 10px; border-radius: Grid.thumb-radius;
-            background: Theme.cream-ink;
-            border-width: 1px; border-color: Theme.track-bg;
+        TouchArea {
+            accessible-role: button; accessible-label: root.label;
+            accessible-checkable: true; accessible-checked: root.automatic;
+            accessible-description: root.auto-label;
+            clicked => { Feedback.tap(); root.toggle-auto(); }
+            accessible-action-default => { root.toggle-auto(); }
         }
     }
-    TouchArea {
-        enabled: !root.automatic;
+
+    for i in (root.stepped ? 2 : 0): ShellKey {
+        x: (i == 0) != root.rtl ? 28px : root.width - self.width - 28px;
+        y: root.rail-y - self.height / 2; width: root.key-size; height: self.width;
+        name: i == 0 ? root.decrease-label : root.increase-label;
+        glyph: i == 0 ? Icons.minus-36 : Icons.plus-36; glyph-size: self.width * 0.44;
+        border-radius: self.height / 2;
+        activated => { root.changed(clamp(root.value + (i == 0 ? -5 : 5), root.minimum, 100)); }
+    }
+    // Share the same endpoints for hits, thumb travel and fill, even at a nonzero minimum.
+    Rectangle {
+        x: (root.width - self.width) / 2; y: root.rail-y - self.height / 2;
+        width: root.travel + self.height;
+        height: (root.stepped ? 24px : 19px) * (root.portrait ? 1.2 : 1);
+        border-radius: self.height / 2;
+        background: Theme.ink-white.with-alpha(0.17);
+        Rectangle {
+            x: root.rtl ? parent.width - self.width : 0px;
+            width: root.travel * root.position + self.height; height: parent.height;
+            border-radius: self.height / 2;
+            background: Theme.is-night ? root.accent-ink : root.accent;
+        }
+    }
+    Rectangle {
+        x: touch.x + root.travel * (root.rtl ? 1 - root.position : root.position);
+        y: root.rail-y - self.height / 2;
+        width: root.thumb-size; height: self.width; border-radius: self.height / 2;
+        background: Theme.ink-white;
+    }
+    touch := TouchArea {
+        x: root.stepped ? 28px + root.key-size + 16px : 30px;
+        width: parent.width - self.x * 2; height: root.stepped ? root.key-size + 6px : (root.portrait ? 94px : 77px);
+        y: root.rail-y - self.height / 2;
         accessible-role: slider; accessible-label: root.label; accessible-value: root.value;
-        function update-value() {
-            let pct = clamp(round(100 * (self.mouse-x - rail.x) / rail.width), 0, 100);
-            root.changed(max(root.minimum, root.rtl ? 100 - pct : pct));
+        accessible-value-minimum: root.minimum; accessible-value-maximum: 100;
+        accessible-action-increment => { root.changed(min(100, root.value + 5)); }
+        accessible-action-decrement => { root.changed(max(root.minimum, root.value - 5)); }
+        property <float> drag-position;
+        property <int> drag-value: round(root.minimum + self.drag-position * (100 - root.minimum));
+        property <length> grab-offset;
+        function update-value(force: bool) {
+            let before = self.drag-value;
+            let fraction = clamp((self.mouse-x - self.grab-offset - root.thumb-size / 2) / root.travel, 0, 1);
+            self.drag-position = root.rtl ? 1 - fraction : fraction;
+            if (force || self.drag-value != before) { root.changed(self.drag-value); }
         }
-        pointer-event(e) => { if (e.kind == PointerEventKind.down || e.kind == PointerEventKind.up) { self.update-value(); } }
-        moved => { if (self.pressed) { self.update-value(); } }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                let offset = self.mouse-x - root.thumb-size / 2 - root.travel * (root.rtl ? 1 - root.level : root.level);
+                self.grab-offset = abs(offset) < root.thumb-size / 2 ? offset : 0px;
+                // A manual adjustment takes over from Auto, even at the current level.
+                self.update-value(true);
+            } else if (e.kind == PointerEventKind.up) {
+                self.update-value(false);
+            }
+        }
+        moved => { if (self.pressed) { self.update-value(false); } }
     }
 }
 

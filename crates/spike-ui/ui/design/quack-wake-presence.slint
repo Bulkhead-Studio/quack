@@ -8,9 +8,9 @@ import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
-import { QuackSegmentedBar, QuackToggleSwitch } from "quack-components.slint";
+import { QuackToggleSwitch } from "quack-components.slint";
 import { AppHeader } from "quack-libraries.slint";
-import { QuackBentoCard } from "quack-primitives.slint";
+import { QuackBentoCard, QuackSegmentedTrack } from "quack-primitives.slint";
 
 // A single strip of solid bars. The host supplies normalized audio samples.
 export component QuackLiveWave inherits Rectangle {
@@ -70,180 +70,61 @@ export struct WakePresetRow {
     phrase: string,
 }
 
-component WakeWordCard inherits Rectangle {
-    in property <WakeWordRow> item;
-    in property <bool> still: Feedback.reduced-motion;
-    callback toggled(string, bool);
-    callback add-voice(string);
-    callback deleted(string);
-
-    property <bool> asking-delete: false;
-
-    height: 136px;
-    border-radius: 16px;
-    background: card-touch.pressed ? Theme.raised-bg : Theme.panel;
-    border-width: 0px;
-
-    card-touch := TouchArea {
-        clicked => {
-            root.asking-delete = false;
-            Feedback.tap();
-            root.toggled(root.item.id, !root.item.active);
-        }
-    }
-
-    Text {
-        x: 20px;
-        y: 16px;
-        width: parent.width - 112px;
-        text: root.item.phrase;
-        font-size: 20px;
-        font-weight: 500;
-        color: Theme.ink-white;
-        overflow: elide;
-    }
-
-    Text {
-        x: 20px;
-        y: 44px;
-        width: parent.width - 112px;
-        text: root.item.subtitle;
-        font-size: 14px;
-        color: root.item.active ? Theme.panel-accent : Theme.idle-ink;
-        overflow: elide;
-    }
-
-    QuackToggleSwitch {
-        x: parent.width - 20px - 56px;
-        y: 22px;
-        checked: root.item.active;
-        still: root.still;
-        toggled(on) => {
-            root.asking-delete = false;
-            root.toggled(root.item.id, on);
-        }
-    }
-
-    if root.item.user-recorded || !root.item.read-only: HorizontalLayout {
-        x: 20px;
-        y: 78px;
-        height: 44px;
-        spacing: 10px;
-        alignment: start;
-
-        if root.item.user-recorded && root.item.can-add-voice: Rectangle {
-            width: add-voice-txt.preferred-width + 28px;
-            height: 44px;
-            border-radius: Grid.track-radius;
-            background: add-voice-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-            border-width: 0px;
-
-            add-voice-txt := Text {
-                width: parent.width;
-                height: parent.height;
-                text: "+ Voice";
-                font-size: 16px;
-                font-weight: 500;
-                color: Theme.ink-white;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            add-voice-touch := TouchArea {
-                clicked => {
-                    root.asking-delete = false;
-                    Feedback.tap();
-                    root.add-voice(root.item.id);
-                }
-            }
-        }
-
-        if !root.item.read-only: Rectangle {
-            width: del-txt.preferred-width + 28px;
-            height: 44px;
-            border-radius: Grid.track-radius;
-            background: root.asking-delete
-                ? (del-touch.pressed ? Theme.danger.darker(0.12) : Theme.danger)
-                : (del-touch.pressed ? Theme.danger.with-alpha(0.28) : Theme.heat-tint);
-            border-width: 0px;
-
-            del-txt := Text {
-                width: parent.width;
-                height: parent.height;
-                text: root.asking-delete ? "Delete?" : "Delete";
-                font-size: 16px;
-                font-weight: root.asking-delete ? 600 : 500;
-                color: root.asking-delete ? Theme.butter-ink : Theme.danger;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            del-touch := TouchArea {
-                clicked => {
-                    Feedback.tap();
-                    if (root.asking-delete) {
-                        root.asking-delete = false;
-                        root.deleted(root.item.id);
-                    } else {
-                        root.asking-delete = true;
-                    }
-                }
-            }
-        }
-    }
-}
-
-component VoiceFeedbackToggle inherits Rectangle {
+// Shared touch target for switch rows. A trailing menu, when present, is a separate target.
+component SettingsToggle inherits Rectangle {
     in property <string> label;
+    in property <string> name: root.label;
     in property <string> hint;
     in property <bool> checked;
+    in property <bool> enabled: true;
     in property <bool> rtl;
     in property <bool> still;
+    in property <bool> has-menu;
     callback toggled(bool);
+    callback manage();
 
-    height: 72px;
-    border-radius: 12px;
-    background: row-touch.pressed ? Theme.raised-bg : transparent;
+    border-radius: 19px;
+    background: row-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+    opacity: root.enabled ? 1.0 : 0.45;
     accessible-role: checkbox;
-    accessible-label: root.label;
+    accessible-label: root.name;
     accessible-description: root.hint;
     accessible-checked: root.checked;
-    accessible-action-default => { root.toggled(!root.checked); }
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.toggled(!root.checked); } }
 
     VerticalLayout {
-        x: root.rtl ? 92px : 20px;
-        width: parent.width - 112px;
-        height: parent.height;
-        spacing: 4px;
-        alignment: center;
-
+        x: root.rtl ? (root.has-menu ? 216px : 132px) : 24px;
+        width: parent.width - (root.has-menu ? 240px : 156px);
+        height: parent.height; spacing: 4px; alignment: center;
         Text {
-            text: root.label;
-            font-size: 20px;
-            font-weight: 600;
-            color: Theme.ink-white;
-            horizontal-alignment: root.rtl ? right : left;
-            overflow: elide;
+            text: root.label; font-size: 29px; font-weight: 700; color: Theme.ink-white;
+            horizontal-alignment: root.rtl ? right : left; overflow: elide;
         }
-        Text {
-            text: root.hint;
-            font-size: 14px;
-            font-weight: 500;
-            color: root.checked ? Theme.panel-accent : Theme.idle-ink;
-            horizontal-alignment: root.rtl ? right : left;
-            overflow: elide;
+        if root.hint != "": Text {
+            text: root.hint; font-size: 20px; color: Theme.idle-ink;
+            horizontal-alignment: root.rtl ? right : left; overflow: elide;
         }
     }
-
     row-touch := TouchArea {
-        clicked => {
-            Feedback.tap();
-            root.toggled(!root.checked);
+        enabled: root.enabled;
+        clicked => { Feedback.tap(); root.toggled(!root.checked); }
+    }
+    if root.has-menu: QuackBentoCard {
+        x: root.rtl ? 134px : parent.width - 200px; y: (parent.height - self.height) / 2;
+        width: 66px; height: 66px; radius: 17px; still: root.still;
+        role: "dark"; background: Theme.track-bg; bordered: false;
+        interactive: root.enabled; accessible-name: root.label + " …";
+        clicked => { root.manage(); }
+        for i in 3: Rectangle {
+            x: 15px + 14px * i; y: 29px; width: 8px; height: 8px;
+            border-radius: 4px; background: Theme.ink-white;
         }
     }
     QuackToggleSwitch {
-        x: root.rtl ? 20px : parent.width - self.width - 20px;
-        y: (parent.height - self.height) / 2;
-        checked: root.checked;
-        still: root.still;
+        x: root.rtl ? 40px : parent.width - self.width - 40px;
+        y: (parent.height - self.height) / 2; transform-scale: 1.45;
+        checked: root.checked; enabled: root.enabled; still: root.still;
         toggled(on) => { root.toggled(on); }
     }
 }
@@ -272,19 +153,23 @@ export component QuackWakeWordsPage inherits Rectangle {
     callback talk-clicked();
     callback apps-clicked();
 
-    property <int> cols: root.width >= 900px ? 2 : 1;
+    private property <bool> stacked: root.width < root.height;
+    private property <string> editing;
+    changed wake-options => { root.editing = ""; }
+    pure function tr3(en: string, he: string, ru: string) -> string {
+        return root.is-rtl ? he : root.ui-lang == "ru" ? ru : en;
+    }
     property <bool> is-rtl: root.ui-lang == "he";
-    property <length> pad-x: root.width >= 900px ? 48px : 32px;
+    property <length> pad-x: root.wake-options ? 36px : root.stacked ? 32px : 48px;
     property <length> content-w: root.width - root.pad-x * 2;
-    property <length> bottom-dock-h: root.height - voice-feedback.y + 16px;
     in-out property <bool> wake-options: false;
     out property <length> record-button-x: root.is-rtl ? 104px : root.width - 104px - record-button.width;
     private property <string> lbl-wake-settings: root.is-rtl ? "הגדרות הפעלה" : root.ui-lang == "ru" ? "Настройки активации" : "Wake settings";
     private property <string> lbl-record: root.is-rtl ? "הקלטה" : root.ui-lang == "ru" ? "Записать" : "Record";
-    private property <length> list-y: root.toast != "" ? 140px : 104px;
+    private property <length> list-y: root.toast != "" ? 140px : root.wake-options ? 120px : 104px;
 
     property <string> lbl-sensitivity: root.ui-lang == "he" ? "רגישות"
-        : root.ui-lang == "ru" ? "ЧУВСТВИТЕЛЬНОСТЬ" : "SENSITIVITY";
+        : root.ui-lang == "ru" ? "Чувствительность" : "Sensitivity";
     property <string> lbl-less: root.ui-lang == "he" ? "פחות"
         : root.ui-lang == "ru" ? "Ниже" : "Less";
     property <string> lbl-normal: root.ui-lang == "he" ? "רגיל"
@@ -373,173 +258,187 @@ export component QuackWakeWordsPage inherits Rectangle {
         }
     }
 
-    // Keep everyday switches separate from enrollment and destructive controls.
+    // Keep the everyday list free of editing and deletion controls.
     if !root.wake-options && root.items.length > 0: phrases := Flickable {
         x: root.pad-x; y: root.list-y; width: root.content-w;
-        height: root.height - self.y - 126px;
-        property <length> item-h: max(96px, self.height / 4);
+        height: root.height - self.y - 142px;
+        property <length> item-h: max(100px, self.height / 4);
         content-height: max(self.height, self.item-h * root.items.length);
-        for row[i] in root.items: Rectangle {
-            x: 0px; y: i * phrases.item-h; height: phrases.item-h; width: phrases.width;
-            background: toggle.pressed ? Theme.panel : transparent;
-            accessible-role: checkbox; accessible-label: row.phrase;
-            accessible-description: row.subtitle; accessible-checked: row.active;
-            accessible-action-default => { root.wake-toggled(row.id, !row.active); }
-            if i > 0: Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.rule-top; }
-            Text {
-                x: root.is-rtl ? 110px : 22px; width: parent.width - 132px; height: parent.height;
-                text: row.phrase; font-size: 32px; font-weight: 700; color: Theme.ink-white;
-                vertical-alignment: center; horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
-            }
-            toggle := TouchArea {
-                clicked => { Feedback.tap(); root.wake-toggled(row.id, !row.active); }
-            }
-            QuackToggleSwitch {
-                x: root.is-rtl ? 24px : parent.width - self.width - 24px;
-                y: (parent.height - self.height) / 2; transform-scale: 1.35;
-                checked: row.active; still: root.still;
-                toggled(on) => { root.wake-toggled(row.id, on); }
-            }
+        for row[i] in root.items: SettingsToggle {
+            x: 0px; y: i * phrases.item-h; height: phrases.item-h - 13px; width: phrases.width;
+            label: row.phrase; hint: row.subtitle; checked: row.active;
+            still: root.still; rtl: root.is-rtl;
+            toggled(on) => { root.wake-toggled(row.id, on); }
         }
     }
     if !root.wake-options: QuackBentoCard {
-        x: root.pad-x; y: parent.height - 112px; width: root.content-w; height: 84px;
-        role: "panel"; bordered: false; background: self.pressed ? Theme.panel : transparent;
+        x: root.pad-x; y: parent.height - 142px; width: root.content-w; height: 106px;
+        role: "sky"; bordered: false; radius: 20px;
         still: root.still; interactive: true; accessible-name: root.lbl-wake-settings;
         clicked => { root.wake-options = true; }
         Icon {
-            x: root.is-rtl ? parent.width - self.width - 14px : 14px; y: 26px;
-            width: 32px; height: 32px; source: QuackIcons.sliders; color: Theme.ink-white;
+            x: root.is-rtl ? parent.width - self.width - 24px : 24px; y: 35px;
+            width: 36px; height: 36px; source: QuackIcons.sliders; color: Theme.sky-ink;
         }
         Text {
-            x: root.is-rtl ? 0px : 60px; width: parent.width - 60px; height: parent.height;
-            text: root.lbl-wake-settings; font-size: 26px; font-weight: 700; color: Theme.ink-white;
+            x: root.is-rtl ? 0px : 80px; width: parent.width - 80px; height: parent.height;
+            text: root.lbl-wake-settings; font-size: 28px; font-weight: 700; color: Theme.sky-ink;
             horizontal-alignment: root.is-rtl ? right : left; vertical-alignment: center;
         }
         Text {
-            x: 22px; width: parent.width - 44px; height: parent.height;
+            x: 24px; width: parent.width - 48px; height: parent.height;
             text: root.is-rtl ? root.active-count + " מתוך " + root.max-active + " פעילות"
                 : root.ui-lang == "ru" ? "Активно " + root.active-count + " из " + root.max-active
                 : root.active-count + " of " + root.max-active + " active";
-            font-size: 22px; font-weight: 500; color: Theme.idle-ink;
+            font-size: 22px; font-weight: 500; color: Theme.sky-ink;
             horizontal-alignment: root.is-rtl ? left : right; vertical-alignment: center;
         }
     }
-
-    if root.wake-options && root.items.length > 0: wake-flick := Flickable {
-        x: root.pad-x;
-        y: root.list-y;
-        width: root.content-w;
-        height: (parent.height - root.bottom-dock-h) - self.y;
-        property <length> card-w: (self.width - (root.cols - 1) * 20px) / root.cols;
-        content-height: max(self.height, ceil(root.items.length / root.cols) * 152px - 16px);
-
-        for row[i] in root.items: WakeWordCard {
-            x: mod(i, root.cols) * (wake-flick.card-w + 20px);
-            y: floor(i / root.cols) * 152px;
-            width: wake-flick.card-w;
-            item: row;
-            still: root.still;
-            toggled(id, on) => { root.wake-toggled(id, on); }
-            add-voice(id) => { root.add-voice-clicked(id); }
-            deleted(id) => { root.delete-clicked(id); }
+    if root.wake-options: options := Rectangle {
+        x: root.pad-x; y: root.list-y; width: root.content-w; height: parent.height - self.y - 36px;
+        property <length> column-w: root.stacked ? self.width : (self.width - 48px) / 2;
+        property <length> words-h: root.stacked ? self.height * 0.49 : self.height;
+        property <length> row-h: min(128px, (self.words-h - 170px) / 4);
+        words := Rectangle {
+            x: root.is-rtl ? parent.width - self.width : 0px; y: 0px;
+            width: options.column-w; height: options.words-h;
+            Text {
+                y: 0px; width: parent.width; height: 52px;
+                text: root.tr3("Wake words", "מילות הפעלה", "Слова пробуждения");
+                font-size: 34px; font-weight: 700; color: Theme.panel-accent;
+                horizontal-alignment: root.is-rtl ? right : left; vertical-alignment: center;
+            }
+            words-list := Flickable {
+                y: 72px; height: parent.height - 170px; width: parent.width;
+                content-height: max(self.height, root.items.length * options.row-h);
+                if root.items.length == 0: Text {
+                    width: words-list.width; height: words-list.height;
+                    text: root.tr3("No wake words set up", "אין מילות הפעלה", "Нет слов пробуждения");
+                    color: Theme.idle-ink; font-size: 26px;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+                for row[i] in root.items: SettingsToggle {
+                    y: i * options.row-h; width: words-list.width; height: options.row-h - 12px;
+                    label: row.phrase; hint: row.subtitle; checked: row.active;
+                    still: root.still; rtl: root.is-rtl;
+                    toggled(on) => { root.wake-toggled(row.id, on); }
+                    has-menu: (row.user-recorded && row.can-add-voice) || !row.read-only;
+                    manage => { root.editing = row.id; }
+                }
+            }
+            QuackBentoCard {
+                y: parent.height - self.height; width: parent.width; height: 90px;
+                role: "sky"; background: Theme.panel-accent.with-alpha(0.14);
+                radius: 20px; still: root.still; interactive: true; accessible-name: root.lbl-record;
+                clicked => { root.record-new-clicked(); }
+                Text {
+                    text: "+   " + root.tr3("Add wake word", "הוספת מילת הפעלה", "Добавить фразу");
+                    font-size: 29px; font-weight: 700; color: Theme.panel-accent;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+        }
+        feedback := Rectangle {
+            x: root.is-rtl ? 0px : parent.width - self.width; y: root.stacked ? options.words-h + 32px : 0px;
+            width: options.column-w; height: parent.height - self.y;
+            property <length> step: min(115px, (self.height - 244px) / 3);
+            Text {
+                y: 0px; width: parent.width; height: 52px;
+                text: root.tr3("Voice feedback", "צלילי משוב", "Звуковые сигналы");
+                font-size: 34px; font-weight: 700;
+                color: Theme.palette == "alabaster" || Theme.is-night ? Theme.ink-white : Theme.butter;
+                horizontal-alignment: root.is-rtl ? right : left; vertical-alignment: center;
+            }
+            SettingsToggle {
+                y: 72px; width: parent.width; height: feedback.step - 12px;
+                rtl: root.is-rtl; still: root.still;
+                label: root.tr3("Wake sound", "צליל התעוררות", "Звук пробуждения");
+                hint: root.tr3("When Quack hears the wake word", "כשקוואק שומע את מילת ההפעלה", "Когда Квак слышит своё имя");
+                checked: root.wake-chime;
+                toggled(on) => { root.wake-chime-toggled(on); }
+            }
+            SettingsToggle {
+                y: 72px + feedback.step; width: parent.width; height: feedback.step - 12px;
+                rtl: root.is-rtl; still: root.still;
+                label: root.tr3("Thinking sound", "צליל חשיבה", "Звук ожидания");
+                hint: root.tr3("When a reply takes a moment", "כשהתשובה מתעכבת", "Если ответ задерживается");
+                checked: root.thinking-chime;
+                toggled(on) => { root.thinking-chime-toggled(on); }
+            }
+            SettingsToggle {
+                y: 72px + 2 * feedback.step; width: parent.width; height: feedback.step - 12px;
+                rtl: root.is-rtl; still: root.still;
+                label: root.tr3("Conversation ended", "סיום שיחה", "Конец разговора");
+                hint: root.tr3("When follow-up listening ends", "בתום ההמתנה לשאלת המשך", "Когда Квак перестаёт слушать");
+                checked: root.conversation-end-chime;
+                toggled(on) => { root.conversation-end-chime-toggled(on); }
+            }
+            Text {
+                y: 94px + 3 * feedback.step; width: parent.width; height: 46px;
+                text: root.lbl-sensitivity; font-size: 30px; font-weight: 700; color: Theme.ink-white;
+                horizontal-alignment: root.is-rtl ? right : left; vertical-alignment: center;
+            }
+            QuackSegmentedTrack {
+                y: 152px + 3 * feedback.step; width: parent.width;
+                key-height: 72px; font-size: 26px; still: root.still;
+                options: [
+                    { id: "less", label: root.lbl-less }, { id: "normal", label: root.lbl-normal },
+                    { id: "more", label: root.lbl-more }
+                ];
+                selected-id: root.sensitivity;
+                selected(id) => { root.sensitivity-changed(id); }
+            }
         }
     }
-
-    voice-feedback := Rectangle {
-        visible: root.wake-options;
-        x: root.pad-x;
-        y: sensitivity-card.y - self.height - 16px;
-        width: root.content-w;
-        height: 36px + wake-sound.height * (self.stacked ? 3 : 1);
-        border-radius: 16px;
-        background: Theme.panel;
-        property <bool> stacked: root.cols == 1;
-        property <length> item-w: self.width / (self.stacked ? 1 : 3);
-
-        Text {
-            x: 20px;
-            y: 12px;
-            width: parent.width - 40px;
-            text: root.is-rtl ? "צלילי משוב" : root.ui-lang == "ru" ? "ЗВУКОВЫЕ СИГНАЛЫ" : "VOICE FEEDBACK";
-            font-size: 13px;
-            font-weight: 600;
-            letter-spacing: 1.2px;
-            color: Theme.idle-ink;
-            horizontal-alignment: root.is-rtl ? right : left;
-        }
-
-        wake-sound := VoiceFeedbackToggle {
-            x: root.is-rtl ? parent.width - self.width : 0px;
-            y: 32px;
-            width: parent.item-w;
-            rtl: root.is-rtl;
-            still: root.still;
-            label: root.is-rtl ? "צליל התעוררות" : root.ui-lang == "ru" ? "Звук пробуждения" : "Wake sound";
-            hint: root.is-rtl ? "כשקוואק שומע את מילת ההפעלה"
-                : root.ui-lang == "ru" ? "Когда Квак слышит своё имя" : "When Quack hears the wake word";
-            checked: root.wake-chime;
-            toggled(on) => { root.wake-chime-toggled(on); }
-        }
-        thinking-sound := VoiceFeedbackToggle {
-            x: parent.stacked ? 0px : parent.item-w;
-            y: wake-sound.y + (parent.stacked ? self.height : 0px);
-            width: parent.item-w;
-            rtl: root.is-rtl;
-            still: root.still;
-            label: root.is-rtl ? "צליל חשיבה" : root.ui-lang == "ru" ? "Звук ожидания" : "Thinking sound";
-            hint: root.is-rtl ? "כשהתשובה מתעכבת"
-                : root.ui-lang == "ru" ? "Если ответ задерживается" : "When a reply takes a moment";
-            checked: root.thinking-chime;
-            toggled(on) => { root.thinking-chime-toggled(on); }
-        }
-        VoiceFeedbackToggle {
-            x: root.is-rtl ? 0px : parent.width - self.width;
-            y: thinking-sound.y + (parent.stacked ? self.height : 0px);
-            width: parent.item-w;
-            rtl: root.is-rtl;
-            still: root.still;
-            label: root.is-rtl ? "סיום שיחה" : root.ui-lang == "ru" ? "Конец разговора" : "Conversation ended";
-            hint: root.is-rtl ? "בתום ההמתנה לשאלת המשך"
-                : root.ui-lang == "ru" ? "Когда Квак перестаёт слушать" : "When follow-up listening ends";
-            checked: root.conversation-end-chime;
-            toggled(on) => { root.conversation-end-chime-toggled(on); }
-        }
-    }
-
-    sensitivity-card := Rectangle {
-        visible: root.wake-options;
-        width: root.content-w;
-        height: 92px;
-        x: root.pad-x;
-        y: root.items.length == 0 ? root.list-y + voice-feedback.height + 16px : parent.height - 116px;
-        border-radius: 16px;
-        background: Theme.panel;
-        border-width: 0px;
-
-        Text {
-            x: 20px;
-            y: 12px;
-            width: parent.width - 40px;
-            text: root.lbl-sensitivity;
-            font-size: 13px;
-            font-weight: 600;
-            letter-spacing: 1.2px;
-            color: Theme.idle-ink;
-            horizontal-alignment: root.is-rtl ? right : left;
-        }
-        QuackSegmentedBar {
-            x: 20px;
-            y: 38px;
-            width: parent.width - 40px;
-            height: 44px;
-            opt0: root.lbl-less;
-            opt1: root.lbl-normal;
-            opt2: root.lbl-more;
-            still: root.still;
-            selected: root.sensitivity == "less" ? 0 : root.sensitivity == "more" ? 2 : 1;
-            picked(i) => {
-                root.sensitivity-changed(i == 0 ? "less" : i == 2 ? "more" : "normal");
+    // Key the manager by phrase ID. A refresh cannot redirect deletion to a different phrase.
+    if root.wake-options && root.editing != "": Rectangle {
+        for row in root.items: Rectangle {
+            if row.id == root.editing: Rectangle {
+                background: #00000099;
+                TouchArea { clicked => { root.editing = ""; } }
+                manager := Rectangle {
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    width: 640px; height: 348px; background: Theme.screen-bg;
+                    border-radius: 24px; border-color: Theme.rule-top; border-width: 1px;
+                    property <bool> can-add: row.user-recorded && row.can-add-voice;
+                    property <bool> confirming: false;
+                    TouchArea { }
+                    Text {
+                        x: root.is-rtl ? 108px : 35px; y: 18px; width: parent.width - 143px; height: 80px;
+                        text: row.phrase; font-size: 36px; font-weight: 700; color: Theme.ink-white;
+                        vertical-alignment: center; horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
+                    }
+                    QuackBentoCard {
+                        x: root.is-rtl ? 24px : parent.width - 100px; y: 20px; width: 76px; height: 76px;
+                        role: "raised"; radius: 20px; bordered: false; interactive: true; still: root.still;
+                        accessible-name: root.tr3("Close", "סגירה", "Закрыть"); clicked => { root.editing = ""; }
+                        Text { text: "×"; font-size: 39px; color: Theme.ink-white; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    if manager.can-add: QuackBentoCard {
+                        x: 28px; y: 124px; width: parent.width - 56px; height: 88px;
+                        role: "sky"; radius: 19px; interactive: true; still: root.still;
+                        accessible-name: root.tr3("Add a voice", "הוספת קול", "Добавить голос");
+                        clicked => { root.editing = ""; root.add-voice-clicked(row.id); }
+                        Text {
+                            text: parent.accessible-name; font-size: 31px; font-weight: 700; color: Theme.sky-ink;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+                    if !row.read-only: QuackBentoCard {
+                        x: 28px; y: manager.can-add ? 228px : 150px; width: parent.width - 56px; height: 88px;
+                        role: "raised"; radius: 19px; interactive: true; still: root.still;
+                        accessible-name: manager.confirming ? root.tr3("Delete?", "למחוק?", "Удалить?")
+                            : root.tr3("Delete wake word", "מחיקת מילת הפעלה", "Удалить фразу");
+                        clicked => {
+                            if (manager.confirming) { root.editing = ""; root.delete-clicked(row.id); }
+                            else { manager.confirming = true; }
+                        }
+                        Text {
+                            text: parent.accessible-name; font-size: 27px; font-weight: 700; color: Theme.danger;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1095,437 +994,98 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
     in property <bool> interactive: true;
     property <float> card-alpha: clamp(self.amt / 0.75, 0.0, 1.0);
 
-    background: transparent;
-
-    // Separate dim scrim sibling so the modal card never inherits parent opacity.
-    Rectangle {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: parent.height;
-        background: #000000;
-        opacity: 0.78 * root.scrim-amt;
+    in property <string> ui-lang: "en";
+    private property <bool> rtl: root.ui-lang == "he";
+    pure function tr3(en: string, he: string, ru: string) -> string {
+        return root.rtl ? he : root.ui-lang == "ru" ? ru : en;
     }
 
-    TouchArea {
-        enabled: root.amt >= 0.85;
-        accessible-role: button;
-        accessible-label: "Close Presence Setup";
-        clicked => {
-            Feedback.tap();
-            root.close-requested();
-        }
-    }
-
+    // Keep the modal barrier while presenting the controls on the entire display.
+    TouchArea {}
     Rectangle {
-        width: min(760px, parent.width - 48px);
-        height: root.portrait ? 690px : 636px;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2 + round((1.0 - root.amt) * 18px / 1px) * 1px;
-        transform-scale: 0.97 + 0.03 * root.amt;
-        opacity: root.card-alpha;
-        background: Theme.panel;
-        border-radius: Grid.card-radius;
-        border-width: 1px;
-        border-color: Theme.rule-top;
-
-        // Swallow taps inside the modal card so they do not hit the backdrop scrim.
-        TouchArea {}
-
-        // Header (y: 22px)
-        Text {
-            x: 28px;
-            y: 22px;
-            text: "AUTO PRESENCE";
-            font-size: 13px;
-            font-weight: 600;
-            letter-spacing: 1.2px;
-            color: Theme.idle-ink;
+        y: (1 - root.amt) * 18px; width: parent.width; height: parent.height;
+        opacity: root.card-alpha; background: Theme.screen-bg;
+        AppHeader {
+            height: 84px; title: root.tr3("Presence", "נוכחות", "Присутствие");
+            rtl: root.rtl; back => { root.close-requested(); }
         }
         Text {
-            x: 28px;
-            y: 42px;
-            width: parent.width - 310px;
-            text: "Presence & Auto-Wake";
-            font-size: 26px;
-            font-weight: 600;
-            color: Theme.ink-white;
-            overflow: elide;
+            x: root.rtl ? 212px : parent.width - self.width - 212px; y: 0px; width: 192px; height: 78px;
+            text: root.zone-label; font-size: 22px; color: Theme.idle-ink;
+            vertical-alignment: center; horizontal-alignment: root.rtl ? left : right; overflow: elide;
         }
-
-        Rectangle {
-            x: parent.width - 24px - 96px - 12px - self.width;
-            y: 28px;
-            width: clamp(zone-badge-txt.preferred-width + 24px, 68px, 160px);
-            height: 36px;
-            border-radius: Grid.track-radius;
-            background: Theme.raised-bg;
-            border-width: 0px;
-
-            zone-badge-txt := Text {
-                width: parent.width - 16px;
-                height: parent.height;
-                x: 8px;
-                text: root.zone-label;
-                font-size: 14px;
-                font-weight: 500;
-                color: Theme.idle-ink;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                overflow: elide;
+        QuackBentoCard {
+            x: root.rtl ? 36px : parent.width - 176px; y: 10px; width: 140px; height: 64px;
+            role: "butter"; radius: 16px; interactive: root.interactive; still: root.still;
+            accessible-name: root.tr3("Done", "סיום", "Готово"); clicked => { root.close-requested(); }
+            Text {
+                text: parent.accessible-name; font-size: 26px; font-weight: 700; color: Theme.butter-ink;
+                horizontal-alignment: center; vertical-alignment: center;
             }
         }
-
-        Rectangle {
-            x: parent.width - 24px - 96px;
-            y: 24px;
-            width: 96px;
-            height: 44px;
-            border-radius: Grid.track-radius;
-            transform-scale: presence-done-touch.pressed ? 0.96 : 1.0;
-            background: presence-done-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
-            border-width: 0px;
-
-            animate transform-scale {
-                duration: (root.still || Theme.is-night) ? 0ms : 140ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        rows := Rectangle {
+            x: root.portrait ? 36px : 104px; y: root.portrait ? 126px : 104px;
+            width: parent.width - 2 * self.x; height: parent.height - self.y - 72px;
+            property <length> delay-height: root.dark-sleep ? (root.portrait ? 146px : 95px) : 0px;
+            property <length> step: (self.height - self.delay-height) / 5;
+            SettingsToggle {
+                y: 0px; width: parent.width; height: rows.step - 12px;
+                rtl: root.rtl; still: root.still; checked: root.auto-wake;
+                label: root.tr3("Auto wake", "התעוררות אוטומטית", "Автопробуждение");
+                name: root.ui-lang == "en" ? "Auto-Wake & Wave" : self.label;
+                hint: root.tr3("Wake on approach or a wave", "בהתקרבות או בנפנוף", "При приближении или взмахе руки");
+                toggled(on) => { root.auto-wake = on; root.auto-wake-changed(on); }
             }
-
-            Text {
-                width: parent.width;
-                height: parent.height;
-                text: "Done";
-                font-size: 18px;
-                font-weight: 600;
-                color: Theme.butter-ink;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            SettingsToggle {
+                y: rows.step; width: parent.width; height: rows.step - 12px;
+                rtl: root.rtl; still: root.still; checked: root.wave-gestures;
+                label: root.tr3("Wave to snooze", "נפנוף לנודניק", "Отложить взмахом руки");
+                name: root.ui-lang == "en" ? "Touchless Wave Gestures" : self.label;
+                hint: root.tr3("For ringing timers and alarms", "לטיימרים ולשעונים מעוררים", "Для таймеров и будильников");
+                toggled(on) => { root.wave-gestures = on; root.wave-gestures-changed(on); }
             }
-
-            presence-done-touch := TouchArea {
-                accessible-role: button;
-                accessible-label: "Done";
-                clicked => {
-                    Feedback.tap();
-                    root.close-requested();
+            SettingsToggle {
+                y: 2 * rows.step; width: parent.width; height: rows.step - 12px;
+                rtl: root.rtl; still: root.still; checked: root.dark-sleep;
+                label: root.tr3("Sleep when dark or empty", "שינה כשהחדר חשוך או ריק", "Сон в темноте или без людей");
+                name: root.ui-lang == "en" ? "Sleep When Dark or Empty" : self.label;
+                hint: root.tr3("Turn off the backlight", "כיבוי תאורת המסך", "Выключить подсветку");
+                toggled(on) => { root.dark-sleep = on; root.dark-sleep-changed(on); }
+            }
+            for delay[i] in [60, 120, 300, 900]: delay-key := QuackBentoCard {
+                visible: root.dark-sleep;
+                x: (root.rtl ? 3 - i : i) * (self.width + 12px); y: 3 * rows.step + (root.portrait ? 15px : 1px);
+                width: (parent.width - 36px) / 4; height: root.portrait ? 101px : 76px;
+                role: root.empty-sleep-secs == delay ? "butter" : "raised";
+                still: root.still; radius: 16px; bordered: false; interactive: root.dark-sleep;
+                accessible-name: root.tr3("Empty sleep " + delay / 60 + "m", delay / 60 + " דקות", delay / 60 + " мин");
+                clicked => { root.empty-sleep-secs = delay; root.empty-sleep-secs-changed(delay); }
+                Text {
+                    text: delay / 60 + root.tr3(" min", " דק׳", " мин"); font-size: 26px; font-weight: 700;
+                    color: delay-key.surface-ink; horizontal-alignment: center; vertical-alignment: center;
                 }
+            }
+            SettingsToggle {
+                y: 3 * rows.step + rows.delay-height; width: parent.width; height: rows.step - 12px;
+                rtl: root.rtl; still: root.still; checked: root.ultrasonic;
+                label: root.tr3("Ultrasonic approach", "חיישן קרבה על־קולי", "Ультразвуковой датчик");
+                name: root.ui-lang == "en" ? "Ultrasonic Approach" : self.label;
+                hint: root.tr3("Beta · 18.5–21.5 kHz pulses · Off during sleep", "בטא · פעימות בתדר 18.5–21.5 קה״ץ · כבוי בשינה", "Бета · 18,5–21,5 кГц · Выкл. во сне");
+                toggled(on) => { root.ultrasonic = on; root.ultrasonic-changed(on); }
+            }
+            SettingsToggle {
+                y: 4 * rows.step + rows.delay-height; width: parent.width; height: rows.step - 12px;
+                rtl: root.rtl; still: root.still; checked: root.ultrasonic-pet-pause; enabled: root.ultrasonic;
+                label: root.tr3("Pause around pets", "השהיה ליד חיות מחמד", "Пауза рядом с питомцами");
+                name: root.ui-lang == "en" ? "Pause Around Pets" : self.label;
+                hint: root.tr3("When only pets are home", "כשרק חיות המחמד בבית", "Когда дома только питомцы");
+                toggled(on) => { root.ultrasonic-pet-pause = on; root.ultrasonic-pet-pause-changed(on); }
             }
         }
-
-        // Row 1 (y: 96px, height: 82px): Auto-Wake & Wave
-        Rectangle {
-            x: 24px;
-            y: 96px;
-            width: parent.width - 48px;
-            height: 82px;
-            border-radius: 14px;
-            background: auto-wake-row-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-            border-width: 0px;
-
-            auto-wake-row-touch := TouchArea {
-                accessible-role: button;
-                accessible-label: "Auto-Wake & Wave";
-                clicked => {
-                    Feedback.tap();
-                    root.auto-wake = !root.auto-wake;
-                    root.auto-wake-changed(root.auto-wake);
-                }
-            }
-
-            Text {
-                x: 20px;
-                y: 16px;
-                width: parent.width - 116px;
-                text: "Auto-Wake & Wave";
-                font-size: 19px;
-                font-weight: 500;
-                color: Theme.ink-white;
-                overflow: elide;
-            }
-            Text {
-                x: 20px;
-                y: 44px;
-                width: parent.width - 116px;
-                text: "Wake on approach or bezel hand-wave";
-                font-size: 14px;
-                color: Theme.idle-ink;
-                overflow: elide;
-            }
-            QuackToggleSwitch {
-                x: parent.width - 20px - 56px;
-                y: (parent.height - 32px) / 2;
-                checked: root.auto-wake;
-                still: root.still;
-                toggled(en) => {
-                    root.auto-wake = en;
-                    root.auto-wake-changed(en);
-                }
-            }
-        }
-
-        // Row 2 (y: 190px, height: 82px): Touchless Wave Gestures
-        Rectangle {
-            x: 24px;
-            y: 190px;
-            width: parent.width - 48px;
-            height: 82px;
-            border-radius: 14px;
-            background: wave-row-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-            border-width: 0px;
-
-            wave-row-touch := TouchArea {
-                accessible-role: button;
-                accessible-label: "Touchless Wave Gestures";
-                clicked => {
-                    Feedback.tap();
-                    root.wave-gestures = !root.wave-gestures;
-                    root.wave-gestures-changed(root.wave-gestures);
-                }
-            }
-
-            Text {
-                x: 20px;
-                y: 16px;
-                width: parent.width - 116px;
-                text: "Touchless Wave Gestures";
-                font-size: 19px;
-                font-weight: 500;
-                color: Theme.ink-white;
-                overflow: elide;
-            }
-            Text {
-                x: 20px;
-                y: 44px;
-                width: parent.width - 116px;
-                text: "Wave to snooze ringing timers or alarms";
-                font-size: 14px;
-                color: Theme.idle-ink;
-                overflow: elide;
-            }
-            QuackToggleSwitch {
-                x: parent.width - 20px - 56px;
-                y: (parent.height - 32px) / 2;
-                checked: root.wave-gestures;
-                still: root.still;
-                toggled(en) => {
-                    root.wave-gestures = en;
-                    root.wave-gestures-changed(en);
-                }
-            }
-        }
-
-        // Row 3 (y: 284px, height: 122px): Sleep When Dark or Empty + 4 delay chips
-        Rectangle {
-            x: 24px;
-            y: 284px;
-            width: parent.width - 48px;
-            height: 122px;
-            border-radius: 14px;
-            background: dark-sleep-row-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-            border-width: 0px;
-
-            dark-sleep-row-touch := TouchArea {
-                accessible-role: button;
-                accessible-label: "Sleep When Dark or Empty";
-                clicked => {
-                    Feedback.tap();
-                    root.dark-sleep = !root.dark-sleep;
-                    root.dark-sleep-changed(root.dark-sleep);
-                }
-            }
-
-            Text {
-                x: 20px;
-                y: 14px;
-                width: parent.width - 116px;
-                text: "Sleep When Dark or Empty";
-                font-size: 19px;
-                font-weight: 500;
-                color: Theme.ink-white;
-                overflow: elide;
-            }
-            Text {
-                x: 20px;
-                y: 42px;
-                width: parent.width - 116px;
-                text: "Fade backlight off when room is dark/empty";
-                font-size: 14px;
-                color: Theme.idle-ink;
-                overflow: elide;
-            }
-            QuackToggleSwitch {
-                x: parent.width - 20px - 56px;
-                y: 21px;
-                checked: root.dark-sleep;
-                still: root.still;
-                toggled(en) => {
-                    root.dark-sleep = en;
-                    root.dark-sleep-changed(en);
-                }
-            }
-
-            HorizontalLayout {
-                x: 20px;
-                y: 70px;
-                width: parent.width - 40px;
-                height: 44px;
-                spacing: 10px;
-                opacity: root.dark-sleep ? 1.0 : 0.42;
-
-                for chip in [
-                    { secs: 60, label: "1m" },
-                    { secs: 120, label: "2m" },
-                    { secs: 300, label: "5m" },
-                    { secs: 900, label: "15m" },
-                ]: Rectangle {
-                    property <bool> is-selected: root.empty-sleep-secs == chip.secs;
-                    horizontal-stretch: 1;
-                    height: 44px;
-                    border-radius: 12px;
-                    transform-scale: chip-touch.pressed && root.dark-sleep ? 0.95 : 1.0;
-                    background: is-selected ? Theme.butter : (chip-touch.pressed && root.dark-sleep ? Theme.panel-alt : Theme.panel);
-                    border-width: 0px;
-                    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : 110ms; easing: ease-out; }
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: chip.label;
-                        font-size: 16px;
-                        font-weight: is-selected ? 600 : 400;
-                        color: is-selected ? Theme.butter-ink : Theme.idle-ink;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    chip-touch := TouchArea {
-                        enabled: root.dark-sleep;
-                        accessible-role: button;
-                        accessible-label: "Empty sleep " + chip.label;
-                        clicked => {
-                            Feedback.tap();
-                            root.empty-sleep-secs = chip.secs;
-                            root.empty-sleep-secs-changed(chip.secs);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Row 4 (y: 418px, height: 82px): Ultrasonic Approach (Beta)
-        Rectangle {
-            x: 24px;
-            y: 418px;
-            width: parent.width - 48px;
-            height: 82px;
-            border-radius: 14px;
-            background: ultrasonic-row-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-            border-width: 0px;
-
-            ultrasonic-row-touch := TouchArea {
-                accessible-role: button;
-                accessible-label: "Ultrasonic Approach";
-                clicked => {
-                    Feedback.tap();
-                    root.ultrasonic = !root.ultrasonic;
-                    root.ultrasonic-changed(root.ultrasonic);
-                }
-            }
-
-            Text {
-                x: 20px;
-                y: 16px;
-                width: parent.width - 116px;
-                text: "Ultrasonic Approach (Beta)";
-                font-size: 19px;
-                font-weight: 500;
-                color: Theme.ink-white;
-                overflow: elide;
-            }
-            Text {
-                x: 20px;
-                y: 44px;
-                width: parent.width - 116px;
-                text: "Quiet 18.5–21.5 kHz pulses · off in Sleep";
-                font-size: 14px;
-                color: Theme.idle-ink;
-                overflow: elide;
-            }
-            QuackToggleSwitch {
-                x: parent.width - 20px - 56px;
-                y: (parent.height - 32px) / 2;
-                checked: root.ultrasonic;
-                still: root.still;
-                toggled(en) => {
-                    root.ultrasonic = en;
-                    root.ultrasonic-changed(en);
-                }
-            }
-        }
-
-        // Row 5 (y: 512px, height: 74px): Pause Around Pets (dimmed/disabled when Ultrasonic is off)
-        Rectangle {
-            x: 24px;
-            y: 512px;
-            width: parent.width - 48px;
-            height: 74px;
-            border-radius: 14px;
-            opacity: root.ultrasonic ? 1.0 : 0.45;
-            background: pet-pause-row-touch.pressed && root.ultrasonic ? Theme.panel-alt : Theme.raised-bg;
-            border-width: 0px;
-
-            pet-pause-row-touch := TouchArea {
-                enabled: root.ultrasonic;
-                accessible-role: button;
-                accessible-label: "Pause Around Pets";
-                clicked => {
-                    Feedback.tap();
-                    root.ultrasonic-pet-pause = !root.ultrasonic-pet-pause;
-                    root.ultrasonic-pet-pause-changed(root.ultrasonic-pet-pause);
-                }
-            }
-
-            Text {
-                x: 20px;
-                y: 12px;
-                width: parent.width - 116px;
-                text: "Pause Around Pets";
-                font-size: 19px;
-                font-weight: 500;
-                color: Theme.ink-white;
-                overflow: elide;
-            }
-            Text {
-                x: 20px;
-                y: 40px;
-                width: parent.width - 116px;
-                text: "Pause ultrasonic when only pets are home";
-                font-size: 14px;
-                color: Theme.idle-ink;
-                overflow: elide;
-            }
-            QuackToggleSwitch {
-                x: parent.width - 20px - 56px;
-                y: (parent.height - 32px) / 2;
-                checked: root.ultrasonic-pet-pause;
-                enabled: root.ultrasonic;
-                still: root.still;
-                toggled(en) => {
-                    root.ultrasonic-pet-pause = en;
-                    root.ultrasonic-pet-pause-changed(en);
-                }
-            }
-        }
-
-        // Footer (y: 598px)
         Text {
-            x: 28px;
-            y: 598px;
-            width: parent.width - 56px;
-            text: root.sensor-status;
-            font-size: 13px;
-            color: Theme.idle-ink;
-            overflow: elide;
+            x: rows.x; y: parent.height - 66px; width: rows.width; height: 52px;
+            text: root.sensor-status; font-size: 21px; color: Theme.idle-ink; overflow: elide;
+            horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
         }
     }
     TouchArea { enabled: !root.interactive; }
