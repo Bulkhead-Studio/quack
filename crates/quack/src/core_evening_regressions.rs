@@ -638,9 +638,12 @@ fn evening_1_music_silent_ack_blocks_music_bleed_but_lets_real_voice_through() {
         core.handle(CoreEvent::Ui(UiEvent::Stop));
     }
 
-    // Subcase C: immediate Stop or FalseWake (< 4 s) right after music.play succeeds — EVEN WITH
-    // LATE ASR (no InputTranscriptComplete yet!) — MUST emit Confirmed, never RejectedFalseWake.
-    for ui_ev in [UiEvent::Stop, UiEvent::FalseWake] {
+    // Subcase C: music.play finishes before ASR. Stop confirms the wake once.
+    // A late FalseWake tap must leave the wake model unchanged.
+    for (ui_ev, expected) in [
+        (UiEvent::Stop, vec![wakeword::WakeFeedback::Confirmed { phrase_id: "hey_quack".into() }]),
+        (UiEvent::FalseWake, vec![]),
+    ] {
         let (_dir, mut core, core_rx, _ui_rx) = spawn_evening_core(true);
         let session = Arc::new(crate::quack_qa::ScriptedVoice::default());
         session.push(VoiceEvent::SessionReady);
@@ -669,18 +672,10 @@ fn evening_1_music_silent_ack_blocks_music_bleed_but_lets_real_voice_through() {
         }));
 
         core.handle(CoreEvent::Ui(ui_ev.clone()));
-        let feedback = core.d.mic.take_wake_feedback();
-        assert!(
-            feedback
-                .iter()
-                .any(|f| matches!(f, wakeword::WakeFeedback::Confirmed { .. })),
-            "immediate {ui_ev:?} after late-ASR music.play must still emit Confirmed: {feedback:?}"
-        );
-        assert!(
-            feedback
-                .iter()
-                .all(|f| !matches!(f, wakeword::WakeFeedback::RejectedFalseWake { .. })),
-            "immediate {ui_ev:?} after late-ASR music.play must never emit RejectedFalseWake: {feedback:?}"
+        assert_eq!(
+            core.d.mic.take_wake_feedback(),
+            expected,
+            "unexpected feedback for {ui_ev:?} after music.play with late ASR"
         );
     }
 }
