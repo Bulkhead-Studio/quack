@@ -407,6 +407,49 @@ fn canvas_stay_on_renews_on_touch_then_parks_at_45_minutes() {
 }
 
 #[test]
+fn canvas_photo_completion_repaints_without_renewing_the_idle_window() {
+    use slint::Model as _;
+
+    let _guard = APPLIANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = Fixture::new();
+    let packs = f.controller.packs_dir();
+    for id in ["car", "bus", "train", "boat"] {
+        let dir = packs.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(packs.join("airplane/visual.png"), dir.join("visual.png")).unwrap();
+        std::fs::copy(
+            packs.join("airplane/airplane-take-1.wav"),
+            dir.join("audio.wav"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("pack.toml"), "category = \"vehicles\"").unwrap();
+    }
+    let ctx = &f.controller.runtime().ctx;
+    ctx.pack_index.sync_disk_packs(packs, &ctx.sounds).unwrap();
+    f.call("app.open", json!({"app":"play"}));
+    f.call(
+        "canvas.show",
+        json!({"pack_id": BUILTIN_GUESS_SOUND_ID, "category":"vehicles"}),
+    );
+    // Drop the opening sound so the only change is the gallery arriving late.
+    ctx.canvas.take_display_frame();
+    f.poll(0, Phase::Home);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        f.poll(89_999, Phase::Home);
+        let options = f.ui.screen.get_quack_canvas_options();
+        if options.row_count() == 4 && options.iter().all(|item| item.art.size().width > 0) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "quiz photos never arrived");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    f.assert_canvas(true);
+    f.poll(90_000, Phase::Home);
+    f.assert_canvas(false);
+}
+
+#[test]
 fn canvas_expiry_returns_to_playing_music() {
     use quack_agent::music::{ClockConfidence, MusicProviderKind};
 

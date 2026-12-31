@@ -331,6 +331,11 @@ impl GameArt {
         ids.sort_unstable();
         ids.dedup();
         ids.truncate(8);
+        if ids.is_empty() {
+            // The counting fallback has no pictures to decode.
+            self.clear();
+            return vec![Image::default(); slots.len()];
+        }
         if self.ids != ids || self.question.as_deref() != question {
             self.question = question.map(str::to_owned);
             self.images.clear();
@@ -978,9 +983,9 @@ impl CanvasUiState {
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 }
             }
-            if self.game_art.poll() {
-                self.last_stage_fingerprint = None;
-            }
+            // Photo completion needs a repaint, but does not count as player
+            // activity or change the question's idle deadline.
+            let game_art_ready = self.game_art.poll();
             let board = snap.template_kind == Some(TemplateKind::Board);
             // The Rust deck and score are authoritative on both devices
             // and the simulator. Never run another game in an HTML frame.
@@ -1128,7 +1133,7 @@ impl CanvasUiState {
                 controller.return_from_expired_canvas(screen);
                 return;
             }
-            if changed || opened {
+            if changed || opened || game_art_ready {
                 let deck_cards = if matches!(snap.template_kind, Some(TemplateKind::MemoryGrid)) {
                     let Some(cards) = canvas_svc.memory_deck_cards(snap.session_id, snap.round_id)
                     else {
