@@ -24,7 +24,7 @@ use crate::canvas_templates::{
     MAX_CANVAS_HTML_BYTES, MemoryGridPack, MemoryPair, QuizRound, StoryCameo, TemplateKind,
     build_default_story_pack, build_sounds_memory_pack, is_safe_slug, normalize_canvas_lang,
     playable_game_pack, render_mint_error_card_html, render_template_html,
-    sanitize_and_wrap_creative_html, sound_opening, sounds_quiz, validate_audio_cue,
+    sanitize_and_wrap_creative_html, quiz::QuizHistory, validate_audio_cue,
     validate_fast_pack,
 };
 use crate::character::CharacterCatalog;
@@ -33,6 +33,11 @@ use crate::pack_index::{PackIndex, PackLibraryQuery, PackSearchHit};
 use crate::policy::{check_family_safe, sanitize_text};
 use crate::state::{FocusMode, SettingsStore, TimerStore};
 
+#[cfg(test)]
+use crate::canvas_templates::sound_opening;
+pub(crate) mod quiz_request;
+#[cfg(test)]
+mod quiz_tests;
 mod game_stage;
 pub use game_stage::{GameRevealState, QUIZ_REVEAL_BEAT};
 use game_stage::build_memory_deck;
@@ -885,6 +890,13 @@ pub struct CanvasLibraryItem {
     pub builtin: bool,
 }
 
+/// A validated theme and deal size, without any subjects, answers or recordings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuizStats {
+    pub category: String,
+    pub distinct_pictures: usize,
+}
+
 /// Live UI/session snapshot projected directly into `QuackCanvasStage` in Slint & WPE.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanvasSessionSnapshot {
@@ -935,6 +947,8 @@ pub struct CanvasSessionSnapshot {
     pub revealing: Option<GameRevealState>,
     #[serde(default)]
     pub missed_choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiz: Option<QuizStats>,
 }
 
 impl Default for CanvasSessionSnapshot {
@@ -976,6 +990,7 @@ impl Default for CanvasSessionSnapshot {
             hint_shown: false,
             revealing: None,
             missed_choices: Vec::new(),
+            quiz: None,
         }
     }
 }
@@ -1248,6 +1263,7 @@ impl CanvasSessionSnapshot {
             "rtl": self.rtl,
             "template_kind": self.template_kind,
             "pack_id": self.pack_id,
+            "quiz": self.quiz,
             "host_mode": self.payload.as_ref().map(|p| p.host_mode()),
             "cameo_character_id": self.cameo.as_ref().map(|cameo| &cameo.id),
             "pinned": self.pinned,
@@ -1291,7 +1307,7 @@ struct CanvasSessionInner {
     generating: Option<String>,
     snapshot: CanvasSessionSnapshot,
     memory_deck: Vec<MemoryCardSlot>,
-    last_quiz_opening: Option<(String, usize)>,
+    quiz: QuizHistory,
     last_brief: String,
     narration_summary: String,
     /// Queued `(session_id, round_id, command, args)` bridge commands to dispatch to WPE WebKit.
@@ -1300,6 +1316,17 @@ struct CanvasSessionInner {
     clue_preempted_count: u16,
     unsolicited_tts_count: u16,
     last_answer_source: Option<crate::trace::GameAnswerSource>,
+}
+
+impl CanvasSessionInner {
+    fn commit_quiz(&mut self, history: QuizHistory, restart: bool) -> QuizStats {
+        let category = history.category.unwrap_or("mixed");
+        let distinct_pictures = history.distinct_pictures;
+        log::info!(event="canvas_quiz_dealt", category, distinct_pictures, restart;
+            "Guess the Sound deal ready");
+        self.quiz = history;
+        QuizStats { category: category.into(), distinct_pictures }
+    }
 }
 
 /// A game action produces one frame and at most one sound. Mixing a correct
@@ -1313,6 +1340,7 @@ struct GameTurn {
 /// Request options for `CanvasService::show` / `canvas.show`.
 #[derive(Debug, Clone, Default)]
 pub struct CanvasShowRequest {
+    pub category: Option<String>,
     pub pack_id: Option<String>,
     pub brief: Option<String>,
     pub template_kind: Option<TemplateKind>,
@@ -1395,6 +1423,7 @@ impl CanvasService {
                 || s.picture_failure.is_some(),
             picture_failure: s.picture_failure,
             game: is_game,
+            quiz: s.quiz.clone(),
             board: s.template_kind == Some(TemplateKind::Board),
             render: s.render_state.clone(),
             stay_on: s.stay_on,
@@ -1827,7 +1856,7 @@ impl CanvasService {
         lang: &str,
         character_id: Option<&str>,
     ) -> Result<CanvasSessionSnapshot, String> {
-        self.open_activity(pack_id, lang, character_id, false)
+        self.open_activity(pack_id, lang, character_id, None)
     }
 
     fn duck_story(&self, lang: &str) -> FastPackPayload {
@@ -1843,68 +1872,51 @@ impl CanvasService {
         payload
     }
 
+    fn deal_quiz(
+        &self,
+        history: &mut QuizHistory,
+        lang: &str,
+        category: Option<&str>,
+    ) -> Result<FastPackPayload, String> {
+        let hits = self.sounds_index.query_library(&PackLibraryQuery {
+            category: category.filter(|c| *c != "mixed").map(str::to_owned),
+            limit: Some(500),
+            ..Default::default()
+        })?.matches;
+        history.deal(&hits, lang, category)
+    }
+
     fn open_activity(
         &self,
         pack_id: &str,
         lang: &str,
         character_id: Option<&str>,
-        animals_only: bool,
+        category: Option<&str>,
     ) -> Result<CanvasSessionSnapshot, String> {
         self.ensure_not_sleep()?;
         let lang = normalize_canvas_lang(lang);
         let char_id = character_id.filter(|c| is_safe_slug(c, 48)).map(str::to_string);
 
         if matches!(pack_id, BUILTIN_GUESS_SOUND_ID | BUILTIN_SOUND_MEMORY_ID | BUILTIN_DUCK_STORY_ID) {
+            let mut quiz = None;
             let mut payload = if pack_id == BUILTIN_DUCK_STORY_ID {
                 self.duck_story(lang)
+            } else if pack_id == BUILTIN_GUESS_SOUND_ID {
+                let mut history = self.inner.lock().unwrap().quiz.clone();
+                let payload = self.deal_quiz(&mut history, lang, category)?;
+                quiz = Some(history);
+                payload
             } else {
-                // Filter in SQLite before limiting, so recently played vehicles
-                // and stale seed rows cannot crowd installed animals out.
-                let quiz = pack_id == BUILTIN_GUESS_SOUND_ID;
-                let mut hits = self
-                    .sounds_index
-                    .query_library(&PackLibraryQuery {
-                        category: quiz.then(|| "animals".into()),
-                        limit: Some(500),
-                        ..Default::default()
-                    })?
-                    .matches;
-                let (game, previous) = {
-                    let inner = self.inner.lock().unwrap();
-                    (
-                        inner.next_session_id as usize,
-                        inner.last_quiz_opening.clone(),
-                    )
-                };
-                if quiz {
-                    // Start with familiar, distinct calls before rotating through the wider catalog.
-                    hits.sort_by_key(|hit| {
-                        !matches!(
-                            hit.canonical_id.as_str(),
-                            "cat"
-                                | "cow"
-                                | "dog"
-                                | "duck"
-                                | "elephant"
-                                | "frog"
-                                | "horse"
-                                | "lion"
-                                | "owl"
-                                | "pig"
-                                | "rooster"
-                                | "sheep"
-                        )
-                    });
-                }
+                let mut hits = self.sounds_index.query_library(&PackLibraryQuery {
+                    limit: Some(500),
+                    ..Default::default()
+                })?.matches;
                 if !hits.is_empty() {
+                    let game = self.inner.lock().unwrap().next_session_id as usize;
                     let start = game.wrapping_mul(3) % hits.len();
                     hits.rotate_left(start);
                 }
-                if quiz {
-                    sounds_quiz(&hits, lang, animals_only, previous.as_ref())?
-                } else {
-                    build_sounds_memory_pack(&hits, lang)
-                }
+                build_sounds_memory_pack(&hits, lang)
             };
             if char_id.is_some() {
                 payload.set_character_id(char_id);
@@ -1919,6 +1931,7 @@ impl CanvasService {
                 pack_id.to_string(),
                 None,
                 None,
+                quiz,
             );
         }
 
@@ -1948,6 +1961,7 @@ impl CanvasService {
                 rec.title,
                 None,
                 None,
+                None,
             );
         }
 
@@ -1975,6 +1989,13 @@ impl CanvasService {
         self.ensure_not_sleep()?;
         let lang = normalize_canvas_lang(req.lang.as_deref().unwrap_or("en")).to_string();
 
+        if req.category.is_some()
+            && !matches!(req.pack_id.as_deref(), Some(BUILTIN_GUESS_SOUND_ID))
+            && req.pack_id.as_deref().or(req.brief.as_deref()).and_then(quiz_request::named).is_none()
+        {
+            return Err("category requires Guess the Sound".into());
+        }
+
         if let Some(id) = req.cameo_character_id.as_deref() {
             if req.pack_id.as_deref() != Some(BUILTIN_DUCK_STORY_ID)
                 || req.creative
@@ -1998,6 +2019,7 @@ impl CanvasService {
                 BUILTIN_DUCK_STORY_ID.to_string(),
                 Some(cameo),
                 None,
+                None,
             )?;
             return Ok(json!({
                 "status": "shown",
@@ -2007,16 +2029,19 @@ impl CanvasService {
         }
 
         if let Some(ref pid) = req.pack_id {
-            let want_animals = req.brief.as_deref().is_some_and(asks_for_animals);
+            let category = req.category.as_deref()
+                .or_else(|| req.brief.as_deref().and_then(quiz_request::from_brief))
+                .or_else(|| quiz_request::named(pid));
             // Always try the exact requested pack ID first so saved custom packs retain
             // strict precedence over builtin alias rewrites (`sound-memory`, `guess-sound`, etc.).
             let snap = match self.open_activity(
                 pid.as_str(),
                 &lang,
                 req.character_id.as_deref(),
-                want_animals,
+                category,
             ) {
                 Ok(snap) => snap,
+                Err(err) if pid == BUILTIN_GUESS_SOUND_ID => return Err(err),
                 Err(err) => {
                     let alias_id = match_builtin_shortcut(pid)
                         .filter(|&mapped| mapped != pid.as_str())
@@ -2030,7 +2055,7 @@ impl CanvasService {
                             fallback_id,
                             &lang,
                             req.character_id.as_deref(),
-                            want_animals,
+                            category,
                         )?
                     } else {
                         return Err(err);
@@ -2083,7 +2108,7 @@ impl CanvasService {
                     builtin_id,
                     &lang,
                     req.character_id.as_deref(),
-                    asks_for_animals(&brief),
+                    req.category.as_deref().or_else(|| quiz_request::named(&brief)),
                 )?;
                 return Ok(json!({
                     "status": "shown",
@@ -2266,6 +2291,7 @@ impl CanvasService {
                         brief_bg.clone(),
                         None,
                         Some(&job_id_bg),
+                        None,
                     )?;
                     if matches!(
                         snap.template_kind,
@@ -2480,7 +2506,32 @@ impl CanvasService {
                 log::info!(event="canvas_stay_on",enabled; "Canvas display preference changed");
                 return Ok(json!({"status":"updated","session":inner.snapshot.summary_json()}));
             }
-            let payload_opt = inner.snapshot.payload.clone();
+            // Reading pack files must not block rendering. Recheck the frame
+            // after the deal in case a touch or a new game won the race.
+            let mut redeal = None;
+            let payload_opt = if cmd == "restart"
+                && inner.snapshot.pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID)
+            {
+                let revision = (session_id, inner.snapshot.round_id);
+                let lang = inner.snapshot.lang.clone();
+                let character = inner.snapshot.payload.as_ref()
+                    .and_then(FastPackPayload::character_id).map(str::to_owned);
+                let mut history = inner.quiz.clone();
+                drop(inner);
+                let category = history.category;
+                let mut payload = self.deal_quiz(&mut history, &lang, category)?;
+                payload.set_character_id(character);
+                inner = self.inner.lock().unwrap();
+                if (inner.snapshot.session_id, inner.snapshot.round_id) != revision
+                    || !inner.snapshot.active || inner.snapshot.parked
+                {
+                    return Err("stale quiz restart".into());
+                }
+                redeal = Some(history);
+                Some(payload)
+            } else {
+                inner.snapshot.payload.clone()
+            };
 
             let out = match payload_opt {
                 Some(
@@ -2499,6 +2550,9 @@ impl CanvasService {
                         cue,
                         prompt,
                     } = inner.play_game(game, &cmd, &args, now)?;
+                    if let Some(history) = redeal {
+                        inner.snapshot.quiz = Some(inner.commit_quiz(history, true));
+                    }
                     let s = &mut inner.snapshot;
                     if matches!(result["status"].as_str(), Some("already_open" | "revealing")) {
                         result["session"] = s.summary_json();
@@ -3066,6 +3120,7 @@ impl CanvasService {
         brief: String,
         cameo: Option<StoryCameo>,
         job: Option<&str>,
+        quiz: Option<QuizHistory>,
     ) -> Result<CanvasSessionSnapshot, String> {
         let sink = self.voice_sink.read().unwrap().clone();
         let snap = {
@@ -3090,12 +3145,7 @@ impl CanvasService {
             inner.last_answer_source = None;
 
             let opening = match &payload {
-                FastPackPayload::ChoiceQuiz(q) => {
-                    if pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID) {
-                        inner.last_quiz_opening = sound_opening(q);
-                    }
-                    q.rounds.first().and_then(|r| r.audio_cue.clone())
-                }
+                FastPackPayload::ChoiceQuiz(q) => q.rounds.first().and_then(|r| r.audio_cue.clone()),
                 FastPackPayload::MemoryGrid(m) => {
                     inner.memory_deck = build_memory_deck(&m.pairs, session_id);
                     Some("whoosh".into())
@@ -3110,6 +3160,7 @@ impl CanvasService {
             inner.last_brief = brief;
             inner.narration_summary = format!("Started {}.", payload.title());
             inner.snapshot = CanvasSessionSnapshot {
+                quiz: quiz.map(|history| inner.commit_quiz(history, false)),
                 active: true,
                 stay_on: matches!(&payload, FastPackPayload::Board(d) if d.stay_on.unwrap_or(true)),
                 render_state: "loading".into(),
@@ -3328,99 +3379,12 @@ fn builtin_library_items(lang: &str) -> Vec<CanvasLibraryItem> {
     }
 }
 
-fn asks_for_animals(brief: &str) -> bool {
-    crate::pack_index::normalize_exact_phrase(brief)
-        .split_whitespace()
-        .any(|word| {
-            matches!(
-                word,
-                "animal" | "animals" | "חיה" | "חיות" | "зверей" | "зверя"
-            ) || word.starts_with("животн")
-        })
-}
-
 pub(crate) fn match_builtin_shortcut(brief: &str) -> Option<&'static str> {
-    // Match the entire title after an optional launch request. In particular,
-    // “play animal sounds” is a media request without a quiz or game noun.
-    if brief.len() > 384 {
-        return None;
+    let title = quiz_request::title(brief);
+    if quiz_request::named_title(&title).is_some() {
+        return Some(BUILTIN_GUESS_SOUND_ID);
     }
-    let lower = brief
-        .trim()
-        .trim_end_matches(['.', '!', '?'])
-        .to_lowercase()
-        .replace('’', "'")
-        .replace('ё', "е");
-    let request = lower.strip_prefix("please ").unwrap_or(&lower);
-    let request = request.strip_suffix(" please").unwrap_or(request);
-    let title = [
-        "let's play ",
-        "lets play ",
-        "play ",
-        "open ",
-        "start ",
-        "tell me ",
-        "בוא נשחק ב",
-        "בוא נשחק ",
-        "בואו נשחק ב",
-        "בואו נשחק ",
-        "ספר לי את ",
-        "תפתח ",
-        "פתח ",
-        "давай сыграем в ",
-        "давай поиграем в ",
-        "поиграем в ",
-        "сыграем в ",
-        "открой ",
-        "запусти ",
-        "расскажи ",
-    ]
-    .iter()
-    .find_map(|prefix| request.strip_prefix(prefix))
-    .unwrap_or(request);
-    let title = ["a ", "an ", "the "]
-        .iter()
-        .find_map(|p| title.strip_prefix(p))
-        .unwrap_or(title)
-        .trim_matches([' ', '"', '«', '»', '“', '”']);
-    match title {
-        "guess-sound"
-        | "guess_sound"
-        | "guess the sound"
-        | "guess the sound game"
-        | "sound quiz"
-        | "animal quiz"
-        | "animal sound quiz"
-        | "animal sounds quiz"
-        | "animal sound game"
-        | "animal sounds game"
-        | "guess the animal sound"
-        | "guess the animal sounds"
-        | "guess the animal by its sound"
-        | "נחשו את הקול"
-        | "נחש את הקול"
-        | "משחק נחשו את הקול"
-        | "משחק נחש את הקול"
-        | "חידון צלילים"
-        | "חידון קולות"
-        | "חידון חיות"
-        | "חידון קולות חיות"
-        | "חידון קולות החיות"
-        | "חידון קולות של חיות"
-        | "משחק קולות חיות"
-        | "משחק קולות החיות"
-        | "משחק קולות של חיות"
-        | "נחשו את קולות החיות"
-        | "נחש את החיה לפי הקול"
-        | "угадай звук"
-        | "угадай звуки"
-        | "угадай животное по звуку"
-        | "угадай звуки животных"
-        | "игра звуки животных"
-        | "игру звуки животных"
-        | "викторина звуки животных"
-        | "викторина о звуках животных"
-        | "звуковая викторина" => Some(BUILTIN_GUESS_SOUND_ID),
+    match title.as_str() {
         "sound-memory"
         | "sound_memory"
         | "sound memory"
@@ -3607,7 +3571,7 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                             _ => None,
                         };
                         if let Some(mode) = picture_mode {
-                            if ["pack_id", "template_kind", "template", "cameo_character_id", "character_id"]
+                            if ["pack_id", "category", "template_kind", "template", "cameo_character_id", "character_id"]
                                 .iter()
                                 .any(|k| has_non_empty(k))
                                 || args["creative"] == true
@@ -3633,7 +3597,11 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                                 })
                             })
                             .transpose()?;
+                        if !args["category"].is_null() && non_empty_str("category").is_none() {
+                            return Err(canvas_tool_err("expected a Guess the Sound category"));
+                        }
                         let req = CanvasShowRequest {
+                            category: non_empty_str("category").map(str::to_owned),
                             pack_id: non_empty_str("pack_id").map(str::to_string),
                             brief: args
                                 .get("brief")
@@ -3665,6 +3633,7 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
             .with_parameters_schema_value(json!({
                 "type": "object",
                 "properties": {
+                    "category": { "type": "string", "enum": ["mixed", "animals", "vehicles", "instruments"], "description": "Guess the Sound theme. Mixed rotates categories between rounds." },
                     "pack_id": { "type": "string", "description": "Built-in ID (builtin-guess-sound, builtin-sound-memory, builtin-duck-story) or saved pack ID." },
                     "brief": { "type": "string", "description": "Topic or creative brief when generating a new activity or canvas." },
                     "tier": { "type": "string", "enum": ["auto", "template", "creative", "photo", "image"], "description": "Use photo for a real-world photo lookup or image to draw a custom picture." },

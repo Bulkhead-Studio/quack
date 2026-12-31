@@ -326,8 +326,9 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "tier": { "type": "string", "enum": ["auto", "template", "creative", "photo", "image"] },
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story", "board"] },
                     "pack_id": { "type": "string" },
+                    "category": { "type": "string" },
                     "cameo_character_id": { "type": "string" },
-                    "lang": { "type": "string", "enum": spoken_langs, "description": "ISO lang." },
+                    "lang": { "type": "string", "enum": spoken_langs },
                     "update_current": { "type": "boolean" }
                 },
                 "required": ["brief"]
@@ -1551,6 +1552,29 @@ mod tests {
         .unwrap();
         assert_eq!(tool, "music.play");
         assert_eq!(explicit, json!({ "query": "Exact track" }));
+    }
+
+    #[test]
+    fn canvas_show_declares_and_forwards_sound_quiz_categories() {
+        let dir = tempdir().unwrap();
+        let rt = build_full_test_runtime(dir.path());
+        let schema = voice_facade_tool_definitions(&rt)
+            .into_iter()
+            .find(|d| d.name == "canvas_show")
+            .unwrap()
+            .parameters
+            .unwrap();
+        assert_eq!(schema["properties"]["category"]["type"], "string");
+        for category in ["mixed", "animals", "vehicles", "instruments"] {
+            let args = json!({
+                "brief": "Guess the Sound", "pack_id": crate::canvas::BUILTIN_GUESS_SOUND_ID,
+                "lang": "en", "category": category
+            });
+            assert_eq!(
+                resolve_voice_facade_call("canvas_show", args.clone()).unwrap(),
+                ("canvas.show".into(), args)
+            );
+        }
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub enum GameAnswerSource {
 pub struct CanvasTelemetry {
     #[serde(default)]
     pub game: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiz: Option<crate::canvas::QuizStats>,
     #[serde(default)]
     pub picture: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -5,7 +5,7 @@
 //! games and explicit drawings can also open a new activity, but only from a
 //! complete, admitted request. All actions still pass through FamilyVoice.
 
-use crate::canvas::match_builtin_shortcut;
+use crate::canvas::{BUILTIN_GUESS_SOUND_ID, match_builtin_shortcut, quiz_request};
 use crate::screen_context::VisibleScreenSnapshot;
 use crate::tools::QuackRuntime;
 use serde_json::{Value, json};
@@ -34,7 +34,8 @@ impl ActivityInput {
         if matches!(self, Self::Unbound) {
             *self = Self::Outside;
             if let Some((session, round)) = runtime.ctx.canvas.game_revision() {
-                let snap = VisibleScreenSnapshot::capture(&runtime.ctx, &runtime.ctx.settings.get());
+                let snap =
+                    VisibleScreenSnapshot::capture(&runtime.ctx, &runtime.ctx.settings.get());
                 if snap.canvas.is_some() {
                     *self = Self::Presented {
                         session,
@@ -71,6 +72,7 @@ impl ActivityInput {
         if text.is_empty() || text.len() > 512 {
             return None;
         }
+        let mut switch = None;
         if let Self::Presented { session, round, .. } = self {
             let snap = runtime.ctx.canvas.snapshot();
             if (session, round) != (snap.session_id, snap.round_id) || !visible(runtime) {
@@ -82,9 +84,15 @@ impl ActivityInput {
                     args: json!({"command": command, "args": args, "session_id": session, "round_id": round}),
                 });
             }
+            if snap.pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID) {
+                switch =
+                    quiz_request::switch(text).filter(|_| self.matches_live_game_revision(runtime));
+            }
         }
         // Match a named activity, never a topic, story fragment or generic noun.
-        let pack = match_builtin_shortcut(text);
+        let pack = switch
+            .map(|_| BUILTIN_GUESS_SOUND_ID)
+            .or_else(|| match_builtin_shortcut(text));
         if pack.is_none() && !picture_request(text) {
             return None;
         }
@@ -94,6 +102,10 @@ impl ActivityInput {
         Some(ActivityAction {
             tool: "canvas_show",
             args: match pack {
+                Some(BUILTIN_GUESS_SOUND_ID) => {
+                    let category = switch.or_else(|| quiz_request::named(text))?;
+                    json!({"brief": text, "pack_id": BUILTIN_GUESS_SOUND_ID, "lang": lang, "category": category})
+                }
                 Some(pack) => json!({"brief": text, "pack_id": pack, "lang": lang}),
                 None => json!({"brief": text, "tier": "image", "lang": lang}),
             },
@@ -243,6 +255,68 @@ fn picture_request(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_quiz_routes_named_launches_and_only_switches_a_visible_quiz() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::QuackRuntimeConfig::new(dir.path());
+        cfg.locale.spoken_languages = vec!["en".into(), "he".into(), "ru".into()];
+        let runtime = QuackRuntime::new(cfg).unwrap();
+        for (lang, text, category) in [
+            ("en", "Guess the Sound animals version", "animals"),
+            ("he", "נחש את הקול עם כלי רכב", "vehicles"),
+            ("ru", "Угадай звуки музыкальных инструментов", "instruments"),
+        ] {
+            let action = ActivityInput::Outside.resolve(&runtime, text).unwrap();
+            assert_eq!(action.tool, "canvas_show");
+            assert_eq!(
+                action.args,
+                json!({
+                    "brief":text, "pack_id":BUILTIN_GUESS_SOUND_ID, "lang":lang, "category":category
+                })
+            );
+        }
+        let present = |id| {
+            let canvas = &runtime.ctx.canvas;
+            let snap = canvas.open_builtin_or_pack(id, "en", None).unwrap();
+            canvas.set_render_state(snap.session_id, snap.round_id, "native");
+            let mut input = ActivityInput::default();
+            input.bind(&runtime);
+            assert!(input.presented());
+            input
+        };
+        let quiz = present(BUILTIN_GUESS_SOUND_ID);
+        for (text, category) in [
+            ("Now instruments", "instruments"),
+            ("Let's play with vehicles", "vehicles"),
+            ("Now animals, please.", "animals"),
+            ("עכשיו חיות", "animals"),
+            ("Теперь транспорт", "vehicles"),
+        ] {
+            assert!(ActivityInput::Outside.resolve(&runtime, text).is_none());
+            let action = quiz.resolve(&runtime, text).unwrap();
+            assert_eq!(action.tool, "canvas_show");
+            assert_eq!(action.args["pack_id"], BUILTIN_GUESS_SOUND_ID);
+            assert_eq!(action.args["category"], category);
+        }
+        for text in [
+            "play animal sounds",
+            "not now instruments",
+            "now instruments or animals",
+            "when I say now instruments",
+            "“now instruments”",
+            "vehicles",
+        ] {
+            assert!(quiz.resolve(&runtime, text).is_none(), "{text}");
+        }
+        assert_eq!(
+            quiz.resolve(&runtime, "one").unwrap().tool,
+            "canvas.interact"
+        );
+        let memory = present(crate::canvas::BUILTIN_SOUND_MEMORY_ID);
+        assert!(memory.resolve(&runtime, "Now instruments").is_none());
+        assert!(quiz.resolve(&runtime, "Now instruments").is_none());
+    }
 
     #[test]
     fn explicit_drawing_uses_a_standalone_image_without_triggering_the_album_or_sound_library() {

@@ -683,8 +683,7 @@ fn close_spelling(a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
     use crate::canvas_templates::{
-        FastPackPayload, build_default_story_pack, build_sounds_quiz_pack, deal_sound_quiz,
-        sound_opening,
+        FastPackPayload, build_default_story_pack, quiz::QuizHistory, sound_opening,
     };
 
     #[test]
@@ -882,10 +881,15 @@ mod tests {
                 ["Я слышу одну ноту", "две ноты", "три ноты", "четыре ноты"],
             ),
         ] {
-            let FastPackPayload::ChoiceQuiz(mut quiz) = build_sounds_quiz_pack(&[], lang) else {
-                panic!()
-            };
+            let mut history = QuizHistory::default();
+            let mut previous = None;
             for _ in 0..4 {
+                let FastPackPayload::ChoiceQuiz(quiz) = history.deal(&[], lang, None).unwrap() else {
+                    panic!()
+                };
+                let first = sound_opening(&quiz).unwrap().0;
+                assert_ne!(previous.as_ref(), Some(&first));
+                previous = Some(first);
                 assert_eq!(quiz.rounds.len(), counts.len());
                 for (i, cue) in ["tap", "flip", "correct", "win"].into_iter().enumerate() {
                     let round = quiz
@@ -906,9 +910,6 @@ mod tests {
                         }
                     }
                 }
-                let previous = sound_opening(&quiz).unwrap();
-                deal_sound_quiz(&mut quiz, Some(&previous));
-                assert_ne!(sound_opening(&quiz).unwrap().0, previous.0);
             }
             for reply in replies {
                 assert_eq!(

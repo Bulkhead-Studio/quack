@@ -18,8 +18,7 @@ use super::{
     BUILTIN_DUCK_STORY_ID, BUILTIN_GUESS_SOUND_ID, CanvasSessionInner, GameTurn, MemoryCardSlot,
 };
 use crate::canvas_templates::{
-    FastPackPayload, MemoryPair, deal_sound_quiz, extra_choice_hint, render_template_html,
-    sound_opening,
+    FastPackPayload, MemoryPair, extra_choice_hint, render_template_html,
 };
 
 /// Celebratory green reveal duration between a correct `ChoiceQuiz` answer and the next round's
@@ -90,10 +89,6 @@ impl CanvasSessionInner {
             (_, "restart") => {
                 match &mut game {
                     FastPackPayload::ChoiceQuiz(q) => {
-                        if s.pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID) {
-                            deal_sound_quiz(q, self.last_quiz_opening.as_ref());
-                            self.last_quiz_opening = sound_opening(q);
-                        }
                         cue = q.rounds.first().and_then(|r| r.audio_cue.clone());
                     }
                     FastPackPayload::MemoryGrid(m) => {
@@ -110,6 +105,9 @@ impl CanvasSessionInner {
                 }
                 if s.pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID) {
                     s.html = render_template_html(&game)?;
+                    s.total_rounds = game.total_steps();
+                    s.title = game.title().to_owned();
+                    s.subtitle = game.subtitle().to_owned();
                     s.payload = Some(game);
                 }
                 self.reveal_until = None;

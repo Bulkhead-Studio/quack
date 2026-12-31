@@ -4,7 +4,6 @@
 //! Built-in Tier 0/1 Mint HTML/JS mini-game templates, `sounds_bridge`, and Creative HTML sanitizer.
 
 use std::collections::HashSet;
-use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 use std::path::Path;
 
@@ -14,6 +13,8 @@ use serde_json::Value;
 use crate::pack_index::PackSearchHit;
 use crate::policy::{check_family_safe, sanitize_text};
 use crate::state::SoundPackEntry;
+
+pub(crate) mod quiz;
 
 /// Hard cap (128 KiB) on any rendered or creative HTML Canvas payload.
 pub const MAX_CANVAS_HTML_BYTES: usize = 128 * 1024;
@@ -1174,50 +1175,40 @@ pub(crate) fn playable_game_pack(id: &str, directory: &str) -> Option<SoundPackE
     playable.then_some(entry)
 }
 
-fn installed_sounds(
-    packs: &[PackSearchHit],
-    lang: &str,
-    animals: bool,
-    limit: usize,
-) -> Vec<MemoryPair> {
-    let mut seen = HashSet::new();
-    let mut labels = HashSet::new();
-    packs
-        .iter()
-        .filter(|p| {
-            p.local_cached
-                && (!animals || p.category == "animals")
-                && check_family_safe(&p.title).is_ok()
-        })
-        .filter_map(|hit| {
-            let id = &hit.canonical_id;
-            let entry = playable_game_pack(id, hit.local_path.as_deref()?)?;
-            if animals && entry.category.as_deref().is_some_and(|c| c != "animals") {
-                return None;
-            }
-            let label = sanitize_text(&entry.title_for_lang(lang), 60);
-            let key = crate::pack_index::normalize_exact_phrase(&label);
-            if key.is_empty()
-                || check_family_safe(&label).is_err()
-                || !seen.insert(id)
-                || !labels.insert(key)
-            {
-                return None;
-            }
-            Some(MemoryPair {
-                id: id.clone(),
-                label,
-                emoji: emoji_for_subject(id).into(),
-                image_uri: hit
-                    .thumb_path
-                    .as_ref()
-                    .filter(|p| Path::new(p).is_file())
-                    .map(|_| format!("quack-asset://sounds/{id}/thumb")),
-                audio_cue: Some(format!("sound:{id}")),
-            })
-        })
-        .take(limit)
-        .collect()
+fn installed_sound(hit: &PackSearchHit, lang: &str, category: Option<&str>) -> Option<MemoryPair> {
+    if !hit.local_cached || check_family_safe(&hit.title).is_err() {
+        return None;
+    }
+    let id = &hit.canonical_id;
+    let entry = playable_game_pack(id, hit.local_path.as_deref()?)?;
+    if category.is_some_and(|c| {
+        hit.category != c || entry.category.as_deref().is_some_and(|actual| actual != c)
+    }) {
+        return None;
+    }
+    let label = sanitize_text(&entry.title_for_lang(lang), 60);
+    if crate::pack_index::normalize_exact_phrase(&label).is_empty()
+        || check_family_safe(&label).is_err()
+    {
+        return None;
+    }
+    // The native game art loader prefers the full photo and falls back to
+    // the thumbnail. Older installed packs can have just the full photo.
+    let has_art = hit
+        .thumb_path
+        .as_ref()
+        .is_some_and(|p| Path::new(p).is_file())
+        || (category.is_some() && Path::new(&entry.visual_path).is_file());
+    if category.is_some() && !has_art {
+        return None;
+    }
+    Some(MemoryPair {
+        id: id.clone(),
+        label,
+        emoji: emoji_for_subject(id).into(),
+        image_uri: has_art.then(|| format!("quack-asset://sounds/{id}/thumb")),
+        audio_cue: Some(format!("sound:{id}")),
+    })
 }
 
 fn local<'a>(lang: &str, en: &'a str, he: &'a str, ru: &'a str) -> &'a str {
@@ -2361,7 +2352,7 @@ pub(crate) fn catalog_sound_hint(pack_id: &str, lang: &str) -> Option<&'static s
     Some(local(lang, en, he, ru))
 }
 
-fn animal_hint(pair: &MemoryPair, lang: &str) -> String {
+fn sound_hint(pair: &MemoryPair, lang: &str) -> String {
     if let Some(hint) = catalog_sound_hint(&pair.id, lang) {
         return hint.into();
     }
@@ -2403,161 +2394,28 @@ pub(crate) fn sound_opening(quiz: &ChoiceQuizPack) -> Option<(String, usize)> {
     Some((first.correct_choice_id.clone(), slot))
 }
 
-/// Shuffle questions on both initial play and restart. Only animal names
-/// move between buttons: in the counting game button N means N notes.
-pub(crate) fn deal_sound_quiz(quiz: &mut ChoiceQuizPack, previous: Option<&(String, usize)>) {
-    let count = quiz.rounds.len();
-    if count < 2 {
-        return;
-    }
-    let shuffle = RandomState::new();
-    quiz.rounds
-        .sort_by_cached_key(|r| shuffle.hash_one(&r.correct_choice_id));
-    if previous.is_some_and(|(id, _)| quiz.rounds[0].correct_choice_id == *id) {
-        quiz.rounds.swap(0, 1);
-    }
-    if !quiz.rounds[0]
-        .audio_cue
-        .as_deref()
-        .is_some_and(|cue| cue.starts_with("sound:"))
-    {
-        return;
-    }
-    let mut slots: Vec<_> = (0..count).collect();
-    slots.sort_by_cached_key(|slot| shuffle.hash_one(slot));
-    if previous.is_some_and(|(_, slot)| slots[0] == *slot) {
-        slots.swap(0, 1);
-    }
-    for (round, slot) in quiz.rounds.iter_mut().zip(slots) {
-        round
-            .choices
-            .sort_by_cached_key(|c| shuffle.hash_one((&round.id, &c.id)));
-        if let Some(i) = round
-            .choices
-            .iter()
-            .position(|c| c.id == round.correct_choice_id)
-            && slot < round.choices.len()
-        {
-            round.choices.swap(i, slot);
-        }
-    }
-}
-
-/// Build the picker activity. Explicit requests for animals use the fallible
-/// variant so they cannot silently switch to music.
+/// Standalone picker with the same stock categories and offline fallback as the service.
 pub fn build_sounds_quiz_pack(packs: &[PackSearchHit], lang: &str) -> FastPackPayload {
-    sounds_quiz(packs, lang, false, None).expect("picker has built-in musical patterns")
-}
-
-pub(crate) fn sounds_quiz(
-    packs: &[PackSearchHit],
-    lang: &str,
-    animals_only: bool,
-    previous: Option<&(String, usize)>,
-) -> Result<FastPackPayload, String> {
-    let lang = normalize_canvas_lang(lang);
-    let mut sounds = installed_sounds(packs, lang, true, 4);
-    let animals = sounds.len() >= 2;
-    if !animals && animals_only {
-        return Err(local(
-            lang,
-            "The animal quiz needs at least two installed animal sounds.",
-            "לחידון החיות דרושים לפחות שני קולות של חיות מותקנים.",
-            "Для викторины нужны как минимум два установленных звука животных.",
-        )
-        .into());
-    }
-    let (title, subtitle, prompt) = if animals {
-        (
-            local(lang, "Guess the Sound", "נחשו את הקול", "Угадай звук"),
-            local(
-                lang,
-                "Listen, then say a name or number, or tap.",
-                "הקשיבו, אמרו שם או מספר או לחצו על התשובה.",
-                "Послушай и назови животное или номер либо нажми на ответ.",
-            ),
-            local(
-                lang,
-                "Which animal makes this sound?",
-                "איזו חיה משמיעה את הקול הזה?",
-                "Какое животное издаёт этот звук?",
-            ),
-        )
-    } else {
-        sounds = music_patterns(lang);
-        (
-            local(
-                lang,
-                "Musical Patterns",
-                "דפוסים מוזיקליים",
-                "Музыкальные узоры",
-            ),
-            local(
-                lang,
-                "Too few animal sounds. Listen and count the notes.",
-                "עדיין אין מספיק קולות של חיות. ספרו את הצלילים.",
-                "Пока мало звуков животных. Сосчитай ноты.",
-            ),
-            local(
-                lang,
-                "Which tune did you hear?",
-                "איזו מנגינה שמעתם?",
-                "Какая мелодия прозвучала?",
-            ),
-        )
-    };
-    let choices: Vec<_> = sounds
-        .iter()
-        .map(|p| ChoiceOption {
-            id: p.id.clone(),
-            label: p.label.clone(),
-            sublabel: String::new(),
-            emoji: p.emoji.clone(),
-            image_uri: p.image_uri.clone(),
-            audio_cue: None,
-        })
-        .collect();
-    let rounds = sounds
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| QuizRound {
-            id: format!("round-{}", idx + 1),
-            prompt: prompt.into(),
-            hint: if animals {
-                animal_hint(p, lang)
-            } else {
-                local(
-                    lang,
-                    "Listen again and tap along with each note.",
-                    "הקשיבו שוב והקישו עם כל צליל.",
-                    "Послушай ещё раз и хлопни на каждую ноту.",
-                )
-                .into()
-            },
-            audio_cue: p.audio_cue.clone(),
-            image_uri: None,
-            choices: choices.clone(),
-            correct_choice_id: p.id.clone(),
-        })
-        .collect();
-    let mut quiz = ChoiceQuizPack {
-        title: title.into(),
-        subtitle: subtitle.into(),
-        lang: lang.into(),
-        age_band: "early".into(),
-        host_mode: "sfx_only".into(),
-        character_id: Some("alfred".into()),
-        rounds,
-    };
-    deal_sound_quiz(&mut quiz, previous);
-    Ok(FastPackPayload::ChoiceQuiz(quiz))
+    quiz::QuizHistory::default()
+        .deal(packs, lang, None)
+        .expect("mixed quiz has a musical fallback")
 }
 
 /// Deal only sounds with playable takes. The same named musical patterns
 /// serve as an offline memory game when the library has fewer than two.
 pub fn build_sounds_memory_pack(packs: &[PackSearchHit], lang: &str) -> FastPackPayload {
     let lang = normalize_canvas_lang(lang);
-    let mut pairs = installed_sounds(packs, lang, false, 6);
+    let mut seen = HashSet::new();
+    let mut labels = HashSet::new();
+    let mut pairs: Vec<_> = packs
+        .iter()
+        .filter_map(|hit| installed_sound(hit, lang, None))
+        .filter(|card| {
+            seen.insert(card.id.clone())
+                && labels.insert(crate::pack_index::normalize_exact_phrase(&card.label))
+        })
+        .take(6)
+        .collect();
     let title = if pairs.len() >= 2 {
         local(lang, "Sound Memory", "זיכרון קולות", "Звуковая память")
     } else {
@@ -3097,7 +2955,7 @@ mod tests {
             image_uri: None,
             audio_cue: Some("sound:custom-quokka".into()),
         };
-        let fallback_en = animal_hint(&custom, "en");
+        let fallback_en = sound_hint(&custom, "en");
         assert!(fallback_en.contains('Q') && !fallback_en.contains("Quokka"));
         let extra_he = extra_choice_hint("חתול", "he");
         assert!(extra_he.contains('ח') && !extra_he.contains("חתול"));
