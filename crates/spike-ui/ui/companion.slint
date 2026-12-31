@@ -3102,55 +3102,13 @@ export component CompanionWindow inherits Window {
                 if (root.ha-configured) { root.app-opened("home"); }
             }
             apps-clicked => { root.page = "apps"; }
-            if !root.full-voice: ShellVoiceBar {
+            ShellVoiceBar {
                 title: root.home-voice-title;
                 undo-label: root.t.undo; undoable: root.show-home-receipt && root.voice-tool-undo-shown;
                 dismissible: root.show-home-receipt; close-label: root.t.close;
                 speak => { root.open-voice(); }
                 undo => { root.voice-tool-undo(); }
                 close => { root.receipt-hidden = true; root.close-receipt(); }
-            }
-            if root.full-voice && root.home-receipt-surface: live := Rectangle {
-                border-radius: Grid.card-radius;
-                property <color> ink: root.last-voice-phase == "thinking" ? Theme.butter-ink
-                    : root.last-voice-phase == "speaking" ? Theme.orange-ink : Theme.sky-ink;
-                background: root.last-voice-phase == "thinking" ? Theme.butter
-                    : root.last-voice-phase == "speaking" ? Theme.orange : Theme.sky;
-                QuackLiveWave {
-                    width: parent.width; y: (parent.height - self.height) / 2 - 15px;
-                    height: 92px; compact: true; phase: root.last-voice-phase;
-                    samples: root.wave; active: true; still: root.quiet-motion;
-                }
-                TouchArea {
-                    accessible-role: button; accessible-label: "Voice bar";
-                    clicked => { root.dismiss-voice(); }
-                    accessible-action-default => { root.dismiss-voice(); }
-                }
-                ShellKey {
-                    x: parent.width - self.width - 6px; y: 6px; width: 52px; height: 52px;
-                    name: root.t.stop; glyph: QuackIcons.stop-square; fill: transparent; ink: live.ink;
-                    activated => { root.dismiss-voice(); }
-                }
-                if root.show-false-wake: ShellKey {
-                    x: (parent.width - self.width) / 2; y: parent.height - self.height - 8px;
-                    label: root.t.false-wake != "" ? root.t.false-wake : root.localized("False wake", "Ложное срабатывание", "זיהוי שווא");
-                    fill: live.ink.with-alpha(0.10); ink: live.ink;
-                    activated => { root.false-wake-clicked(); }
-                }
-                if !root.show-false-wake: Text {
-                    x: 12px; y: parent.height - 65px; height: 50px;
-                    width: parent.width - 24px - (root.voice-tool-undo-shown && root.voice-tool-text != "" ? 100px : 0px);
-                    color: live.ink; font-size: 25px; font-weight: 700;
-                    horizontal-alignment: center; vertical-alignment: center; overflow: elide;
-                    text: root.voice-tool-text != "" ? root.voice-tool-text
-                        : root.last-voice-phase == "thinking" ? root.localized("Thinking", "Думаю", "חושב")
-                        : root.last-voice-phase == "speaking" ? root.localized("Speaking", "Говорю", "מדבר")
-                        : root.localized("Listening", "Слушаю", "מקשיב");
-                }
-                if root.voice-tool-undo-shown && root.voice-tool-text != "": ShellKey {
-                    x: parent.width - self.width - 8px; y: parent.height - self.height - 10px;
-                    label: root.t.undo; activated => { root.voice-tool-undo(); }
-                }
             }
         }
         if home-view.standby-chrome-alpha > 0.01: HorizontalLayout {
@@ -7168,7 +7126,7 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.voice-reveal > 0.001 && root.home-voice-surface && !root.home-receipt-surface && root.state != "error"
+    if root.voice-reveal > 0.001 && root.home-voice-surface && root.state != "error"
         && root.desk && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup)
         && !(root.sounds-flipping && root.sounds-flip-mode == "voice-to-sound")
         && !((root.showing-canvas || root.canvas-t > 0.001) && root.canvas-from-voice): Rectangle {

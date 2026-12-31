@@ -38,7 +38,7 @@ Default to **zero new provider calls**. Test each fix locally, then validate a c
 - **3** For replayed voice behavior, re-score existing paired evidence for the active providers. Each missing family comparison needs separate approval for up to 390 turns across all devices.
 - **4** Only an explicit `--full-release` requests all models, profiles and targets. From scratch that covers 2,440 turns. It grants no spending authority.
 
-Keep all required receipt checks and verify the canary before continuing. Never automatically sign in, switch providers, retry trials or request paid review. Follow [household validation](.agents/skills/quack-diagnostics/SKILL.md#household-validation) for the separate budget preview and approval process.
+Keep all required receipt checks. The fleet controller deploys verified UI-only updates in parallel by default. Keep per-device boot checks and rollback. For other builds or `--rolling`, verify the canary before continuing. Never automatically sign in, switch providers, retry trials or request paid review. Follow [household validation](.agents/skills/quack-diagnostics/SKILL.md#household-validation) for the separate budget preview and approval process.
 
 ## Rules Automated Checks Cannot Catch
 

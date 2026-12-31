@@ -111,16 +111,22 @@ fn count_bright_pixels(
 }
 
 fn assert_bento_dock(image: &SharedPixelBuffer<Rgba8Pixel>) {
-    assert_dock_phase(image, [255, 129, 0]);
-}
-
-fn assert_dock_phase(image: &SharedPixelBuffer<Rgba8Pixel>, center: [u8; 3]) {
     let w = image.width() as usize;
     let y = image.height() as usize - 100;
-    // Sample inside the leading edge of each key, clear of icons, ripples and live bars.
+    // Sample inside the leading edge of each key, clear of icons and ripples.
     assert_rgb(image, 52, y, [255, 218, 135]);
-    assert_rgb(image, w * 35 / 100, y, center);
+    assert_rgb(image, w * 35 / 100, y, [255, 129, 0]);
     assert_rgb(image, w - 52, y, [99, 215, 239]);
+}
+
+fn assert_fullscreen_voice(image: &SharedPixelBuffer<Rgba8Pixel>, color: [u8; 3]) {
+    // Check both edges below any level HUD, across the clock and down through the dock.
+    let height = image.height() as usize;
+    for x in [6, image.width() as usize - 6] {
+        for y in [72, height / 2, height - 6] {
+            assert_rgb(image, x, y, color);
+        }
+    }
 }
 
 fn gold_mark_pixels(image: &SharedPixelBuffer<Rgba8Pixel>) -> usize {
@@ -4602,7 +4608,7 @@ fn render_bento_shell_reference_states() {
         w.set_standby(false);
         let listening = capture("home-volume-voice");
         assert_eq!(w.get_qa_voice_bar_height(), 0.0);
-        assert_dock_phase(&listening, [99, 215, 239]);
+        assert_fullscreen_voice(&listening, [99, 215, 239]);
         Screen::set_volume_shown(w, false);
         Screen::set_state(w, "home");
         w.set_standby(false);
@@ -5047,33 +5053,24 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
         Screen::set_clock_standby(w, false);
         let idle_home = capture("home-voice-idle");
         assert_bento_dock(&idle_home);
-        for (phase, color) in [
-            ("listening", [99, 215, 239]),
-            ("thinking", [255, 218, 135]),
-            ("speaking", [255, 129, 0]),
-        ] {
-            Screen::set_state(w, phase);
-            let home_stage = capture(&format!("{phase}-home-dock"));
-            assert_eq!(w.get_qa_voice_bar_height(), 0.0);
-            assert_dock_phase(&home_stage, color);
-        }
-
-        Screen::set_clock_standby(w, true);
-        for (phase, color) in [
-            ("listening", [99, 215, 239]),
-            ("thinking", [255, 218, 135]),
-            ("speaking", [255, 129, 0]),
-        ] {
-            Screen::set_state(w, phase);
-            let stage = capture(&format!("{phase}-standby-fullscreen"));
-            assert_eq!(w.get_qa_voice_bar_height(), 0.0);
-            assert_rgb(&stage, 6, height as usize - 6, color);
+        for (mode, standby) in [("home", false), ("standby", true)] {
+            Screen::set_clock_standby(w, standby);
+            for (phase, color) in [
+                ("listening", [99, 215, 239]),
+                ("thinking", [255, 218, 135]),
+                ("speaking", [255, 129, 0]),
+            ] {
+                Screen::set_state(w, phase);
+                let stage = capture(&format!("{phase}-{mode}-fullscreen"));
+                assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+                assert_fullscreen_voice(&stage, color);
+            }
         }
 
         Screen::set_clock_standby(w, false);
         Screen::set_state(w, "listening");
         slint::platform::update_timers_and_animations();
-        assert_dock_phase(&capture("listening-in-dock"), [99, 215, 239]);
+        assert_fullscreen_voice(&capture("listening-after-standby"), [99, 215, 239]);
         Screen::set_still(w, false);
         let wave_ink = |level: f32| {
             Screen::set_wave(w, &[level; 72]);
@@ -5086,7 +5083,7 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
         assert_eq!(wave_ink(0.0), wave_ink(1.0), "reduced motion must freeze the waveform");
         w.set_voice_thread_open(false);
 
-        for app in ["youtube", "airplay", "sounds-library", "weather", "quack-settings"] {
+        for app in ["apps", "home-app", "youtube", "airplay", "sounds-library", "weather", "quack-settings"] {
             Screen::set_page(w, app);
             for (phase, color) in [
                 ("listening", [99, 215, 239]),
@@ -5389,7 +5386,7 @@ fn home_voice_media_tile_and_flip_clock_morph_in_both_orientations() {
         let idle = capture("home-idle-clean");
         assert_bento_dock(&idle);
         assert_eq!(w.get_screen_options(), ["Home", "Voice", "Apps"]);
-        // Voice stays in the dock. On the expanded clock it keeps the full-screen treatment.
+        // 2. A live turn covers both the bento Home and the expanded clock.
         Screen::set_wave(w, &tapered_wave(55, 0.78));
         for (phase, color) in [
             ("listening", [99, 215, 239]),
@@ -5399,7 +5396,7 @@ fn home_voice_media_tile_and_flip_clock_morph_in_both_orientations() {
             Screen::set_state(w, phase);
             let active = capture(&format!("home-voice-{phase}"));
             assert_eq!(w.get_qa_voice_bar_height(), 0.0);
-            assert_dock_phase(&active, color);
+            assert_fullscreen_voice(&active, color);
         }
         Screen::set_clock_standby(w, true);
         Screen::set_state(w, "listening");
@@ -5434,14 +5431,18 @@ fn home_voice_media_tile_and_flip_clock_morph_in_both_orientations() {
         assert_eq!(music_nexts.get(), mn_before + 1);
 
         Screen::set_quack_timer_rows(w, &timers);
-        capture("home-timer-and-media");
+        let before_voice = capture("home-timer-and-media");
         accessible_center(w, "Pause", "Button");
-        accessible_center(w, "Pause media", "Button");
+        let (pause_x, pause_y) = accessible_center(w, "Pause media", "Button");
         Screen::set_state(w, "listening");
         let listening = capture("home-timer-media-listening");
-        assert_dock_phase(&listening, [99, 215, 239]);
+        assert_fullscreen_voice(&listening, [99, 215, 239]);
+        lane_b_dispatch_tap(w.window(), pause_x, pause_y);
+        assert_eq!(music_toggles.get(), mt_before + 1, "tap leaked through voice to media");
         tap_button("Stop");
         Screen::set_state(w, "home");
+        let restored = capture("home-timer-media-restored");
+        assert!(before_voice.as_bytes() == restored.as_bytes(), "Home changed during voice");
         let mut urgent = timers.clone();
         urgent[1].left = "00:10".into();
         Screen::set_quack_timer_rows(w, &urgent);
@@ -5604,7 +5605,7 @@ fn youtube_playing_preserves_16_9_aspect_in_portrait_and_landscape() {
 }
 
 #[test]
-fn home_inplace_voice_exposes_false_wake_and_live_undo_and_gates_media_controls() {
+fn home_fullscreen_voice_exposes_false_wake_and_live_undo_and_gates_media_controls() {
     let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless framebuffer");
     let w = &prepared.screen;
     let out = std::env::var_os("QUACK_UI_QA_OUT")
@@ -5670,13 +5671,13 @@ fn home_inplace_voice_exposes_false_wake_and_live_undo_and_gates_media_controls(
         Screen::set_music(w, None);
         Screen::set_youtube_receiver_active(w, false);
 
-        // 1. False wake reachable on the Home dock during listening phase.
+        // 1. False wake remains reachable while listening on Home.
         w.set_voice_tool_pill("", true, false);
         Screen::set_state(w, "listening");
         w.set_false_wake_shown(true);
         let fw_img = capture("home-voice-false-wake");
         assert_eq!(w.get_qa_voice_bar_height(), 0.0);
-        assert_dock_phase(&fw_img, [99, 215, 239]);
+        assert_fullscreen_voice(&fw_img, [99, 215, 239]);
         assert!(has_button("False wake"), "False wake missing on Full Voice Display ({label})");
         assert!(has_button("Stop"), "Stop missing alongside False wake ({label})");
         let fw_before = false_wakes.get();
@@ -5744,13 +5745,13 @@ fn home_inplace_voice_exposes_false_wake_and_live_undo_and_gates_media_controls(
         w.set_t(english_words);
         Screen::set_page(w, "home");
 
-        // 2. Active-turn Undo + action pill reachable on the Home dock during speaking phase.
+        // 2. Actions and Undo remain available on the full-screen reply.
         w.set_false_wake_shown(false);
         Screen::set_state(w, "speaking");
         w.set_voice_tool_pill("Kitchen light · On", true, true);
         let undo_img = capture("home-voice-live-undo");
         assert_eq!(w.get_qa_voice_bar_height(), 0.0);
-        assert_bento_dock(&undo_img);
+        assert_fullscreen_voice(&undo_img, [255, 129, 0]);
         assert!(
             w.get_qa_voice_tool_pill_visible(),
             "qa_voice_tool_pill_visible must be true during Full Voice Undo ({label})"

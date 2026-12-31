@@ -101,6 +101,15 @@ class Tiers(unittest.TestCase):
         (self.repo/"unknown").write_text("review\n")
         self.assertTrue(self.plan()["blocked"])
 
+    def test_voice_simulator_assertions_do_not_change_device_scope(self):
+        self.commit({"tools/quack-e2e-voice.py": "# controller assertions"})
+        self.assertEqual(self.plan()["tier"], 0)
+        self.commit({UI: 'if root.listening: Rectangle {}'})
+        plan = self.plan()
+        self.assertEqual(plan["tier"], 2)
+        self.assertEqual(plan["rooms"][0]["changes"], [UI])
+        self.assertIn("ui", plan["extra"])
+
     def test_no_release_for_tooling_despite_reference_drift(self):
         installed = self.commit({VOICE: "fn newer() {}"})
         self.commit({"tools/quack-eval.py": "# CLI change", "AGENTS.md": "Notes"})

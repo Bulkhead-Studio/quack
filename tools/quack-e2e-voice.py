@@ -48,20 +48,21 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
         channels = max(1, crop_a.size[0] * crop_a.size[1] * 3)
         return sum((idx % 256) * count for idx, count in enumerate(hist)) / channels
 
+    def assert_fullscreen_voice(size):
+        require_label("Stop", "Button")
+        if element("Voice bar", "Button") or element("Current conversation", "Text"):
+            raise AssertionError("Full-screen voice must hide the compact bar and transcript")
+        # A waveform in the Home dock also has zero top inset. Check the wave itself.
+        bounds = require_label("Listening", "Image")["bounds"]
+        if any(abs(actual - expected) > 1 for actual, expected in zip(bounds, (0, 0, *size))):
+            raise AssertionError(f"Expected full-screen voice at {size}, got {bounds}")
+
     def assert_topbar_bounds(label_to_check=None, role="Text"):
         if element("Read thread", "Button") is not None:
             raise AssertionError("docked voice bar must not expose Read thread button")
-        snap = client.call("qa.snapshot")
         voice_bar = require_label("Voice bar", "Button")
         bar_top = voice_bar["bounds"][1]
         bar_bottom = bar_top + voice_bar["bounds"][3]
-        if snap.get("page") == "home" and snap.get("voice_bar_height", 0) == 0:
-            # Active Bento Home renders live turns inline in its integrated bottom ShellVoiceBar.
-            if bar_top < 0 or bar_bottom > snap["viewport_height"] or (bar_bottom - bar_top) < 72.0:
-                raise AssertionError(
-                    f"integrated home voice bar bounds out of viewport: y={bar_top:.1f}, bottom={bar_bottom:.1f}"
-                )
-            return bar_bottom
         if bar_top < -0.5 or bar_top > 1.5:
             raise AssertionError(
                 f"docked voice bar must anchor at top edge (y={bar_top:.1f}, bottom={bar_bottom:.1f})"
@@ -212,11 +213,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 settled=True,
                 timeout_ms=3000,
             )["snapshot"]
-            require_label("Stop", "Button")
-            if element("Voice bar", "Button") is not None:
-                raise AssertionError("Photo Screensaver voice wake must use Full Voice Display, not docked Voice bar")
-            if element("Current conversation", "Text") is not None:
-                raise AssertionError("Full Voice Display over Photo Screensaver must remain text-free")
+            assert_fullscreen_voice(size)
             after_img, after_snap = capture_image()
             box_center = (120, 140, size[0] - 120, size[1] - 140)
             wake_diff = mean_band_diff(before_img, box_center, after_img, box_center)
@@ -268,12 +265,13 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             client.call("qa.voice", step="start")
             full_snap = client.call("qa.wait_for", page="home", state="listening",
                                     voice_bar_height=0.0, settled=True, timeout_ms=3000)["snapshot"]
-            require_label("Stop", "Button")
-            if element("Current conversation", "Text") is not None:
-                raise AssertionError("Full Voice Display must remain text-free")
-            grab(f"09-voice-stage-compact-{orientation}", annotate=False, expected_size=size)
+            assert_fullscreen_voice(size)
+            grab(f"09-voice-stage-fullscreen-{orientation}", annotate=False, expected_size=size)
             tap("Stop", "Button")
             client.call("qa.wait_for", page="home", state="home", settled=True, timeout_ms=3000)
+            require_label("Apps", "Button")
+            if element("Stop", "Button") or element("Listening", "Image"):
+                raise AssertionError("Stop left the full-screen waveform over Home")
         finally:
             if client.call("qa.snapshot")["state"] != "home":
                 client.call("qa.voice", step="finish")
@@ -430,30 +428,36 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 if client.call("qa.snapshot")["state"] != "home":
                     client.call("qa.voice", step="finish")
 
-            # Home keeps voice in the center tile, with no top bar or full-screen overlay.
+            # The same live turn fills Home and moves to the top of an opened app.
             client.call("app.open", app="clock")
             client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000)
-            client.call("qa.voice", step="start")
+            require_label("Apps", "Button")
+
+            def open_app_during_voice():
+                client.call("qa.voice", step="start")
+                client.call("qa.wait_for", page="home", state="listening",
+                            voice_bar_height=0.0, settled=True, timeout_ms=3000)
+                assert_fullscreen_voice(size)
+                grab(f"09-voice-home-fullscreen-{orientation}", annotate=False, expected_size=size)
+                client.call("app.open", app="settings")
+                client.call("qa.wait_for", page="quack-settings", state="listening",
+                            voice_bar_height=112.0, settled=True, timeout_ms=3000)
+                assert_topbar_bounds("Settings")
+                grab(f"09-voice-settings-bar-{orientation}", annotate=False, expected_size=size)
+
             try:
-                home_voice = client.call("qa.wait_for", page="home", state="listening",
-                                         voice_bar_height=0.0, settled=True, timeout_ms=3000)["snapshot"]
-                if home_voice.get("voice_bar_height", -1) != 0:
-                    raise AssertionError(f"Home voice must leave the header in place, got {home_voice}")
-                require_label("Stop", "Button")
-                if require_label("Voice bar", "Button")["center"][1] < size[1] * 0.7:
-                    raise AssertionError("Home must keep voice in the bottom dock")
-                require_label("Apps", "Button")
-                grab(f"09-voice-home-dock-{orientation}", annotate=False, expected_size=size)
+                film = record_clip(f"09-voice-home-to-app-{orientation}", f"Home voice to app · {orientation}",
+                                   open_app_during_voice, fps=20, max_frames=36)
+                if film.get("black_frames", 1) != 0:
+                    raise AssertionError("Home to app voice transition flashed a black frame")
                 tap("Stop", "Button")
-                client.call("qa.wait_for", page="home", state="home", settled=True, timeout_ms=3000)
+                app_visible(portrait)
             finally:
                 if client.call("qa.snapshot")["state"] != "home":
                     client.call("qa.voice", step="finish")
-            client.call("app.open", app="settings")
-            app_visible(portrait)
 
             check(f"09-voice-conversation-{orientation}", True,
-                  "Settings keeps the text-free 112px Voice Top Bar across taps/swipes, Home keeps the dock, and Stop restores cleanly")
+                  "Home fills the screen, opening Settings moves voice to its 112px top bar, and Stop restores the app")
 
             # Issue #47 (UI): Docked voice bar swipe-up-to-cancel (>= 28px) returns cleanly to Idle.
             client.call("qa.voice", step="start")

@@ -16,7 +16,7 @@ REUSABLE = ("voice-duplex-scorecard", "lab-standin")
 CONTROLLER = re.compile(
     r"(?:[^/]+\.md$|LICENSE$|\.(?:agents|claude|github|githooks)/|ios/|qa/|eval/|"
     r"crates/[^/]+/(?:tests|benches)/|tools/(?:(?:check-|test-|qa-)[^/]+$|"
-    r"quack-(?:[\w-]+-)?eval\.py$|quack-(?:deploy|paired-trials|routine-ui|qa)\.py$|"
+    r"quack-(?:[\w-]+-)?eval\.py$|quack-(?:deploy|e2e-voice|paired-trials|routine-ui|qa)\.py$|"
     r"lib/(?:deploy_tiers|invariants_gates|lab_forensics|wake_bench_eval)\.py$))"
 )
 UI = re.compile(r"crates/spike-ui/ui/(?:[\w-]+/)*[\w-]+\.(?:svg|png|slint)$")
