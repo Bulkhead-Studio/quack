@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "baseline_sha": "55ea2ae",
-  "updated_utc": "2026-12-30T05:30:00Z",
+  "updated_utc": "2026-12-31T05:53:00Z",
   "release_checks": [
     "invariants-check", "invariants-selftest", "spdx-check",
     "private-check", "brand-assets-check", "knowledge-stack",
@@ -12,15 +12,14 @@
     "stop-tflite-0db-recall", "voice-duplex-scorecard", "lab-standin", "voice-promotion", "monotonic-baseline-lock"
   ],
   "voice_reference": {
-    "git_sha": "ca18c740bc4a",
-    "proofs_at": "ca18c740bc4a",
-    "interruptions": { "p95_ms": [280, 300], "mean_ms": [223, 226], "missed": [0, 0], "measured_missed": [14, 21] },
+    "git_sha": "147ce1293cca",
+    "proofs_at": "147ce1293cca",
+    "interruptions": { "p95_ms": [280, 280], "mean_ms": [224.44444444444446, 226.17283950617283], "missed": [0, 0], "measured_missed": [21, 22] },
     "known_failures": {},
     "lab_standin_known_failures": {},
-    "wake_pack_sha256": "7f833eaf892da4e590b00ce7c686dbcc98a09bd3fcfcae95e7846d41efe40b08",
+    "wake_pack_sha256": "1bd908eb1861d6c08af0b6b4a9432a89f887e21586d26ffb6af8341620e81e27",
     "wake_unseen_corpora": {
-      "audioset_balanced_test_0.parquet": "38baa63ea6ac649bb14d473bed61b891503d9a7b2a8c270ad42ced619d2ede24",
-      "audioset_balanced_test_1.parquet": "323783ee27baacabcd4e5273d0dc939f26420f2777f16e81f84e143b5ad67a31",
+      "ami_sdm_test_0.parquet": "90eaf6b410dff4ab03a90af0ed6377c7e0947df55d08645382d4f5e36fd8a864",
       "esc50_0.parquet": "01fafd618bad0813b1c844466c35d0aea4ee02aeb0ffcde6e012ca48dcd38dbb",
       "fleurs_en_test.parquet": "6428a4d04d3aac29e16b45e039bb1470a8bd7aa334cf92f7984c9c520d1f234d",
       "fleurs_he_test.parquet": "a02a744c016aa48289cfc50368e88ed3762df12ccfb330a3b53668db718fdace",
