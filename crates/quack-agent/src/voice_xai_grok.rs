@@ -76,7 +76,7 @@ const MAX_GROK_APPEND_PCM_BYTES: usize =
 mod input;
 mod receipt;
 mod sound;
-use input::GrokInputAsrState;
+use input::{GrokInputAsrState, RejectedFinal};
 
 /// Normalize a requested voice name into the Grok Voice catalog (defaulting to `"ara"`).
 pub fn resolve_xai_live_voice(requested: &str) -> &'static str {
@@ -2994,12 +2994,18 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             transcript_text.as_deref().unwrap_or(""),
                         ) {
                             Err(reason) => {
+                                let identical = reason == RejectedFinal::Delivered
+                                    && asr.is_identical_to_delivered(
+                                        item_id,
+                                        transcript_text.as_deref().unwrap_or(""),
+                                    );
                                 batch.stale_input_transcript_dropped =
                                     batch.stale_input_transcript_dropped.saturating_add(1);
                                 log::info!(
                                     event = "xai_grok_stale_input_transcript_dropped",
                                     reason: ? = reason,
-                                    has_item_id = item_id.is_some();
+                                    has_item_id = item_id.is_some(),
+                                    identical = identical;
                                     "dropped superseded or late Grok input transcription"
                                 );
                                 continue;

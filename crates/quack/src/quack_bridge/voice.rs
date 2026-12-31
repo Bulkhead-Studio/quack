@@ -7363,7 +7363,14 @@ impl QuackApplianceController {
                                     }
                                     Decision::Unchanged => {}
                                 }
-                                super::prefetch::ground_song_query(&name, &mut arguments, &heard);
+                                let is_active_music_offer_pick =
+                                    matches!(name.as_str(), "music" | "music.play")
+                                        && arguments["query"].as_str().is_some_and(|q| {
+                                            runtime.ctx.music.has_offered_track_id(q)
+                                        });
+                                if !is_active_music_offer_pick {
+                                    super::prefetch::ground_song_query(&name, &mut arguments, &heard);
+                                }
                                 if let Some(mut receipt) = heard_sound::ground(
                                     &name, &mut arguments, &heard, &runtime.ctx.pack_index,
                                     &mut tool_loop_guard.heard_sound_slip_blocked_in_turn,
@@ -10508,6 +10515,7 @@ impl VoicePillBridge {
         *guard = Some(VoiceToolPillState {
             text,
             ok: false,
+            pending: true,
             undo_action: None,
             expires_at: Instant::now() + Duration::from_secs(6),
         });
@@ -10526,6 +10534,7 @@ impl VoicePillBridge {
         *guard = Some(VoiceToolPillState {
             text,
             ok,
+            pending: false,
             undo_action,
             expires_at: Instant::now() + ttl,
         });
@@ -10541,6 +10550,12 @@ impl VoicePillBridge {
             let Some(ref mut pill) = *guard else {
                 return;
             };
+            if pill.pending {
+                *guard = None;
+                drop(guard);
+                self.ui_dirty.mark();
+                return;
+            }
             pill.expires_at = if crate::core::is_home_app(active_app) {
                 now + Duration::from_secs(6)
             } else {
@@ -10715,6 +10730,14 @@ fn build_committed_tool_pill(
         crate::duplex::receipt_needs_confirmation(&res.output);
 
     if !res.ok {
+        if tool == "music.play"
+            && res.output["code"] == "no_confident_match"
+            && res.output["candidates"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty())
+        {
+            return (String::new(), false, None);
+        }
         let base = match tool {
             "home.set" | "home.scene" => {
                 let eid = canonical_args
@@ -10727,6 +10750,7 @@ fn build_committed_tool_pill(
             "timer.set" | "timer.cancel" => "Timer".to_string(),
             "speaker.volume" => "Volume".to_string(),
             "web.search" => "Web search".to_string(),
+            "music.play" | "music.control" => "Music".to_string(),
             _ => humanize_identifier(tool),
         };
         return (clamp_pill_text(&format!("{base} · Failed"), 42), false, None);
@@ -11164,6 +11188,11 @@ mod capture_tests {
         let expires = bridge.pill.lock().unwrap().as_ref().unwrap().expires_at;
         assert!((before..=after).contains(&expires));
         bridge.clear();
+        bridge.finish_receipt("clock");
+        assert!(bridge.pill.lock().unwrap().is_none());
+        // A pending pill (e.g. "Music…" left open when a candidate miss ends in clarification)
+        // must clear immediately on turn completion instead of lingering 6 s on Home.
+        bridge.set_pending("Music…".into());
         bridge.finish_receipt("clock");
         assert!(bridge.pill.lock().unwrap().is_none());
     }
@@ -13678,6 +13707,80 @@ mod capture_tests {
         );
         guard.reset();
         assert!(guard.check_and_record("youtube.play", &video).is_none());
+    }
+
+    #[test]
+    fn music_candidate_offer_admits_one_id_pick_skips_transient_failed_pill_and_dedupes_third() {
+        let mut guard = TurnToolLoopGuard::default();
+        let initial_args = json!({ "query": "Beethoven 5th Symphony" });
+        assert!(
+            guard
+                .check_and_record("music.play", &initial_args)
+                .is_none()
+        );
+        guard.record_launch_outcome("music.play", &initial_args, false);
+
+        let miss_with_candidates = json!({
+            "ok": false,
+            "code": "no_confident_match",
+            "retryable": true,
+            "candidates": [{
+                "id": "qkOffer0001",
+                "title": "Symphony No. 5 in C Minor, Op. 67: I. Allegro con brio",
+                "artist": "Ludwig van Beethoven, Philharmonic Orchestra",
+            }],
+        });
+        guard.recording_retry.observe(&miss_with_candidates);
+
+        let pick_args = json!({ "query": "qkOffer0001" });
+        assert!(
+            guard.check_and_record("music.play", &pick_args).is_none(),
+            "offered candidate id must be admitted once after no_confident_match"
+        );
+        guard.record_launch_outcome("music.play", &pick_args, true);
+
+        let third = guard
+            .check_and_record("music.play", &json!({ "query": "qkOffer0001" }))
+            .expect("third music.play after started candidate pick must be blocked");
+        assert_eq!(third["status"], "already_applied");
+        assert_eq!(third["deduplicated"], true);
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = quack_agent::tools::QuackRuntime::new(
+            quack_agent::tools::QuackRuntimeConfig::new(dir.path().to_path_buf()),
+        )
+        .unwrap();
+        let miss_res = ToolInvocationResult {
+            tool: "music.play".into(),
+            ok: false,
+            duration_ms: 12,
+            output: miss_with_candidates,
+        };
+        assert_eq!(
+            build_committed_tool_pill(&miss_res, &initial_args, None, &[], &runtime),
+            (String::new(), false, None),
+            "no_confident_match with offered candidates must skip transient Failed pill"
+        );
+        for output in [
+            json!({ "ok": false, "code": "no_confident_match", "candidates": [] }),
+            json!({ "ok": false, "code": "no_confident_match" }),
+            json!({
+                "ok": false,
+                "code": "backend_error",
+                "candidates": [{ "id": "qkOffer0001" }]
+            }),
+        ] {
+            let res = ToolInvocationResult {
+                tool: "music.play".into(),
+                ok: false,
+                duration_ms: 12,
+                output,
+            };
+            assert_eq!(
+                build_committed_tool_pill(&res, &initial_args, None, &[], &runtime),
+                ("Music · Failed".to_string(), false, None)
+            );
+        }
     }
 
     #[test]

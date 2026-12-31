@@ -303,6 +303,7 @@ FAMILY_CASES = {
         "music::tests::stale_local_playback_eof_ignored_after_preemption",
         "voice_replay::catalog::grade_the_selected_recording_not_the_presence_of_artist_words",
         _HOUSEHOLD + "music_ack_requires_a_started_dispatch_even_when_the_lookup_succeeded",
+        _HOUSEHOLD + "music_candidate_pick_after_miss_stays_silent_and_preserves_resume_token",
     ),
 }
 VOICE_REGRESSIONS = {

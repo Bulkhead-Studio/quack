@@ -9,11 +9,8 @@ use super::selection::{version, words};
 use crate::music_cache::extract_play_intent;
 use serde_json::Value;
 
-/// One re-spelling after a catalog miss, with the full title and performer
-/// still present. An artist-only fallback can launch an unrelated recording.
-/// This state lives for one spoken turn and never stores the query.
 #[derive(Default)]
-pub enum RecordingRetry {
+enum RetryPhase {
     #[default]
     Ready,
     AudioRequested,
@@ -22,25 +19,46 @@ pub enum RecordingRetry {
     Asked,
 }
 
+/// One complete re-spelling and one exact candidate pick per spoken turn.
+/// Only the latest offered ids are retained, never the spoken query.
+#[derive(Default)]
+pub struct RecordingRetry {
+    phase: RetryPhase,
+    offered: Vec<String>,
+    picked: bool,
+}
+
 impl RecordingRetry {
     pub fn observe(&mut self, result: &Value) {
-        if result["code"] == "no_confident_match"
-            && matches!(self, Self::Ready | Self::AudioRequested)
-        {
-            *self = Self::Missing;
+        if result["code"] != "no_confident_match" {
+            return;
+        }
+        if !matches!(self.phase, RetryPhase::Asked) && !self.picked {
+            self.offered = result["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["id"].as_str())
+                .filter(|id| !id.is_empty())
+                .take(super::MAX_OFFERED_CANDIDATES)
+                .map(str::to_owned)
+                .collect();
+        }
+        if matches!(self.phase, RetryPhase::Ready | RetryPhase::AudioRequested) {
+            self.phase = RetryPhase::Missing;
         }
     }
 
     /// A rejected audio request cannot authorize a video as a substitute.
     /// A fresh spoken turn starts with a new choice of medium.
     pub fn block_video(&mut self) -> Option<Value> {
-        match self {
-            Self::Ready => None,
-            Self::Asked | Self::AudioRequested => {
+        match self.phase {
+            RetryPhase::Ready => None,
+            RetryPhase::Asked | RetryPhase::AudioRequested => {
                 Some(serde_json::json!({"ok":false,"deduplicated":true,"silent_ack":true}))
             }
-            Self::Missing | Self::RetryIssued => {
-                *self = Self::Asked;
+            RetryPhase::Missing | RetryPhase::RetryIssued => {
+                self.phase = RetryPhase::Asked;
                 Some(
                     serde_json::json!({"ok":false,"code":"recording_choice_required","retryable":false,
                     "error":"No recording started. Ask if the speaker wants a video instead. Wait for their answer."}),
@@ -50,14 +68,27 @@ impl RecordingRetry {
     }
 
     pub fn block(&mut self, args: &Value) -> Option<Value> {
-        if matches!(self, Self::Ready | Self::AudioRequested) {
-            *self = Self::AudioRequested;
+        if matches!(self.phase, RetryPhase::Ready | RetryPhase::AudioRequested) {
+            self.phase = RetryPhase::AudioRequested;
             return None;
         }
-        if matches!(self, Self::Asked) {
+        if matches!(self.phase, RetryPhase::Asked) {
             return Some(serde_json::json!({"ok":false,"deduplicated":true,"silent_ack":true}));
         }
+        if args["provider"]
+            .as_str()
+            .and_then(super::MusicProviderKind::from_alias)
+            == Some(super::MusicProviderKind::YouTube)
+        {
+            return self.block_video();
+        }
         let query = args["query"].as_str().unwrap_or_default().trim();
+        if args["discover"] != true && !self.picked && self.offered.iter().any(|id| id == query) {
+            self.offered.clear();
+            self.picked = true;
+            self.phase = RetryPhase::RetryIssued;
+            return None;
+        }
         let complete = requested_pair(query).is_some()
             || super::selection::SEPARATORS.iter().any(|sep| {
                 query.split_once(sep).is_some_and(|(a, b)| {
@@ -69,12 +100,12 @@ impl RecordingRetry {
                         && !is_generic_or_non_music_title(b)
                 })
             });
-        if matches!(self, Self::Missing) && complete && args["discover"] != true {
+        if matches!(self.phase, RetryPhase::Missing) && complete && args["discover"] != true {
             // Claim before dispatch. Parallel calls cannot share this retry.
-            *self = Self::RetryIssued;
+            self.phase = RetryPhase::RetryIssued;
             return None;
         }
-        *self = Self::Asked;
+        self.phase = RetryPhase::Asked;
         Some(
             serde_json::json!({"ok":false,"code":"incomplete_recording_credits","retryable":false,
             "error":"Playback did not start. Ask which recording the speaker means. Do not guess or call another tool."}),
@@ -1265,6 +1296,145 @@ mod tests {
             let mut args = json!({"action":action,"query":"reggae"});
             ground_song_query("music", &mut args, "Play reggae on Spotify");
             assert_eq!(args, json!({"action":action,"query":"reggae","provider":"spotify"}));
+        }
+    }
+
+    #[test]
+    fn retry_admits_one_offered_id_with_or_without_a_complete_respell() {
+        use serde_json::json;
+
+        let first = json!({"code":"no_confident_match","candidates":[{"id":"Ab-_Cd12345"}]});
+        let second = json!({"code":"no_confident_match","candidates":[{"id":"ma:2"}]});
+        for respell in [false, true] {
+            let mut retry = RecordingRetry::default();
+            assert!(retry.block(&json!({"query":"Sky by North Sea"})).is_none());
+            retry.observe(&first);
+            let id = if respell {
+                assert!(retry.block(&json!({"query":"Skye by North Sea"})).is_none());
+                retry.observe(&second);
+                "ma:2"
+            } else {
+                "Ab-_Cd12345"
+            };
+            let pick = json!({"query":format!(" {id} ")});
+            assert!(retry.block(&pick).is_none());
+            retry.observe(&second);
+            assert_eq!(retry.block(&pick).unwrap()["retryable"], false);
+            assert_eq!(
+                retry.block(&json!({"query":"ma:2"})).unwrap()["silent_ack"],
+                true
+            );
+        }
+    }
+
+    #[test]
+    fn retry_rejects_unlisted_stale_wrong_case_and_discovery_picks() {
+        use serde_json::json;
+
+        let miss = json!({"code":"no_confident_match","candidates":[
+            {"id":""},{"id":42},{"id":"One"},{"id":"two"},{"id":"three"},
+            {"id":"four"},{"id":"five"},{"id":"six"}
+        ]});
+        for args in [
+            json!({"query":"unlisted"}),
+            json!({"query":"one"}),
+            json!({"query":"six"}),
+            json!({"query":"One","discover":true}),
+        ] {
+            let mut retry = RecordingRetry::default();
+            retry.observe(&miss);
+            assert_eq!(retry.block(&args).unwrap()["retryable"], false);
+            retry.observe(&miss);
+            assert_eq!(
+                retry.block(&json!({"query":"One"})).unwrap()["silent_ack"],
+                true
+            );
+        }
+        for newer in [
+            json!({"code":"no_confident_match"}),
+            json!({"code":"no_confident_match","candidates":[{"id":"ma:1"}]}),
+        ] {
+            let mut retry = RecordingRetry::default();
+            retry.observe(&miss);
+            assert!(retry.block(&json!({"query":"Sky by North Sea"})).is_none());
+            retry.observe(&newer);
+            assert_eq!(
+                retry.block(&json!({"query":"One"})).unwrap()["retryable"],
+                false
+            );
+        }
+    }
+
+    #[test]
+    fn retry_blocks_video_after_a_miss_or_failed_pick() {
+        use serde_json::json;
+
+        for pick in [false, true] {
+            let mut retry = RecordingRetry::default();
+            assert!(retry.block_video().is_none());
+            retry.observe(&json!({"code":"no_confident_match","candidates":[{"id":"ma:1"}]}));
+            if pick {
+                assert!(retry.block(&json!({"query":"ma:1"})).is_none());
+                retry.observe(&json!({"code":"provider_unavailable"}));
+            }
+            assert_eq!(
+                retry.block_video().unwrap()["code"],
+                "recording_choice_required"
+            );
+            assert_eq!(retry.block_video().unwrap()["silent_ack"], true);
+        }
+        // Video-only provider retries via music.play(provider="youtube") are also blocked after a
+        // miss, while audio YouTube Music retries stay allowed.
+        for video_provider in ["youtube", "yt", "יוטיוב", "ютуб"] {
+            let mut retry = RecordingRetry::default();
+            retry.observe(&json!({"code":"no_confident_match"}));
+            assert_eq!(
+                retry
+                    .block(&json!({"query":"Sky by North Sea","provider":video_provider}))
+                    .unwrap()["code"],
+                "recording_choice_required",
+                "provider={video_provider}"
+            );
+        }
+        let mut ytm_retry = RecordingRetry::default();
+        ytm_retry.observe(&json!({"code":"no_confident_match"}));
+        assert!(ytm_retry
+            .block(&json!({"query":"Sky by North Sea","provider":"youtube_music"}))
+            .is_none());
+    }
+
+    #[test]
+    fn grounding_preserves_provider_ids_across_spoken_languages() {
+        for heard in [
+            "Play Meadow by Silver Valley",
+            "Play Blue River by Mountains",
+            "תנגן את השיר שביל של צפון",
+            "Включи Маяк группы Север",
+        ] {
+            for id in ["Ab-_Cd12345", "spotify:track:AbC123", "itunes:42", "ma:1"] {
+                for name in ["music", "music.play"] {
+                    let mut args = serde_json::json!({"action":"play","query":id});
+                    ground_song_query(name, &mut args, heard);
+                    assert_eq!(args["query"], id);
+                }
+            }
+        }
+        // Hyphenated 11-char titles and colon titles must still recover a dropped spoken artist.
+        for (heard, model_query, expected) in [
+            (
+                "Play Self-Esteem by North Sea",
+                "Self-Esteem",
+                "Self-Esteem by North Sea",
+            ),
+            (
+                "Play Re:Stacks by Bon Iver",
+                "Re:Stacks",
+                "Re:Stacks by Bon Iver",
+            ),
+        ] {
+            let mut args = serde_json::json!({"action":"play","query":model_query});
+            ground_song_query("music", &mut args, heard);
+            assert_eq!(args["query"], expected, "{heard}");
         }
     }
 

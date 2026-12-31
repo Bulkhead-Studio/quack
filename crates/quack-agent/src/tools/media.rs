@@ -697,6 +697,12 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     {
                         Ok(res) => res,
                         Err(err) => {
+                            if matches!(err, crate::music::MusicError::NoConfidentMatch) {
+                                let refusal = err
+                                    .to_refusal(None)
+                                    .with_candidates(c.music.latest_candidate_summaries());
+                                return Err(music_refusal_err(refusal));
+                            }
                             return Err(music_refusal_err(err.to_refusal(None)));
                         }
                     };

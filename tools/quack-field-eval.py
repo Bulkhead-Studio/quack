@@ -129,6 +129,23 @@ def spoken_pack(t):
                     (a.get("status") or "").startswith(("play", "replay")) for a in t.get("tools", [])))
 
 
+def recovered_music_miss_indices(tools):
+    """Indices of music.play no_confident_match failures recovered by a later confirmed music.play with no intervening youtube.play."""
+    recovered = set()
+    for idx, call in enumerate(tools):
+        if not (call.get("tool") == "music.play" and call.get("ok") is False
+                and call.get("status") == "no_confident_match"):
+            continue
+        for later in tools[idx + 1:]:
+            if later.get("tool") == "youtube.play":
+                break
+            if (later.get("tool") == "music.play" and later.get("ok") is True
+                    and later.get("status") in ("ok", "started", "playing")):
+                recovered.add(idx)
+                break
+    return recovered
+
+
 def music_receipts(turns):
     """One observation per music request. Dispatch does not prove audible playback."""
     counts = Counter()
@@ -272,6 +289,9 @@ def quality(rows):
         "device_prompt_turns": sum(t.get("device_prompt", False) for _, t, _ in rows),
         "home_retries_blocked": sum(t.get("home_retry_blocked", False) for _, t, _ in rows),
         "sound_followups_corrected": sum(t.get("sound_followup_corrected", False) for _, t, _ in rows),
+        "music_miss_recovered": sum(
+            bool(recovered_music_miss_indices(t.get("tools", []))) for _, t, _ in rows
+        ),
         # A quiet follow-up close is an observation, not a failed household request.
         "followup_idle_timeout": sum(t.get("trigger") == "followup" and t.get("status") == "idle_timeout"
                                      for _, t, _ in rows),
@@ -437,7 +457,9 @@ def issues(t):
         raise ValueError
     names, applied = set(), []
     failed_play_ends, video_starts = [], []
-    for tool in t.get("tools", []):
+    tools_list = t.get("tools", [])
+    recovered_misses = recovered_music_miss_indices(tools_list)
+    for idx, tool in enumerate(tools_list):
         name = tool.get("tool")
         if not isinstance(name, str):
             raise ValueError
@@ -448,6 +470,8 @@ def issues(t):
         if type(tool["ok"]) is not bool:
             raise ValueError
         if name == "music.play" and tool.get("status") in ("superseded", "cancelled"):
+            continue
+        if idx in recovered_misses:
             continue
         if not tool["ok"] and name == "web.search" and tool.get("status") == "credits_depleted":
             # Grounded search has a separate account from the speaking model.
@@ -1668,6 +1692,36 @@ def self_test():
     by_language = summarize(json.dumps(attempts), 7200, now)["groups"][0]["quality"]["by_language"]
     check.assertEqual(by_language["he"]["music_receipts"], {
         "on_time": 1, "late": 1, "no_start": 2, "unmeasured": 2, "multiple": 1, "cancelled": 1})
+    # A strict miss recovered in the same turn by a started music.play counts in
+    # music_miss_recovered without raising music failure incidents; an unrecovered miss still fails.
+    recovered_turn = dict(silent, tools=[dict(quick, ok=False, status="no_confident_match"), quick])
+    check.assertEqual(issues(recovered_turn), {})
+    recovered_summary = summarize(json.dumps([recovered_turn]), 7200, now)
+    check.assertEqual(recovered_summary["affected_turns"], 0)
+    check.assertEqual(recovered_summary["groups"][0]["incidents"], [])
+    check.assertEqual(recovered_summary["groups"][0]["quality"]["music_miss_recovered"], 1)
+    check.assertEqual(recovered_summary["groups"][0]["quality"]["by_language"]["he"]["music_receipts"],
+                      {"on_time": 1})
+    unrecovered_turn = dict(silent, tools=[dict(quick, ok=False, status="no_confident_match")])
+    check.assertEqual(issues(unrecovered_turn), {
+        "tool_errors": 1, "music_play_errors": 1, "music_no_confident_match": 1})
+    unrecovered_summary = summarize(json.dumps([unrecovered_turn]), 7200, now)
+    check.assertEqual(unrecovered_summary["affected_turns"], 1)
+    check.assertEqual(unrecovered_summary["groups"][0]["quality"]["music_miss_recovered"], 0)
+    check.assertEqual(unrecovered_summary["groups"][0]["quality"]["by_language"]["he"]["music_receipts"],
+                      {"no_start": 1})
+    # Unstarted, unmeasured (missing status), intervening youtube.play, or reversed follow-ups do not count as recovered.
+    for unrecovered_calls in ([dict(quick, ok=False, status="no_confident_match"),
+                               dict(quick, status="not_started")],
+                              [dict(quick, ok=False, status="no_confident_match"),
+                               {k: v for k, v in quick.items() if k != "status"}],
+                              [dict(quick, ok=False, status="no_confident_match"),
+                               dict(tool="youtube.play", ok=True, status="playing"),
+                               quick],
+                              [quick, dict(quick, ok=False, status="no_confident_match")]):
+        row = dict(silent, tools=unrecovered_calls)
+        check.assertTrue(issues(row)["music_no_confident_match"])
+        check.assertEqual(summarize(json.dumps([row]), 7200, now)["groups"][0]["quality"]["music_miss_recovered"], 0)
     for local in (2500, None):
         delayed = dict(silent, local_vad_eos_ms=local, server_vad_eos_ms=1000,
                        tools=[dict(quick, started_ms=2000, duration_ms=1500)])

@@ -1620,14 +1620,29 @@ fn compute_rollup(
             }
         }
 
-        for tool in &trace.tools {
+        for (idx, tool) in trace.tools.iter().enumerate() {
             let entry = tool_stats
                 .entry(tool.tool.clone())
                 .or_insert_with(|| (0, 0, SampleTurns::default()));
             entry.0 += 1;
             if !tool.ok {
-                entry.1 += 1;
-                entry.2.push(trace);
+                let recovered_music_miss = tool.tool == "music.play"
+                    && tool.status.as_deref() == Some("no_confident_match")
+                    && trace.tools[idx + 1..]
+                        .iter()
+                        .take_while(|later| later.tool != "youtube.play")
+                        .any(|later| {
+                            later.tool == "music.play"
+                                && later.ok
+                                && matches!(
+                                    later.status.as_deref(),
+                                    Some("ok" | "started" | "playing")
+                                )
+                        });
+                if !recovered_music_miss {
+                    entry.1 += 1;
+                    entry.2.push(trace);
+                }
             }
         }
     }
@@ -2836,6 +2851,68 @@ mod tests {
         assert_eq!(scorecard.by_git_sha["bbbb33334444"].total_turns, 2);
         assert_eq!(scorecard.tool_error_rates["sounds.play"].calls, 4);
         assert_eq!(scorecard.tool_error_rates["sounds.play"].errors, 0);
+    }
+
+    #[test]
+    fn recovered_music_miss_does_not_trip_tool_error_rate_while_unrecovered_or_video_sub_does() {
+        let mk_tool = |tool: &str, ok: bool, status: Option<&str>| ToolTraceEntry {
+            tool: tool.into(),
+            principal: "family_voice".into(),
+            action_summary: None,
+            status: status.map(str::to_owned),
+            error_code: (!ok).then(|| "no_confident_match".into()),
+            started_ms: 400,
+            duration_ms: 20,
+            ok,
+        };
+        let mk_turn = |id: u64, tools: Vec<ToolTraceEntry>| {
+            let mut timer = ActiveTurnTimer::start(id, 1);
+            timer.trace.trigger = Some("live".into());
+            timer.trace.wake_feedback = Some(WakeFeedbackKind::Confirmed);
+            timer.trace.git_sha = Some("aaaa11112222".into());
+            timer.trace.tools = tools;
+            timer.finish("ok")
+        };
+
+        // Two turns that miss and immediately recover via confirmed music.play must pass cleanly.
+        let recovered = vec![
+            mk_turn(
+                1,
+                vec![
+                    mk_tool("music.play", false, Some("no_confident_match")),
+                    mk_tool("music.play", true, Some("playing")),
+                ],
+            ),
+            mk_turn(
+                2,
+                vec![
+                    mk_tool("music.play", false, Some("no_confident_match")),
+                    mk_tool("music.play", true, Some("started")),
+                ],
+            ),
+        ];
+        let card = evaluate_health_window(&recovered, &[], None, 1.0);
+        assert_eq!(card.status, "pass", "violations={:?}", card.hard_violations);
+        assert_eq!(card.tool_error_rates["music.play"].calls, 4);
+        assert_eq!(card.tool_error_rates["music.play"].errors, 0);
+
+        // Missing status, unrecovered miss, or intervening youtube.play still counts as an error.
+        for bad_tools in [
+            vec![
+                mk_tool("music.play", false, Some("no_confident_match")),
+                mk_tool("music.play", true, None),
+            ],
+            vec![
+                mk_tool("music.play", false, Some("no_confident_match")),
+                mk_tool("youtube.play", true, Some("playing")),
+                mk_tool("music.play", true, Some("playing")),
+            ],
+            vec![mk_tool("music.play", false, Some("no_confident_match"))],
+        ] {
+            let bad = vec![mk_turn(1, bad_tools.clone()), mk_turn(2, bad_tools)];
+            let bad_card = evaluate_health_window(&bad, &[], None, 1.0);
+            assert_eq!(bad_card.tool_error_rates["music.play"].errors, 2);
+        }
     }
 
     #[test]

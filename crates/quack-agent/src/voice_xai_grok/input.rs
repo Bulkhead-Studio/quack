@@ -228,6 +228,25 @@ impl GrokInputAsrState {
         Some(text)
     }
 
+    pub(super) fn is_identical_to_delivered(&self, item_id: Option<&str>, text: &str) -> bool {
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
+        if !active.delivered
+            || matches!((active.id.as_deref(), item_id), (Some(a), Some(b)) if a != b)
+        {
+            return false;
+        }
+        let next_words = normalized_asr_words(text.trim());
+        if next_words.is_empty() {
+            return false;
+        }
+        active
+            .delivered_text
+            .as_deref()
+            .is_some_and(|prev| normalized_asr_words(prev) == next_words)
+    }
+
     pub(super) fn finish_transcription(&mut self, text: &str) {
         if let Some(active) = self.active.as_mut() {
             active.delivered = true;
@@ -499,7 +518,20 @@ fn word_revised_in_place(a: &str, b: &str) -> bool {
         .zip(b.chars())
         .take_while(|(ca, cb)| ca == cb)
         .count();
-    shared >= 2 && shared * 2 >= max_chars
+    if shared >= 2 && shared * 2 >= max_chars {
+        return true;
+    }
+    if !a.is_ascii() && !b.is_ascii() {
+        let a_chars: Vec<char> = a.chars().collect();
+        let b_chars: Vec<char> = b.chars().collect();
+        if a_chars.len() == b_chars.len() && a_chars.len() >= 4 && a_chars[1..] == b_chars[1..] {
+            return true;
+        }
+        if a_chars.len() == b_chars.len() + 1 && b_chars.len() >= 3 && a_chars[1..] == b_chars[..] {
+            return true;
+        }
+    }
+    false
 }
 
 /// True when `next` is a genuine post-EOS revision superseding a synthetic `take_early_final()`
@@ -1059,5 +1091,90 @@ mod tests {
             s.accept_transcription_completed_text(Some("item_rev"), "תשמיע צליל של אווזים"),
             Err(RejectedFinal::Delivered)
         );
+    }
+
+    #[test]
+    fn non_ascii_onset_only_revisions_pass_while_ascii_and_internal_edits_stay_rejected() {
+        // Positive non-ASCII onset-only revisions: single-word 1-letter onset substitution
+        // (>= 4 chars), removal of one leading letter leaving >= 3 chars, and multi-word Hebrew.
+        for (prev, next) in [
+            ("חרנף", "קרנף"),
+            ("הרנף", "קרנף"),
+            ("ספרה", "פרה"),
+            ("איזה קול עושה חרנף", "איזה קול עושה קרנף"),
+        ] {
+            assert!(
+                is_early_fallback_revision(prev, next),
+                "expected onset-only revision {prev:?} -> {next:?} to pass"
+            );
+            let mut s = GrokInputAsrState::default();
+            assert!(s.on_speech_started(Some("he_onset"), false, false));
+            assert!(s.on_speech_stopped(Some("he_onset")));
+            assert_eq!(
+                s.accept_transcription_completed_text(Some("he_onset"), prev),
+                Ok(false)
+            );
+            s.finish_transcription(prev);
+            assert_eq!(
+                s.accept_transcription_completed_text(Some("he_onset"), next),
+                Ok(true),
+                "same-item onset revision {prev:?} -> {next:?} must be accepted"
+            );
+            s.finish_transcription(next);
+        }
+
+        // Negative controls: ASCII 1-letter substitutions, 3-letter non-ASCII substitutions,
+        // added leading letters, and non-ASCII internal edits (Russian on -> off) stay rejected.
+        for (prev, next) in [
+            ("Stop", "Shop"),
+            ("Mute", "Cute"),
+            ("включи", "выключи"),
+            ("включи свет", "выключи свет"),
+            ("אור", "שור"),
+            ("פרה", "ספרה"),
+        ] {
+            assert!(
+                !is_early_fallback_revision(prev, next),
+                "negative control {prev:?} -> {next:?} must stay rejected"
+            );
+            let mut s = GrokInputAsrState::default();
+            assert!(s.on_speech_started(Some("neg_item"), false, false));
+            assert!(s.on_speech_stopped(Some("neg_item")));
+            assert_eq!(
+                s.accept_transcription_completed_text(Some("neg_item"), prev),
+                Ok(false)
+            );
+            s.finish_transcription(prev);
+            assert_eq!(
+                s.accept_transcription_completed_text(Some("neg_item"), next),
+                Err(RejectedFinal::Delivered),
+                "negative control {prev:?} -> {next:?} must reject as Delivered"
+            );
+            assert!(!s.is_identical_to_delivered(Some("neg_item"), next));
+        }
+
+        // Identical repeat vs different word drop-log classification (`is_identical_to_delivered`).
+        let mut s = GrokInputAsrState::default();
+        assert!(s.on_speech_started(Some("he_dup"), false, false));
+        assert!(s.on_speech_stopped(Some("he_dup")));
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("he_dup"), "קרנף"),
+            Ok(false)
+        );
+        s.finish_transcription("קרנף");
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("he_dup"), "קרנף"),
+            Err(RejectedFinal::Delivered)
+        );
+        assert!(s.is_identical_to_delivered(Some("he_dup"), "קרנף"));
+        assert!(s.is_identical_to_delivered(Some("he_dup"), "קרנף."));
+        assert!(!s.is_identical_to_delivered(Some("other_item"), "קרנף"));
+        assert!(!s.is_identical_to_delivered(Some("he_dup"), "..."));
+
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("he_dup"), "דבור"),
+            Err(RejectedFinal::Delivered)
+        );
+        assert!(!s.is_identical_to_delivered(Some("he_dup"), "דבור"));
     }
 }

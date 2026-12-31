@@ -164,6 +164,297 @@ async fn music_ack_requires_a_started_dispatch_even_when_the_lookup_succeeded() 
 }
 
 #[test]
+fn music_candidate_pick_after_miss_stays_silent_and_preserves_resume_token() {
+    use quack_agent::music::{
+        AccountLinkChallenge, AccountLinkPoll, DiscoveryAdvertisement, MusicAccount,
+        MusicAccountStore, MusicCapabilities, MusicError, MusicProvider, MusicProviderKind,
+        MusicService, MusicTrack, MusicTransportAction, PlaybackDispatch,
+    };
+
+    struct ClassicalStubProvider {
+        tracks: Vec<MusicTrack>,
+        search_queries: Arc<Mutex<Vec<String>>>,
+        played_ids: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MusicProvider for ClassicalStubProvider {
+        fn id(&self) -> &str {
+            "youtube_music"
+        }
+        fn kind(&self) -> MusicProviderKind {
+            MusicProviderKind::YouTubeMusic
+        }
+        fn display_name(&self) -> &str {
+            "YouTube Music"
+        }
+        fn priority(&self) -> u8 {
+            10
+        }
+        fn capabilities(&self) -> MusicCapabilities {
+            MusicCapabilities::default()
+        }
+        fn discovery_info(&self) -> DiscoveryAdvertisement {
+            DiscoveryAdvertisement {
+                protocol: "test".into(),
+                service_type: "test".into(),
+                port: None,
+                active: false,
+                same_wifi_hint: String::new(),
+            }
+        }
+        fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+            true
+        }
+        async fn search(
+            &self,
+            query: &str,
+            _limit: usize,
+            _account: Option<&MusicAccount>,
+        ) -> Result<Vec<MusicTrack>, MusicError> {
+            self.search_queries.lock().unwrap().push(query.to_owned());
+            Ok(self.tracks.clone())
+        }
+        async fn play(
+            &self,
+            track: &MusicTrack,
+            _account: Option<&MusicAccount>,
+        ) -> Result<PlaybackDispatch, MusicError> {
+            self.played_ids.lock().unwrap().push(track.track_id.clone());
+            Ok(PlaybackDispatch {
+                started: true,
+                mode: "native_audio_fixture".into(),
+                message: format!("Playing {}", track.title),
+                handoff_url: Some(track.play_uri.clone()),
+            })
+        }
+        async fn control(
+            &self,
+            _action: MusicTransportAction,
+            _account: Option<&MusicAccount>,
+        ) -> Result<(), MusicError> {
+            Ok(())
+        }
+        async fn start_account_link(
+            &self,
+            _label: Option<&str>,
+            _lan_callback_url: Option<&str>,
+        ) -> Result<AccountLinkChallenge, MusicError> {
+            Err(MusicError::Unavailable("unused".into()))
+        }
+        async fn poll_account_link(
+            &self,
+            _challenge_id: &str,
+        ) -> Result<AccountLinkPoll, MusicError> {
+            Err(MusicError::Unavailable("unused".into()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let track = MusicTrack {
+        track_id: "qkSym500001".into(),
+        provider_id: "youtube_music".into(),
+        provider_kind: MusicProviderKind::YouTubeMusic,
+        title: "Symphony No. 5 in C Minor, Op. 67: I. Allegro con brio".into(),
+        artist: "Ludwig van Beethoven, Philharmonic Orchestra".into(),
+        channel_id: None,
+        album: Some("Beethoven: Symphonies Nos. 5 & 7".into()),
+        duration_ms: Some(438_000),
+        cover_url: None,
+        play_uri: "https://music.youtube.com/watch?v=qkSym500001".into(),
+    };
+    let provider = Arc::new(ClassicalStubProvider {
+        tracks: vec![track],
+        search_queries: Arc::new(Mutex::new(Vec::new())),
+        played_ids: Arc::new(Mutex::new(Vec::new())),
+    });
+    let music = Arc::new(MusicService::with_providers(
+        vec![provider.clone() as Arc<dyn MusicProvider>],
+        Arc::new(MusicAccountStore::open(&dir.path().join("music")).unwrap()),
+        Some("youtube_music".into()),
+        None,
+    ));
+
+    let mut cfg = crate::config::Config::default();
+    cfg.paths.state_dir = dir.path().display().to_string();
+    let mut runtime = quack_agent::QuackRuntimeConfig::new(dir.path().join("runtime"));
+    runtime.allow_media_fixtures = true;
+    runtime.music_service = Some(music);
+    let controller =
+        QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
+    configure_household_locale(&controller);
+    controller.set_qa_close_on_terminal_turn(true);
+    controller
+        .runtime()
+        .ctx
+        .sessions
+        .set_resume_token("warm-music-offer");
+
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+        .unwrap();
+
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "Play Beethoven 5th Symphony".into(),
+    )));
+    // Wait for speculative music prefetch to settle before invoking the tool so search
+    // counts during the candidate pick are deterministic.
+    assert!(wait_until(DEADLINE, || {
+        !provider.search_queries.lock().unwrap().is_empty()
+    }));
+
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "music-miss-1".into(),
+        name: "music".into(),
+        arguments: json!({ "action": "play", "query": "Beethoven 5th Symphony" }),
+    });
+    assert!(wait_until(DEADLINE, || {
+        session.tool_response_count.load(Ordering::Acquire) == 1
+    }));
+
+    let candidate_id = {
+        let replies = session.tool_responses.lock().unwrap();
+        assert_eq!(replies[0].0, "music-miss-1");
+        let first = &replies[0].2;
+        assert_eq!(first["code"], "no_confident_match", "first={first}");
+        assert_eq!(first["retryable"], true, "first={first}");
+        assert_eq!(first["candidates"][0]["id"], "qkSym500001", "first={first}");
+        assert_eq!(
+            first["candidates"][0]["title"],
+            "Symphony No. 5 in C Minor, Op. 67: I. Allegro con brio"
+        );
+        first["candidates"][0]["id"]
+            .as_str()
+            .expect("offered candidate id")
+            .to_owned()
+    };
+    let (pill_after_miss, _, _) = controller.voice_tool_pill_snapshot();
+    assert!(
+        !pill_after_miss.contains("Failed"),
+        "offered candidates must keep pending pill instead of Failed: {pill_after_miss:?}"
+    );
+    assert!(
+        provider.played_ids.lock().unwrap().is_empty(),
+        "strict miss must not start playback before candidate pick"
+    );
+    let searches_after_miss = provider.search_queries.lock().unwrap().len();
+
+    // Model selects the offered candidate id in the same turn.
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "music-pick-1".into(),
+        name: "music".into(),
+        arguments: json!({ "action": "play", "query": candidate_id }),
+    });
+    assert!(wait_until(DEADLINE, || {
+        session.tool_response_count.load(Ordering::Acquire) == 2
+    }));
+
+    {
+        let replies = session.tool_responses.lock().unwrap();
+        assert_eq!(replies[1].0, "music-pick-1");
+        let second = &replies[1].2;
+        assert_eq!(second["quiet_ack"], true, "second={second}");
+        assert_eq!(second["dispatch"]["started"], true, "second={second}");
+        assert_eq!(
+            second["track"]["track_id"], "qkSym500001",
+            "second={second}"
+        );
+    }
+    assert_eq!(
+        provider.search_queries.lock().unwrap().len(),
+        searches_after_miss,
+        "candidate pick must play directly from the offer slot with zero extra searches"
+    );
+    assert!(
+        !provider
+            .search_queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q == "qkSym500001"),
+        "candidate id must never be re-searched"
+    );
+    assert_eq!(
+        provider.played_ids.lock().unwrap().as_slice(),
+        &["qkSym500001".to_string()]
+    );
+    let now_playing = controller.runtime().ctx.music.now_playing();
+    assert!(now_playing.playing, "picked candidate must be playing");
+    assert_eq!(now_playing.track_id.as_deref(), Some("qkSym500001"));
+    assert_eq!(controller.voice_tool_pill_snapshot().0, "Music · Playing");
+
+    // Trailing confirmation chatter must be suppressed while closing the mic and preserving
+    // the warm resume token.
+    session.push_ok(VoiceEvent::OutputTranscript(
+        "Starting Beethoven's Fifth Symphony.".into(),
+    ));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+    session.push_ok(VoiceEvent::TurnComplete);
+
+    let mut saw_done = false;
+    let mut saw_speaking = false;
+    let mut saw_resume = false;
+    assert!(
+        wait_until(DEADLINE, || {
+            for ev in core_rx.try_iter() {
+                match ev {
+                    CoreEvent::QuackVoiceSpeaking => saw_speaking = true,
+                    CoreEvent::QuackVoiceResumeListening => saw_resume = true,
+                    CoreEvent::QuackVoiceDone { ok: true, .. } => saw_done = true,
+                    _ => {}
+                }
+            }
+            assert!(
+                player
+                    .render_frames(MIXER_CHUNK_FRAMES, 2)
+                    .iter()
+                    .all(|&sample| sample == 0),
+                "candidate pick silent ack must emit zero audio samples"
+            );
+            saw_done && session.is_closed()
+        }),
+        "candidate pick turn must close cleanly via CloseMicPreserveSession"
+    );
+    assert!(!saw_speaking, "candidate pick must stay silent");
+    assert!(
+        !saw_resume,
+        "CloseMicPreserveSession must close mic instead of reopening follow-up listening"
+    );
+    assert!(
+        drain_non_empty_captions(&ui_rx).is_empty(),
+        "candidate pick must not render spoken error or chatter captions"
+    );
+    assert_eq!(
+        controller.runtime().ctx.sessions.resume_token().as_deref(),
+        Some("warm-music-offer"),
+        "candidate pick silent close must preserve resume token"
+    );
+    assert_eq!(
+        handle.completed_confirmed_turns(),
+        1,
+        "candidate pick recovery must record exactly one confirmed turn"
+    );
+    let traces = controller.runtime().ctx.traces.recent(2);
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].status, "ok");
+    assert_eq!(traces[0].tools.len(), 2);
+    assert_eq!(traces[0].tools[0].tool, "music.play");
+    assert!(!traces[0].tools[0].ok);
+    assert_eq!(
+        traces[0].tools[0].status.as_deref(),
+        Some("no_confident_match")
+    );
+    assert_eq!(traces[0].tools[1].tool, "music.play");
+    assert!(traces[0].tools[1].ok);
+    assert_eq!(traces[0].tools[1].status.as_deref(), Some("ok"));
+}
+
+#[test]
 fn grok_endpoint_with_words_but_no_provider_reply_times_out_without_replaying() {
     // Companion to the wire test for four rejected transcription events.
     // The bridge receives only the accepted final. Keep the transport open

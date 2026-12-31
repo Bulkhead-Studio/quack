@@ -946,17 +946,40 @@ async fn post_json_with_safe_redirects(
     Err(format!("{label} exceeded redirect budget"))
 }
 
+fn search_locale_for_query(query: &str) -> (&'static str, &'static str) {
+    if query.chars().any(|c| matches!(c, '\u{0590}'..='\u{05ff}')) {
+        ("he", "IL")
+    } else if query.chars().any(|c| matches!(c, '\u{0400}'..='\u{04ff}')) {
+        ("ru", "US")
+    } else {
+        ("en", "US")
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SearchVideoFilter {
+    limit: usize,
+    require_duration: bool,
+}
+
 pub(crate) async fn query_innertube_search(
     client: &reqwest::Client,
     base_url: &str,
     query: &str,
     limit: usize,
+    (hl, gl): (&'static str, &'static str),
 ) -> Result<Vec<YouTubeVideo>, String> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(Vec::new());
     }
     let limit = limit.clamp(1, 20);
+    let filter = SearchVideoFilter {
+        limit,
+        // Localized live badges can evade the English LIVE check. Reject those cards
+        // before deduplication or counting them toward the requested page size.
+        require_duration: hl != "en",
+    };
     let clean_base = base_url.trim().trim_end_matches('/');
     if !clean_base.starts_with("http://") && !clean_base.starts_with("https://") {
         return Err("YouTube Innertube base_url must start with http:// or https://".into());
@@ -970,8 +993,8 @@ pub(crate) async fn query_innertube_search(
         "client": {
             "clientName": "WEB",
             "clientVersion": YOUTUBE_WEB_CLIENT_VERSION,
-            "hl": "en",
-            "gl": "US"
+            "hl": hl,
+            "gl": gl
         }
     });
     let headers = [
@@ -997,6 +1020,7 @@ pub(crate) async fn query_innertube_search(
     let mut spell_correction_applied = false;
     let mut spell_correction_suggested = false;
     let mut shorts_skipped = 0usize;
+    let mut duration_skipped = 0usize;
     let mut had_more_continuation = false;
     for page in 0..2 {
         let page_result: Result<Value, String> = async {
@@ -1050,12 +1074,13 @@ pub(crate) async fn query_innertube_search(
         }
         collect_innertube_search_videos_depth(
             &val,
-            limit,
+            filter,
             0,
             false,
             &mut seen,
             &mut out,
             &mut shorts_skipped,
+            &mut duration_skipped,
         );
         let next_token = if out.len() >= limit {
             None
@@ -1075,7 +1100,7 @@ pub(crate) async fn query_innertube_search(
         body = serde_json::json!({"context": context, "continuation": token});
     }
     let mut backfill = false;
-    if out.len() < limit && (shorts_skipped > 0 || had_more_continuation) {
+    if out.len() < limit && (shorts_skipped > 0 || duration_skipped > 0 || had_more_continuation) {
         let backfill_body = serde_json::json!({
             "context": context,
             "query": q,
@@ -1103,12 +1128,13 @@ pub(crate) async fn query_innertube_search(
             let before = out.len();
             collect_innertube_search_videos_depth(
                 &val,
-                limit,
+                filter,
                 0,
                 false,
                 &mut seen,
                 &mut out,
                 &mut shorts_skipped,
+                &mut duration_skipped,
             );
             backfill = out.len() > before;
         }
@@ -1117,15 +1143,17 @@ pub(crate) async fn query_innertube_search(
     if out.is_empty() && !deferred_pages.is_empty() {
         // Deferred pages were already scanned in the organic pass; avoid double-counting Shorts.
         let mut fallback_shorts_ignored = 0usize;
+        let mut fallback_duration_ignored = 0usize;
         for page_val in &deferred_pages {
             collect_innertube_search_videos_depth(
                 page_val,
-                limit,
+                filter,
                 0,
                 true,
                 &mut seen,
                 &mut out,
                 &mut fallback_shorts_ignored,
+                &mut fallback_duration_ignored,
             );
             if out.len() >= limit {
                 break;
@@ -1163,7 +1191,14 @@ pub(crate) async fn query_innertube_search(
 #[async_trait]
 impl YouTubeCatalogProvider for HttpYouTubeInnertubeProvider {
     async fn search(&self, query: &str, limit: usize) -> Result<Vec<YouTubeVideo>, String> {
-        query_innertube_search(&self.client, &self.base_url, query, limit).await
+        query_innertube_search(
+            &self.client,
+            &self.base_url,
+            query,
+            limit,
+            search_locale_for_query(query),
+        )
+        .await
     }
 
     async fn get_video(&self, video_id: &str) -> Result<Option<YouTubeVideo>, String> {
@@ -1252,7 +1287,20 @@ pub(crate) fn extract_innertube_text(val: Option<&Value>) -> String {
 }
 
 fn parse_duration_hms_or_ms(raw: &str) -> Option<u64> {
-    let parts: Vec<&str> = raw.trim().split(':').collect();
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect();
+    let parts: Vec<&str> = cleaned.trim().split(':').collect();
     match parts.as_slice() {
         [mins, secs] => {
             let m: u64 = mins.trim().parse().ok()?;
@@ -1388,14 +1436,23 @@ fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
     if title.trim().is_empty() {
         return None;
     }
-    let raw_dur = match obj.get("lengthText") {
-        Some(lt) => extract_innertube_text(Some(lt)),
-        None => extract_overlay_duration_text(obj)?,
+    let parse_non_live = |raw: &str| -> Option<u64> {
+        if raw.trim().eq_ignore_ascii_case("LIVE") {
+            return None;
+        }
+        parse_duration_hms_or_ms(raw)
     };
-    if raw_dur.trim().eq_ignore_ascii_case("LIVE") {
-        return None;
-    }
-    let duration_secs = parse_duration_hms_or_ms(&raw_dur)?;
+    let duration_secs = match obj.get("lengthText") {
+        Some(lt) => {
+            let text = extract_innertube_text(Some(lt));
+            if text.trim().eq_ignore_ascii_case("LIVE") {
+                return None;
+            }
+            parse_non_live(&text)
+                .or_else(|| extract_overlay_duration_text(obj).and_then(|o| parse_non_live(&o)))?
+        }
+        None => extract_overlay_duration_text(obj).and_then(|o| parse_non_live(&o))?,
+    };
     let channel_raw = [
         obj.get("ownerText"),
         obj.get("longBylineText"),
@@ -1736,13 +1793,15 @@ fn search_continuation(val: &Value, depth: usize) -> Option<&str> {
 
 fn collect_innertube_search_videos_depth(
     val: &Value,
-    limit: usize,
+    filter: SearchVideoFilter,
     depth: usize,
     include_deferred_shelves: bool,
     seen: &mut HashSet<String>,
     out: &mut Vec<YouTubeVideo>,
     shorts_skipped: &mut usize,
+    duration_skipped: &mut usize,
 ) {
+    let limit = filter.limit;
     if out.len() >= limit || depth >= MAX_INNERTUBE_JSON_DEPTH {
         return;
     }
@@ -1754,12 +1813,16 @@ fn collect_innertube_search_videos_depth(
                         *shorts_skipped += 1;
                         continue;
                     }
-                    if let Some(video) = parse_innertube_video_renderer(renderer)
-                        && seen.insert(video.video_id.clone())
-                    {
-                        out.push(video);
-                        if out.len() >= limit {
-                            return;
+                    if let Some(video) = parse_innertube_video_renderer(renderer) {
+                        if filter.require_duration && video.duration_secs == 0 {
+                            *duration_skipped += 1;
+                            continue;
+                        }
+                        if seen.insert(video.video_id.clone()) {
+                            out.push(video);
+                            if out.len() >= limit {
+                                return;
+                            }
                         }
                     }
                 }
@@ -1767,12 +1830,14 @@ fn collect_innertube_search_videos_depth(
             if let Some(lockup) = map.get("lockupViewModel") {
                 if is_shorts_lockup_view_model(lockup) {
                     *shorts_skipped += 1;
-                } else if let Some(video) = parse_innertube_lockup_view_model(lockup)
-                    && seen.insert(video.video_id.clone())
-                {
-                    out.push(video);
-                    if out.len() >= limit {
-                        return;
+                } else if let Some(video) = parse_innertube_lockup_view_model(lockup) {
+                    if filter.require_duration && video.duration_secs == 0 {
+                        *duration_skipped += 1;
+                    } else if seen.insert(video.video_id.clone()) {
+                        out.push(video);
+                        if out.len() >= limit {
+                            return;
+                        }
                     }
                 }
             }
@@ -1792,12 +1857,13 @@ fn collect_innertube_search_videos_depth(
                 }
                 collect_innertube_search_videos_depth(
                     child,
-                    limit,
+                    filter,
                     depth + 1,
                     include_deferred_shelves,
                     seen,
                     out,
                     shorts_skipped,
+                    duration_skipped,
                 );
                 if out.len() >= limit {
                     return;
@@ -1808,12 +1874,13 @@ fn collect_innertube_search_videos_depth(
             for child in arr {
                 collect_innertube_search_videos_depth(
                     child,
-                    limit,
+                    filter,
                     depth + 1,
                     include_deferred_shelves,
                     seen,
                     out,
                     shorts_skipped,
+                    duration_skipped,
                 );
                 if out.len() >= limit {
                     return;
@@ -9549,6 +9616,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn innertube_localizes_video_search_continuations_and_filtered_backfill() {
+        use serde_json::json;
+
+        assert_eq!(search_locale_for_query("птицы ציפורים"), ("he", "IL"));
+        assert_eq!(search_locale_for_query("東京"), ("en", "US"));
+        for (query, hl, gl) in [
+            ("birds ציפורים", "he", "IL"),
+            ("birds птицы", "ru", "US"),
+            ("birds", "en", "US"),
+        ] {
+            assert_eq!(search_locale_for_query(query), (hl, gl));
+            let more = json!({"continuationItemRenderer": {
+                "continuationEndpoint": {"continuationCommand": {"token": "more"}}
+            }});
+            let (base, requests) = innertube_search_fixture(vec![
+                json!({"contents":[
+                    {"lockupViewModel": next_lockup("localLive01", Some("שידור חי"))},
+                    {"videoRenderer": {
+                        "videoId":"localLive02", "title":{"simpleText":"שידור חי"},
+                        "lengthText":{"simpleText":"0:00"}
+                    }},
+                    more
+                ]}),
+                json!({"contents":[
+                    {"lockupViewModel":next_lockup("localClip01", Some("2:30"))}, more
+                ]}),
+                json!({"contents":[{"lockupViewModel":next_lockup("localClip02", Some("3:00"))}]}),
+            ])
+            .await;
+            let catalog = HttpYouTubeInnertubeProvider::new(base, None).unwrap();
+            let service = YouTubeService::new(Arc::new(catalog), None).unwrap();
+            let hits = service.search(query, 4).await.unwrap();
+            let durations: Vec<_> = hits.iter().map(|hit| hit.duration_secs).collect();
+            if hl == "en" {
+                assert_eq!(durations, [0, 0, 150, 180]);
+            } else {
+                assert_eq!(durations, [150, 180]);
+            }
+            let bodies = requests.await.unwrap();
+            let context = &bodies[0]["context"];
+            assert_eq!(context["client"]["hl"], hl);
+            assert_eq!(context["client"]["gl"], gl);
+            assert_eq!(bodies[0], json!({"context":context, "query":query}));
+            assert_eq!(bodies[1], json!({"context":context, "continuation":"more"}));
+            assert_eq!(
+                bodies[2],
+                json!({"context":context, "query":query, "params":"EgIQAQ%3D%3D"})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn innertube_strips_bidi_durations_uses_overlay_fallback_and_backfills_after_duration_drops() {
+        use serde_json::json;
+
+        assert_eq!(parse_duration_hms_or_ms("\u{200E}3:45\u{200F}"), Some(225));
+        assert_eq!(
+            parse_duration_hms_or_ms("\u{202A}1:02:03\u{202C}"),
+            Some(3723)
+        );
+        // Malformed lengthText falls back to a valid non-live overlay; LIVE stays rejected.
+        let renderer = json!({
+            "videoId": "bidiVid0001",
+            "title": {"simpleText": "רכבות"},
+            "lengthText": {"simpleText": "—"},
+            "thumbnailOverlays": [{
+                "thumbnailOverlayTimeStatusRenderer": {
+                    "text": {"simpleText": "\u{200E}4:20\u{200F}"}
+                }
+            }]
+        });
+        assert_eq!(
+            parse_innertube_video_renderer(&renderer).unwrap().duration_secs,
+            260
+        );
+        let live_renderer = json!({
+            "videoId": "bidiVid0002",
+            "title": {"simpleText": "שידור"},
+            "lengthText": {"simpleText": "LIVE"},
+            "thumbnailOverlays": [{
+                "thumbnailOverlayTimeStatusRenderer": {
+                    "text": {"simpleText": "4:20"}
+                }
+            }]
+        });
+        assert!(parse_innertube_video_renderer(&live_renderer).is_none());
+
+        // Non-English page with only duration-0 drops (and no continuation) must still backfill.
+        let (base, requests) = innertube_search_fixture(vec![
+            json!({"contents":[
+                {"lockupViewModel": next_lockup("dropZero001", Some("שידור חי"))}
+            ]}),
+            json!({"contents":[
+                {"lockupViewModel": next_lockup("backfill001", Some("\u{200E}5:00\u{200F}"))}
+            ]}),
+        ])
+        .await;
+        let catalog = HttpYouTubeInnertubeProvider::new(base, None).unwrap();
+        let service = YouTubeService::new(Arc::new(catalog), None).unwrap();
+        let hits = service.search("רכבות", 2).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].video_id, "backfill001");
+        assert_eq!(hits[0].duration_secs, 300);
+        let bodies = requests.await.unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[1]["params"], "EgIQAQ%3D%3D");
+    }
+
+    #[tokio::test]
+    async fn music_web_fallback_keeps_english_us_for_a_hebrew_query() {
+        use crate::music::{
+            MusicProvider, MusicProviderKind, MusicSourceConfig, YouTubeMusicProvider,
+        };
+        use serde_json::json;
+
+        let (base, requests) = innertube_search_fixture(vec![
+            json!({}),
+            json!({"contents":[{"lockupViewModel":next_lockup("musicClip01", Some("3:00"))}]}),
+        ])
+        .await;
+        let provider = YouTubeMusicProvider::with_innertube_base_url(
+            MusicSourceConfig {
+                kind: MusicProviderKind::YouTubeMusic,
+                ..Default::default()
+            },
+            base,
+            false,
+        );
+        let hits = provider.search("ציפורים", 1, None).await.unwrap();
+        assert_eq!(hits[0].track_id, "musicClip01");
+        let bodies = requests.await.unwrap();
+        assert_eq!(bodies[0]["context"]["client"]["clientName"], "WEB_REMIX");
+        let client = &bodies[1]["context"]["client"];
+        assert_eq!(client["clientName"], "WEB");
+        assert_eq!(client["hl"], "en");
+        assert_eq!(client["gl"], "US");
+    }
+
+    async fn innertube_search_fixture(
+        pages: Vec<Value>,
+    ) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for page in pages {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_full_http_request(&mut socket).await;
+                assert!(request.starts_with("POST /youtubei/v1/search"));
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                requests.push(serde_json::from_str::<Value>(body).unwrap());
+                let body = page.to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (base, server)
+    }
+
+    #[tokio::test]
     async fn innertube_universal_search_omits_video_filter_and_one_continuation_fills_twelve_unique_cards() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9971,14 +10204,19 @@ mod tests {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut shorts_skipped = 0usize;
+        let mut duration_skipped = 0usize;
         collect_innertube_search_videos_depth(
             &short_lockup,
-            5,
+            SearchVideoFilter {
+                limit: 5,
+                require_duration: false,
+            },
             0,
             false,
             &mut seen,
             &mut out,
             &mut shorts_skipped,
+            &mut duration_skipped,
         );
         assert!(out.is_empty());
         assert_eq!(shorts_skipped, 1);

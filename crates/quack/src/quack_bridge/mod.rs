@@ -189,6 +189,7 @@ pub(crate) enum VoiceToolUndoAction {
 pub(crate) struct VoiceToolPillState {
     pub(crate) text: String,
     pub(crate) ok: bool,
+    pub(crate) pending: bool,
     pub(crate) undo_action: Option<VoiceToolUndoAction>,
     pub(crate) expires_at: Instant,
 }
