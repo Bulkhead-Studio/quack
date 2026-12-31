@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
@@ -40,17 +41,33 @@ def changed(repo, base, head):
     return git(repo, "diff", "--no-renames", "--name-only", "-z", base, head).decode().split("\0")[:-1]
 
 
+def working_changes(repo, base):
+    """Compare the actual working tree, including untracked files, with an installed commit."""
+    names = git(repo, "diff", "--no-renames", "--name-only", "-z", revision(repo, base), "--")
+    names += git(repo, "ls-files", "--others", "--exclude-standard", "-z")
+    return sorted(set(names.decode().split("\0")) - {""})
+
+
 def presentation(repo, base, head, files):
     if not files or not all(UI.fullmatch(f) for f in files):
         return False
     for path in files:
         # Only regular files. Check both ends, including removed icons.
         for sha in (base, head):
+            if sha is None:
+                try:
+                    mode = (repo/path).lstat().st_mode
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(mode) or mode & 0o111:
+                    return False
+                continue
             entry = git(repo, "ls-tree", sha, "--", path)
             if entry and not entry.startswith(b"100644 blob "):
                 return False
         if path.endswith(".slint"):
-            patch = git(repo, "diff", "--no-ext-diff", "--no-textconv", "-U0", base, head, "--", path)
+            span = (base,) if head is None else (base, head)
+            patch = git(repo, "diff", "--no-ext-diff", "--no-textconv", "-U0", *span, "--", path)
             lines = [line[1:] for line in patch.decode().splitlines()
                      if line.startswith(("+", "-")) and not line.startswith(("+++ ", "--- "))]
             if not lines or not all(STYLE.fullmatch(line) for line in lines):
@@ -58,8 +75,10 @@ def presentation(repo, base, head, files):
     return True
 
 
-def classify(repo, policy, installed, head):
-    files = changed(repo, installed, head)
+def classify(repo, policy, installed, head, *, preview=False):
+    files = working_changes(repo, installed) if preview else changed(repo, installed, head)
+    if preview:
+        head = None  # voice_changes and presentation compare against the working tree.
     shipped = [f for f in files if not CONTROLLER.match(f)]
     replay = [f for f in policy["voice_changes"](repo, installed, head) if policy["REPLAYED"].match(f)]
     unknown = [f for f in shipped if f.split("/")[0] not in {
@@ -94,8 +113,8 @@ def estimate(policy, missing):
                 max_new_turns=sum(counts[p] * 2 * policy["TRIALS"] for _, p in missing))
 
 
-def scope(repo, policy, bases, head, reference, minimum=0):
-    changes = {base: classify(repo, policy, base, head) for base in bases}
+def scope(repo, policy, bases, head, reference, minimum=0, *, preview=False):
+    changes = {base: classify(repo, policy, base, head, preview=preview) for base in dict.fromkeys(bases)}
     if not changes:
         raise ValueError("no verified installation")
     tier = max(minimum, *(c["tier"] for c in changes.values()))
@@ -106,10 +125,10 @@ def scope(repo, policy, bases, head, reference, minimum=0):
         # Keep the same invariant as the on-device canary check. A newly edited
         # reference is not proof of what an installed display would lose.
         if (0 < tier < 4 and policy["voice_changes"](repo, base, reference)
-                and policy["voice_changes"](repo, base, head)):
+                and policy["voice_changes"](repo, base, None if preview else head)):
             errors.append(f"{base}: reconcile voice_reference with verified installed behavior first")
     replayed = any(policy["REPLAYED"].match(f)
-                   for f in policy["voice_changes"](repo, reference, head)) if tier else False
+                   for f in policy["voice_changes"](repo, reference, head)) if tier and not preview else False
     return tier, changes, replayed, errors
 
 

@@ -3662,9 +3662,30 @@ def _parse_core_lib_test_output(
     return ok, total_passed, total_failed, missing_prefixes, detail
 
 
-def _family_results(missing: set[str], known: Collection[str] = ()) -> list[dict]:
+def _focused_builder() -> dict[str, str]:
+    """Use an existing native Linux dev cache without changing the release builder."""
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        return {}
+    cache = Path.home() / ".cache"
+    webrtc = cache / "quack-webrtc-amd64"
+    target = cache / "quack-target-amd64"
+    image = BUILDER_IMAGE_DEFAULT + "-amd64"
+    options = dict(QUACK_USE_CONTAINER="1", QUACK_BUILDER_PLATFORM="linux/amd64", QUACK_BUILDER_IMAGE=image,
+                   QUACK_WEBRTC_CACHE=str(webrtc), QUACK_TARGET_CACHE=str(target))
+    if (any(k in os.environ for k in (*options, "QUACK_FORCE_HOST_CARGO", "QUACK_VOICE_LIVE_TARGET_DIR",
+                                      "QUACK_ORT_LIB_DIR")) or not target.is_dir()
+            or not (webrtc / "prefix/lib/libwebrtc-audio-processing-2.so.1").is_file()):
+        return {}
+    runtimes = sorted((cache / "quack-ort").glob("onnxruntime-linux-x64-*/lib/libonnxruntime.so"))
+    if len(runtimes) != 1 or _container_runtime() != "docker" or not _container_image_present(image, "docker"):
+        return {}
+    return dict(options, QUACK_ORT_LIB_DIR=str(runtimes[0].parent))
+
+
+def _family_results(missing: set[str], known: Collection[str] = (), activities: Collection[str] = ()) -> list[dict]:
     results = []
-    for area, cases in FAMILY_CASES.items():
+    for area in activities or FAMILY_CASES:
+        cases = FAMILY_CASES[area]
         absent = sorted(missing.intersection(cases))
         results.append(dict(id=area, status="pass" if not absent else "known" if set(absent) <= set(known) else "fail",
                             passed=len(cases)-len(absent), required=len(cases), failed_or_missing=absent))
@@ -3672,11 +3693,17 @@ def _family_results(missing: set[str], known: Collection[str] = ()) -> list[dict
 
 
 def run_core_lib_tests_gate(require_runnable: bool = True, *, regressions_only: bool = False,
-                            known: Collection[str] = ()) -> GateResult:
+                            known: Collection[str] = (), activities: Collection[str] = ()) -> GateResult:
     """Run fast $0 sccache-warmed core unit tests across quack-agent and audio mixer."""
     t0 = time.perf_counter()
     gate_id = "voice-regressions" if regressions_only else "core-lib-tests"
     repro = "python3 tools/quack-eval.py --gate regressions --json" if regressions_only else CORE_LIB_TESTS_REPRO
+    if activities and not regressions_only:
+        raise ValueError("Only development regressions can select activities")
+    activities = tuple(dict.fromkeys(activities))
+    selected = {case for area in activities for case in FAMILY_CASES[area]}
+    if activities:
+        repro += "".join(f" --activity {area}" for area in activities)
     unavailable_status = "fail" if require_runnable else "skip"
     suites: tuple[tuple[str, list[str], tuple[str, ...]], ...] = (
         (
@@ -3704,12 +3731,21 @@ def run_core_lib_tests_gate(require_runnable: bool = True, *, regressions_only: 
     for suite_id, cargo_args, prefixes in suites:
         cases = VOICE_REGRESSIONS.get(suite_id, ())
         if regressions_only:
+            if activities:
+                cases = tuple(case for case in cases if case in selected)
             if not cases:
                 continue
-            cargo_args = [*cargo_args[:cargo_args.index("--")], "--", "--exact", *cases]
+            cargo_args = cargo_args[:cargo_args.index("--")]
+            if activities:
+                cargo_args.append("--offline")
+            cargo_args.extend(["--", "--exact", *cases])
             prefixes = ()
         res, unavailable_reason = _run_quack_cargo(cargo_args)
         if res is None:
+            if activities:
+                passed_cases = {case for result in subchecks for case in result["required_cases"]
+                                if case not in result["missing_filters"]}
+                subchecks = _family_results(selected - passed_cases, shortfalls, activities)
             return GateResult(
                 id=gate_id,
                 status=unavailable_status,
@@ -3748,7 +3784,10 @@ def run_core_lib_tests_gate(require_runnable: bool = True, *, regressions_only: 
         else "; ".join(f"{sc['id']}: {sc['details']}" for sc in subchecks if sc["status"] != "pass")
     )
     if regressions_only:
-        subchecks = _family_results({case for result in subchecks for case in result["missing_filters"]}, shortfalls)
+        missing_cases = {case for result in subchecks for case in result["missing_filters"]}
+        subchecks = _family_results(missing_cases, shortfalls, activities)
+    if activities:
+        details = f"Focused on {', '.join(activities)}. {details}"
     return GateResult(
         id=gate_id,
         status=status,
@@ -7279,6 +7318,73 @@ esac""",
     from contextlib import ExitStack, redirect_stderr, redirect_stdout
     from io import StringIO
 
+    # A focused run covers exactly the selected activities, even across both crates.
+    with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME": tmp}, clear=True),
+          patch.object(platform, "system", return_value="Linux"), patch.object(platform, "machine", return_value="x86_64"),
+          patch(__name__ + "._container_runtime", return_value="docker"),
+          patch(__name__ + "._container_image_present", return_value=True)):
+        cache = Path(tmp) / ".cache"
+        (cache / "quack-target-amd64").mkdir(parents=True)
+        for dep in ("quack-webrtc-amd64/prefix/lib/libwebrtc-audio-processing-2.so.1",
+                    "quack-ort/onnxruntime-linux-x64-local/lib/libonnxruntime.so"):
+            if _focused_builder():
+                raise AssertionError("incomplete native cache cannot select a builder")
+            (cache / dep).parent.mkdir(parents=True)
+            (cache / dep).touch()
+        if _focused_builder().get("QUACK_BUILDER_PLATFORM") != "linux/amd64":
+            raise AssertionError("existing native cache was missed")
+        os.environ["QUACK_TARGET_CACHE"] = tmp
+        if _focused_builder():
+            raise AssertionError("focused runs must respect explicit builder options")
+
+    wanted = ["music-media", "home"]
+    argv = ["quack-eval.py", "--gate", "regressions", "--json",
+            "--activity", "music-media", "--activity", "home", "--activity", "home"]
+    seen = []
+
+    def selected_cargo(cmd):
+        cases = cmd[cmd.index("--exact") + 1:]
+        if (not cases or "--offline" not in cmd[:cmd.index("--")] or os.environ.get("QUACK_0DB_QA") != "1"
+                or "QUACK_ALLOW_SPEAKER_AUDIO" in os.environ or "QUACK_VOICE_LIVE_EVAL" in os.environ):
+            raise AssertionError("focused activity must run silently and offline")
+        seen.extend(cases)
+        return subprocess.CompletedProcess(cmd, 0, cargo((), tuple(cases)), ""), None
+
+    with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as out,
+          patch.dict(os.environ, QUACK_VOICE_LIVE_EVAL="1", QUACK_ALLOW_SPEAKER_AUDIO="1"),
+          patch(__name__ + "._focused_builder", return_value={}),
+          patch(__name__ + ".run_simple_gate", side_effect=AssertionError("unexpected grader")),
+          patch(__name__ + "._run_quack_cargo", side_effect=selected_cargo)):
+        if main() != 0:
+            raise AssertionError("focused activities failed")
+    focused = json.loads(out.getvalue())
+    gate, = focused["gates"]
+    if (focused["scope"] != "focused-regressions" or focused["activities"] != wanted
+            or [c["id"] for c in gate["subchecks"]] != wanted
+            or sorted(seen) != sorted(c for area in wanted for c in FAMILY_CASES[area])
+            or gate["repro_cmd"] != focused["repro_cmd"] or shlex.split(gate["repro_cmd"])[2:] != argv[1:-2]):
+        raise AssertionError("focused activity selection or repro did not match")
+    case, *others = FAMILY_CASES["privacy"]  # One crate, so the other suite must be skipped.
+    for failed, expected in (((case,), "known"), ((), "fail")):
+        res = subprocess.CompletedProcess([], int(bool(failed)), cargo(failed, tuple(others)), "")
+        with patch(__name__ + "._run_quack_cargo", side_effect=[(res, None)]):
+            gate = run_core_lib_tests_gate(regressions_only=True, known=[case], activities=["privacy"])
+        if gate.status != expected or gate.subchecks[0]["status"] != expected:
+            raise AssertionError("a missing case is not a known failure")
+    with patch(__name__ + "._run_quack_cargo", return_value=(None, "offline builder missing")):
+        gate = run_core_lib_tests_gate(regressions_only=True, activities=wanted)
+    if gate.status != "fail" or [c["id"] for c in gate.subchecks if c["status"] == "fail"] != wanted:
+        raise AssertionError("unavailable builder must leave selected activities unverified")
+    for invalid in (["--gate", "release"], ["--gate", "household"], ["--scope", "voice"]):
+        with patch.object(sys, "argv", ["quack-eval.py", *invalid, "--activity", "home"]), redirect_stderr(StringIO()):
+            try:
+                main()
+            except SystemExit as exc:
+                if exc.code != 2:
+                    raise
+            else:
+                raise AssertionError("activity filters escaped the development gate")
+
     with tempfile.TemporaryDirectory(prefix="offline-release-") as td, ExitStack() as stack:
         receipt = Path(td) / "receipt.json"
         for name in ("_load_gemini_api_key_silent", "run_live_v2_trials"):
@@ -7548,6 +7654,8 @@ def main() -> int:
     )
     parser.add_argument("--voice-evidence", type=Path, metavar="DIR",
                         help="Candidate quackctl plus <model>/{reference,candidate} dialogue reports")
+    parser.add_argument("--activity", action="append", choices=tuple(FAMILY_CASES),
+                        help="Run only these offline activities with --gate regressions (repeatable, development only)")
     parser.add_argument("--deployment-tier", type=int, choices=(1, 2, 3, 4),
                         help="Verify deployment scope and record fresh or reused checks")
     parser.add_argument("--installed-build", action="append", help="Verified installed revision (repeatable)")
@@ -7565,6 +7673,8 @@ def main() -> int:
         help="Allow exit 0 on a canary-degraded verdict (zero hard failures and zero canary blockers, while DONE voice targets remain unmet or models are unmeasured). Receipt still records status='canary-degraded', never 'pass'.",
     )
     args = parser.parse_args()
+    if args.activity and (args.gate != "regressions" or args.self_test):
+        parser.error("--activity requires --gate regressions and cannot qualify a release")
     if args.self_test:
         return run_verdict_selftest(as_json=args.json)
 
@@ -7655,7 +7765,19 @@ def main() -> int:
     gate_label = args.gate or f"scope:{effective_scope}"
     context = paid_plan = None
 
-    if args.gate in ("regressions", "household"):
+    if args.activity:
+        effective_scope = "focused-regressions"
+        native = _focused_builder()
+        os.environ.update(native)
+        try:
+            focused = run_core_lib_tests_gate(regressions_only=True, known=known, activities=args.activity)
+        finally:
+            for key in native:
+                os.environ.pop(key, None)
+        gates.append(focused)
+        require_executed_gates(gates)
+        repro_cmd = focused.repro_cmd
+    elif args.gate in ("regressions", "household"):
         _voice_grader_checks()
         gates.append(run_core_lib_tests_gate(regressions_only=True, known=known))
         if args.gate == "household":
@@ -7678,12 +7800,19 @@ def main() -> int:
         require_executed_gates(gates)
         repro_cmd = LAB_STANDIN_REPRO
     elif args.gate == "release":
+        def progress(stage):
+            if args.deployment_tier:
+                elapsed = time.perf_counter() - t_start
+                print(f"[Tier {args.deployment_tier} · {elapsed:.1f}s] {stage}", file=sys.stderr, flush=True)
+
         if args.deployment_tier:
+            progress(f"Checking {git_sha} against installed builds and saved evidence")
             try:
                 context = _deployment_context(args, git_sha, household)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 parser.error(str(exc))
             for name in context[1]["extra"]:
+                progress("Checking both UI orientations" if name == "ui" else "Checking OS recovery")
                 if name == "ui":
                     cmd = [sys.executable, "tools/quack-routine-ui.py", "--json"]
                     check = run_simple_gate("routine-ui", cmd, shlex.join(cmd))
@@ -7692,14 +7821,21 @@ def main() -> int:
                 context[1][name] = check.status
                 if check.status != "pass":
                     hard_failures.append({"invariant": check.id, "details": check.details})
+        progress("Running offline code and voice checks")
         _run_gate_fast()
+        progress("Checking wake and room acoustics")
         _run_gate_audio()
 
         def acoustic_checks():
-            return [run_voice_duplex_scorecard_gate(True, known=known, household=interruptions),
-                    run_lab_standin_gate(require_runnable=True, out_dir_override=args.out, known=lab_known)]
+            progress("Testing interruptions")
+            duplex = run_voice_duplex_scorecard_gate(True, known=known, household=interruptions)
+            progress("Running the local voice lab")
+            return [duplex, run_lab_standin_gate(require_runnable=True, out_dir_override=args.out, known=lab_known)]
 
         gates.extend(_deployment_checks(context, git_sha, acoustic_checks) if context else acoustic_checks())
+        if context and context[1]["reused"]:
+            progress("Reused " + ", ".join(context[1]["reused"]))
+        progress("Checking promotion requirements offline")
         promotion = run_promotion_gate(args.voice_evidence, reference=household,
                                        target=args.voice_target, gates=gates, models=args.voice_model)
         if context:
@@ -7899,9 +8035,16 @@ def main() -> int:
         canary_allowed=canary_allowed if args.gate in ("release", "household") else None,
     )
 
+    if args.activity:
+        scorecard["activities"] = list(dict.fromkeys(args.activity))
     if context:
         validation = context[1]
-        validation["executed"] = [g.id for g in gates if g.id not in validation["reused"]]
+        executed = [g for g in gates if g.id not in validation["reused"]]
+        validation["executed"] = [g.id for g in executed]
+        validation["total_ms"] = total_ms
+        validation["slowest"] = {g.id: round(g.duration_ms, 2) for g in sorted(
+            executed, key=lambda g: g.duration_ms, reverse=True)[:3]}
+        validation["known_failures"] = [g.id for g in gates if g.status == "known"]
         scorecard["validation"] = validation
         if paid_plan and overall_status == "blocked" and blocked == 1 and not hard_failures:
             scorecard["paid_plan"] = paid_plan

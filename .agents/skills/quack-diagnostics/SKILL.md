@@ -25,6 +25,16 @@ curl -fsS -H "Authorization: Bearer <owner-token>" 'http://192.0.2.10:8080/api/l
 
 ## 2. Turn Traces, Wake Telemetry & Health Scorecards (`quackctl`)
 
+For the fastest local check, run the first command on the device. It reads up to 2,000 active turns and matches history locally if available. The second form accepts trace JSON on stdin without reading history. Use the suggested focused regression command from the project root on the development machine.
+
+```sh
+python3 tools/quack-field-eval.py --brief --state-dir /var/lib/quack --since 30m
+quackctl traces --last 2000 --json | python3 tools/quack-field-eval.py --brief --since 30m
+python3 tools/quack-eval.py --gate regressions --activity voice-feedback --activity music-media
+```
+
+The brief groups by build and model, shows the three most frequent patterns and compares each latest example with a nearby unflagged turn when one is available. Matching requires the same source, activation, language, activities and tool sequence. Timing comparisons help choose a replay. They cannot establish intent, accuracy or audible output. Cue counts represent admissions to the mixer, separately from first reply audio. Missing cues can mean the build did not record them. Keep no-turn windows and missing timing evidence unknown. Exit 0 means observed, 1 means attention or unknown, and 2 means invalid or unavailable input.
+
 Inspect persisted `TurnTrace` (`voice-traces.jsonl`, including zero-PII `barge_in_vad` post-AEC window metrics), wake telemetry (`wake_detected`, `wake_feedback`), API usage, and `device.diagnostics`:
 
 ```sh
@@ -41,7 +51,7 @@ On a remote device, run `/opt/quack/quackctl traces --state-dir /var/lib/quack -
 
 ## 3. Unified `0 dB` Eval Pyramid
 
-Always run the relevant scoped scorecard before and after fixes:
+Run the narrowest relevant offline check before and after a fix. During development, use repeatable `--activity` filters with `--gate regressions` for exact case selection. They cannot produce a deployment receipt. Broaden coverage for shared changes and before release.
 
 ```sh
 python3 tools/quack-eval.py --scope <os|voice|spatial|media|ui|all> --json
@@ -59,7 +69,7 @@ python3 tools/quack-dialogue-eval.py --self-test --json
 python3 tools/quack-room-eval.py --self-test --json
 ```
 
-Compare `groups[].incidents` with `quality.activity_turns` for the same build and model. A turn may span several activities. Speech without a tool does not establish conversational success. Give the repair agent only the activity, symptom, language, count, build, model and comparison flags. An isolated skip or missing observation is insufficient evidence for a fix. Reproduce on synthetic data, keep a working neighboring case and run the offline regression gate before and after. Have a fresh reviewer check unseen variants against the same outcome. Never send household traces to a model.
+Compare `groups[].incidents` with `quality.activity_turns` for the same build and model. A turn may span several activities. Speech without a tool does not establish conversational success. Give the repair agent only the activity, symptom, language, count, build, model and comparison flags. An isolated skip or missing observation is insufficient evidence for a fix. Reproduce on synthetic data, keep a working neighboring case and run the offline regression gate before and after. Test unseen variants against the same outcome offline. Never send household traces to a model.
 
 Read the regression result by family activity in `voice-regressions.subchecks`. Check the actual state, screen and speaker for that activity. A scripted replay can verify what happens after a transcript arrives. Live recognition and subjective quality need separate evidence.
 

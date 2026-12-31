@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Guy Dahan
 """Exercise tier selection and release receipts without a device, a build or live accounts."""
 from argparse import Namespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -53,11 +53,53 @@ class Tiers(unittest.TestCase):
         rows = [dict(name=str(i), room=str(i), installed=installed or self.base, provider=provider,
                      voice_canary=True) for i, provider in enumerate(providers)]
         args = Namespace(**{**dict(full_release=False, voice_evidence=None, voice_target="maintenance",
-                                   device=False, with_os=False), **kw})
-        evaluator = dict(PLAN["EVAL"], _current_git_sha=lambda: self.head, _uncommitted=lambda: False,
+                                   device=False, with_os=False, validate=False), **kw})
+        evaluator = dict(PLAN["EVAL"],
                          load_baseline=lambda _: {"voice_reference": {"git_sha": reference or self.base}})
-        with patch.dict(PLAN, ROOT=self.repo, EVAL=evaluator):
+        with patch.dict(E, REPO_ROOT=self.repo), patch.dict(PLAN, ROOT=self.repo, EVAL=evaluator):
             return PLAN["plan"](rows, args)
+
+    def test_preview_tracks_edits_relative_to_installed_build_without_spending(self):
+        self.commit({UI: 'text: "Updated";'})
+        (self.repo/MIXER).write_text("fn changed() {}\n")
+        tiers.git(self.repo, "add", MIXER)
+        before = tiers.git(self.repo, "diff", "--cached")
+        result = self.plan()
+        self.assertTrue(result["preview_only"])
+        self.assertIsNone(result["candidate"])
+        self.assertEqual(result["working_tree_base"], self.head)
+        self.assertEqual(result["tier"], 2)
+        self.assertCountEqual(result["rooms"][0]["changes"], [UI, MIXER])
+        (self.repo/MIXER).write_text("fn mix() {}\n")
+        self.assertEqual(self.plan()["tier"], 1)
+        (self.repo/UI).write_text("clicked => { root.send(); }\n")
+        self.assertEqual(self.plan()["tier"], 2)
+        new_tool = (self.repo/VOICE).with_name("new_tool.rs")
+        new_tool.write_text("fn schema() {}\n")
+        with patch.object(tiers, "discover", side_effect=AssertionError), \
+                patch.object(tiers, "inspect_pairs", side_effect=AssertionError):
+            for full in (False, True):
+                result = self.plan(full_release=full)
+                self.assertEqual(result["tier"], 4 if full else 3)
+                self.assertEqual(result["rooms"][0]["replayed"], [str(new_tool.relative_to(self.repo))])
+                self.assertEqual((result["missing"], result["max_new_turns"]), ([], 0))
+            with self.assertRaisesRegex(ValueError, "commit changes before validation"):
+                self.plan(validate=True)
+        self.assertEqual(tiers.git(self.repo, "diff", "--cached"), before)
+
+    def test_preview_classifies_untracked_and_unsafe_files_conservatively(self):
+        (self.repo/"README.md").write_text("note\n")
+        self.assertEqual(self.plan()["tier"], 0)
+        (self.repo/UI).write_text('text: "Local title";\n')
+        self.assertEqual(self.plan()["tier"], 1)
+        icon = (self.repo/UI).with_name("new.svg")
+        icon.write_text("<svg/>\n")
+        self.assertEqual(self.plan()["tier"], 1)
+        icon.unlink()
+        icon.symlink_to("casa.slint")
+        self.assertEqual(self.plan()["tier"], 2)
+        (self.repo/"unknown").write_text("review\n")
+        self.assertTrue(self.plan()["blocked"])
 
     def test_no_release_for_tooling_despite_reference_drift(self):
         installed = self.commit({VOICE: "fn newer() {}"})
@@ -183,8 +225,13 @@ class Tiers(unittest.TestCase):
                 "maintenance", "--installed-build", self.base, "--write-receipt", str(path), "--json"]
         if level == 3:
             argv.extend(["--voice-model", GROK])
-        with patch.dict(E, checks), patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()):
+        with (patch.dict(E, checks), patch.object(sys, "argv", argv),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as progress):
             self.assertEqual(E["main"](), 1)
+        score = json.loads(output.getvalue())
+        self.assertIn("Checking promotion requirements offline", progress.getvalue())
+        self.assertEqual(score["validation"]["total_ms"], score["total_ms"])
+        self.assertEqual(len(score["validation"]["slowest"]), 3)
         return json.loads(path.read_bytes())
 
     def test_blocked_gate_and_budget_runner_agree(self):
@@ -194,8 +241,21 @@ class Tiers(unittest.TestCase):
             self.assertEqual(receipt["checks"]["voice-promotion"], "blocked")
             self.assertEqual(receipt["paid_plan"]["max_new_turns"], cap)
             self.assertTrue(runner["preflight"](receipt, self.head))
-        self.assertNotIn("paid_plan", self.release(4, known=True))
+        incomplete = self.release(4, known=True)
+        self.assertNotIn("paid_plan", incomplete)
+        self.assertEqual(incomplete["validation"]["known_failures"], ["voice-duplex-scorecard"])
         self.assertNotIn("paid_plan", self.release(3, failed=True))
+
+    def test_interrupted_validation_keeps_the_plan_and_cancels_budget(self):
+        args = Namespace(write_receipt=self.root/"receipt", with_os=False)
+        self.commit({VOICE: "fn changed() {}"})
+        report = self.plan()
+        self.assertEqual(report["max_new_turns"], 390)
+        with patch.object(PLAN["subprocess"], "run", return_value=Namespace(stdout="", returncode=2)):
+            result = PLAN["validate"](report, args)
+        self.assertEqual(len(result["rooms"]), 2)
+        self.assertEqual((result["action"], result["max_new_turns"]), ("hold", 0))
+        self.assertIn("exited 2", result["blocked"][0])
 
 
 if __name__ == "__main__":

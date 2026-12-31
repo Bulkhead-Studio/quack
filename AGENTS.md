@@ -22,9 +22,15 @@ uv run --script tools/quack-audio-judge.py packs|classify|ingest --json   # 0 dB
 quackctl traces --last 10 --json && quackctl health --since 24h --json    # inspect TurnTrace / wake telemetry
 ```
 
+## Daily feedback
+
+Start with the smallest reproducible issue and a working neighboring case. For a local diagnostic pipe `quackctl traces --last 2000 --json` into `python3 tools/quack-field-eval.py --brief --since 30m` on the device. Keep raw traces and history local. Check build, model, flagged turns, cue counts and the timing comparison. Missing measurements stay unknown.
+
+For fast development run `python3 tools/quack-eval.py --gate regressions --activity voice-feedback` for chimes or the activity suggested by the trace summary. Repeat `--activity` for related cases. Run before and after a fix. A focused result has no release authority.
+
 ## Deployment tiers
 
-Default to **zero new provider calls**. Test each fix locally, then validate a committed batch once. Use the fleet planner or `python3 tools/quack-deploy.py --inventory "$inventory"` for a verified inventory array. Add `--validate` to run the selected checks offline. The planner compares every installed revision and active route. Unknown impact or conflicting references block promotion.
+Default to **zero new provider calls**. Test each fix locally, then validate a committed batch once. Use the fleet planner or `python3 tools/quack-deploy.py --inventory "$inventory"` for a verified inventory array. Uncommitted edits get a provisional preview only. Add `--validate` on a clean commit to run the selected checks offline. The planner compares every installed revision and active route. Unknown impact or conflicting references block promotion.
 
 - **0** Use readback and backup for supported settings. Skip device builds for docs and controller-only changes.
 - **1** For isolated visual edits, verify both orientations and the focused UI tests. Reuse only proven unchanged checks.

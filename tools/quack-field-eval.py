@@ -4,6 +4,7 @@
 """Group TurnTrace failures by recorded voice model and build, offline by default.
 
 Pipe quackctl traces --last 2000 --json or voice-traces.jsonl into this command.
+--brief shows recent incident patterns, timing comparisons and focused offline tests.
 --household runs locally on a unit, returning only aggregate structural signals.
 Only --live runs synthetic, silent spikes. Exit 1 for failures, 2 for bad input.
 """
@@ -97,6 +98,7 @@ def traces(raw):
 HOUSEHOLD_SCRIPTS = {"en", "he", "ru"}
 DIALOGUE_MODELS = {"grok-voice-latest", "gpt-live-1.2-codex"}
 SLOW_REPLY_MS = 2200  # Same response budget as the spoken dialogue fixtures.
+VOICE_CUES = ("wake", "thinking", "conversation_end")
 
 
 def latency(t, start, stop="first_audio_ms"):
@@ -232,6 +234,18 @@ def activity_tags(turn):
     return tuple(sorted(tags))
 
 
+def feedback_counts(rows):
+    # Older traces and turns without cues both omit the field. Neither proves
+    # that a setting is disabled. Count mixer admissions separately from speech.
+    counts = Counter()
+    for _, turn, _ in rows:
+        cues = turn.get("voice_cues", [])
+        if not isinstance(cues, list) or any(c not in VOICE_CUES for c in cues):
+            raise ValueError
+        counts.update(cues)
+    return {cue: counts[cue] for cue in VOICE_CUES} if counts else None
+
+
 def quality(rows):
     # Never expose timestamps, transcript contents, session IDs or free-form class labels.
     by_lang = defaultdict(list)
@@ -252,6 +266,7 @@ def quality(rows):
             streaks[key] = streaks[key] + 1 if counters["audible_empty_said_reply"] else 0
             longest = max(longest, streaks[key])
     return {
+        "voice_cues": feedback_counts(rows),
         "acoustics": room_quality(rows),
         "activity_turns": Counter(tag for _, t, _ in rows for tag in activity_tags(t)),
         "device_prompt_turns": sum(t.get("device_prompt", False) for _, t, _ in rows),
@@ -552,21 +567,24 @@ def unique_turns(rows):
     return seen.values()
 
 
+def incident_key(turn, flags):
+    lang = turn.get("input_transcript_class")
+    if lang not in HOUSEHOLD_SCRIPTS | {"mixed", "empty"}:
+        lang = "unknown"
+    pair = turn["timer_set_pair"] if "duplicate_timer_set" in flags else None
+    return activity_tags(turn), tuple(sorted(flags)), lang, pair and pair["same_literal_label"]
+
+
 def incidents(events):
     """Separate identical symptoms on different activities. Only emit typed evidence."""
     cases = {}
     for _, turn, flags in events:
-        lang = turn.get("input_transcript_class")
-        if lang not in HOUSEHOLD_SCRIPTS | {"mixed", "empty"}:
-            lang = "unknown"
-        signals = tuple(sorted(flags))
-        pair = turn["timer_set_pair"] if "duplicate_timer_set" in flags else None
-        activities = activity_tags(turn)
-        key = (activities, signals, lang, pair and pair["same_literal_label"])
+        key = incident_key(turn, flags)
+        activities, signals, lang, _ = key
         case = cases.setdefault(key, dict(activities=activities, signals=signals, language=lang, count=0))
         case["count"] += 1
-        if pair:
-            case["evidence"] = dict(same_request=True, **pair)
+        if "duplicate_timer_set" in flags:
+            case["evidence"] = dict(same_request=True, **turn["timer_set_pair"])
     return sorted(cases.values(), key=lambda c: (-c["count"], c["language"], c["activities"], c["signals"],
                                                 c.get("evidence", {}).get("same_literal_label")))
 
@@ -807,7 +825,7 @@ def household_quality(events, joined):
                 local_to_audio_ms=distribution(latency(t, "local_vad_eos_ms") for _, t, _ in events))
 
 
-def summarize(raw, seconds, now, history=None):
+def summarize(raw, seconds, now, history=None, *, brief=False):
     groups = {}
     exhausted_search = 0
     evidence = defaultdict(list)
@@ -833,18 +851,23 @@ def summarize(raw, seconds, now, history=None):
         group["turns"] += 1
 
     choices = {}
-    joined = repair_signals([e for batch in evidence.values() for e in batch], history) if history is not None else set()
+    # A structurally unanswered turn is detectable even without local history.
+    joined = (repair_signals([e for batch in evidence.values() for e in batch], history or [])
+              if history is not None or brief else set())
     for (model, sha), events in evidence.items():
         group = groups[model, sha]
         for _, _, flags in events:
             group["counters"].update(flags)
         group["household"] = household_quality(events, joined)
-        group["quality"] = quality(events)
         # A quick interruption can be deliberate. health.rs warns at three per window.
         repeated = group["counters"]["sub2s_local_vad_barge_in"] >= 3
         affected = [(start, turn, flags) for start, turn, flags in events
                     if flags and (repeated or flags.keys() != {"sub2s_local_vad_barge_in"})]
         group["affected_turns"] = len(affected)
+        if brief:
+            brief_group(group, events, affected)
+            continue
+        group["quality"] = quality(events)
         group["incidents"] = incidents(affected)
         if model not in DIALOGUE_MODELS:
             continue
@@ -854,6 +877,11 @@ def summarize(raw, seconds, now, history=None):
             if model not in choices or options > choices[model]:
                 choices[model] = options
     rows = list(groups.values())
+    if brief:
+        report = dict(groups=rows, search_depleted=exhausted_search)
+        report["status"] = brief_status(report)
+        validate_brief(report)
+        return report
     anonymous = [g for g in rows if g["voice_model_id"] is None]
     models = {
         g["voice_model_id"]
@@ -867,6 +895,171 @@ def summarize(raw, seconds, now, history=None):
                 dependencies={"gemini_grounded_search":{"status":"skipped_depleted",
                                "calls":exhausted_search}} if exhausted_search else {},
                 recommended_scenes={m: v[2] for m, v in sorted(choices.items())}, live={})
+
+
+# Only closed sets of labels and bounded numbers cross the device boundary.
+BRIEF_SIGNALS = ERROR_KINDS | set(HOUSEHOLD_SIGNALS) | set("""
+    duplicate_timer_set error self_echo other_status other_error_kind premature_turn_complete
+    stale_input_transcript_dropped mic_open_during_sound local_barge_in_retracted repeated_unprompted_reply
+    tool_speech_blocked pre_play_speech_suppressed wedged_resume wedged_resume_without_transcript
+    reply_language_mismatch out_of_household_asr sub2s_local_vad_barge_in sound_pack_local_vad_barge_in
+    empty_said_reply audible_empty_said_reply tool_errors music_play_errors music_no_confident_match
+    music_not_started music_error_then_video grok_sound_voice_switch slow_music_receipt
+    pre_post_duplicate_audio query_pre_post_speech
+""".split())
+BRIEF_ACTIVITIES = set(ACTIVITIES.values()) | {"games", "other", "speech-without-tool", "listening"}
+TIMINGS = {
+    "local_to_audio_ms": "Speech end to reply",
+    "local_to_receipt_ms": "Speech end to music receipt",
+    "local_to_tool_ms": "Speech end to tool",
+    "tool_ms": "Tool duration",
+    "tool_to_audio_ms": "Tool completion to reply",
+    "endpoint_to_audio_ms": "Endpoint to reply",
+}
+
+
+def brief_timing(t):
+    calls = t.get("tools", [])
+    one = calls[0] if len(calls) == 1 else None
+    completed = one and one["ok"] and one.get("status") not in UNAPPLIED
+    return dict(local_to_tool_ms=latency(t, "local_vad_eos_ms", "tool_call_ms"),
+                tool_ms=one.get("duration_ms") if one else None,
+                tool_to_audio_ms=latency(t, "tool_done_ms") if completed else None,
+                local_to_audio_ms=latency(t, "local_vad_eos_ms"),
+                endpoint_to_audio_ms=latency(t, "server_vad_eos_ms"),
+                local_to_receipt_ms=latency(dict(t, receipt_ms=music_receipt_ms(t)),
+                                            "local_vad_eos_ms", "receipt_ms"))
+
+
+def brief_group(group, events, affected):
+    """Group symptoms by frequency and show the most recent example of each."""
+    group.pop("counters")
+    household = group.pop("household")
+    group.update(replies=household["local_to_audio_ms"], joined=household["joined_history"],
+                 voice_cues=feedback_counts(events), incidents=[])
+    counts = Counter(incident_key(t, f) for _, t, f in sorted(affected, key=lambda e: e[0], reverse=True))
+    for key, count in counts.most_common(3):
+        activities, signals, lang, _ = key
+        at, example, _ = max((e for e in affected if incident_key(e[1], e[2]) == key), key=lambda e: e[0])
+        # Don't compare rooms, languages, tools or kinds of activation. An
+        # unflagged observation is a timing reference, not proof of intent.
+        def context(t):
+            return (t.get("source_index", 0), t.get("trigger"), t.get("input_transcript_class"),
+                    activity_tags(t), tuple(c["tool"] for c in t.get("tools", [])))
+        nearby = None
+        if group["voice_model_id"] and group["git_sha"] and lang in HOUSEHOLD_SCRIPTS and activities:
+            expected = context(example)
+            matching = [(abs(at - start), t) for start, t, flags in events
+                        if not flags and t["status"] == "ok" and context(t) == expected
+                        and t.get("saw_input_transcript") and all(
+                            c["ok"] and c.get("status") not in UNAPPLIED for c in t.get("tools", []))
+                        and (latency(t, "local_vad_eos_ms") is not None or music_receipt_ms(t) is not None)]
+            if matching:
+                nearby = brief_timing(min(matching, key=lambda x: x[0])[1])
+        group["incidents"].append(dict(activities=list(activities), signals=list(signals), language=lang,
+                                       count=count, latest=brief_timing(example), nearby=nearby))
+
+
+def brief_status(data):
+    groups = data["groups"]
+    if data["search_depleted"] or any(g["affected_turns"] for g in groups):
+        return "attention"
+    if not groups or any(not g["git_sha"] or not g["voice_model_id"] or not g["replies"]["n"] for g in groups):
+        return "unknown"
+    return "observed"
+
+
+def validate_brief(data):
+    """Validate the entire wire format before rendering or forwarding a room's report."""
+    def require(condition):
+        if not condition:
+            raise ValueError("invalid trace summary")
+
+    def fields(row, names):
+        require(isinstance(row, dict) and row.keys() == set(names))
+
+    def count(n):
+        return type(n) is int and 0 <= n < 2**64
+
+    def labels(items, allowed):
+        require(isinstance(items, list) and all(isinstance(v, str) and v in allowed for v in items)
+                and len(items) == len(set(items)))
+
+    fields(data, ("status", "groups", "search_depleted"))
+    require(count(data["search_depleted"]) and isinstance(data["groups"], list))
+    for g in data["groups"]:
+        fields(g, ("voice_model_id", "git_sha", "turns", "affected_turns", "replies", "joined",
+                   "voice_cues", "incidents"))
+        model, sha = g["voice_model_id"], g["git_sha"]
+        require(model is None or isinstance(model, str) and (model in SPIKES or model in HISTORICAL_MODELS))
+        require(sha is None or isinstance(sha, str) and re.fullmatch("[a-f0-9]{7,40}|[a-f0-9]{64}", sha))
+        require(count(g["turns"]) and g["turns"] > 0)
+        require(all(count(g[k]) and g[k] <= g["turns"] for k in ("affected_turns", "joined")))
+        if g["voice_cues"] is not None:
+            fields(g["voice_cues"], VOICE_CUES)
+            require(all(map(count, g["voice_cues"].values())))
+        d = g["replies"]
+        fields(d, ("n", "p50", "p95", "max"))
+        require(count(d["n"]) and d["n"] <= g["turns"])
+        require(all(count(d[k]) if d["n"] else d[k] is None for k in ("p50", "p95", "max")))
+        require(isinstance(g["incidents"], list) and len(g["incidents"]) <= 3)
+        for c in g["incidents"]:
+            fields(c, ("activities", "signals", "language", "count", "latest", "nearby"))
+            labels(c["activities"], BRIEF_ACTIVITIES)
+            labels(c["signals"], BRIEF_SIGNALS)
+            require(c["signals"] and count(c["count"]) and c["count"] > 0)
+            require(isinstance(c["language"], str) and c["language"] in HOUSEHOLD_SCRIPTS | {"mixed", "empty", "unknown"})
+            for name in ("latest", "nearby"):
+                if name == "nearby" and c[name] is None:
+                    continue
+                fields(c[name], TIMINGS)
+                require(all(n is None or count(n) for n in c[name].values()))
+        shown = sum(c["count"] for c in g["incidents"])
+        require(shown <= g["affected_turns"] and (shown == g["affected_turns"] or len(g["incidents"]) == 3))
+    require(data["status"] == brief_status(data))
+
+
+def format_brief(data):
+    validate_brief(data)
+    if not data["groups"]:
+        return "No turns in this window. Voice performance is unknown."
+    lines, checks = [], set()
+    for g in data["groups"]:
+        turns, affected, d = g["turns"], g["affected_turns"], g["replies"]
+        lines.append(f"{g['git_sha'] or 'unknown build'} · {g['voice_model_id'] or 'unknown model'}"
+                     f" · {affected}/{turns} turns flagged · {g['joined']} matched to history")
+        lines.append(f"  Speech end to first reply audio · p50 {d['p50']} ms · p95 {d['p95']} ms"
+                     f" · {d['n']} measured" if d["n"] else "  No measured speech-end to reply intervals")
+        cues = g["voice_cues"]
+        lines.append(f"  Mixer cues · wake {cues['wake']} · thinking {cues['thinking']} · end {cues['conversation_end']}"
+                     if cues else "  No mixer cues recorded")
+        for c in g["incidents"]:
+            tags = c["activities"]
+            labels = ", ".join(s.replace("_", " ") for s in c["signals"])
+            lines.append(f"  {c['count']}× {' + '.join(tags) or 'other'} ({c['language']}) · {labels}")
+            latest, nearby = c["latest"], c["nearby"]
+            if nearby:
+                lines.append(f"    {'Interval (ms)':28} {'Latest':>7} {'Nearby unflagged':>17} {'Diff':>8}")
+                for k, name in TIMINGS.items():
+                    a, b = latest[k], nearby[k]
+                    if a is None and b is None:
+                        continue
+                    delta = "—" if None in (a, b) else f"{a - b:+d}" if a != b else "0"
+                    lines.append(f"    {name:28} {a if a is not None else '—':>7} {b if b is not None else '—':>17} {delta:>8}")
+            else:
+                lines.extend(f"    {name} · {latest[k]} ms" for k, name in TIMINGS.items() if latest[k] is not None)
+            for tag in tags:
+                if tag != "other":
+                    checks.add("conversation" if tag == "speech-without-tool" else tag)
+        rest = affected - sum(c["count"] for c in g["incidents"])
+        if rest:
+            lines.append(f"  {rest} more flagged turns in other patterns")
+    if data["search_depleted"]:
+        lines.append(f"Search credits depleted on {data['search_depleted']} calls. Check the search account separately.")
+    if checks:
+        lines.append("Offline check from the Quack repo · python3 tools/quack-eval.py --gate regressions " +
+                     " ".join("--activity " + tag for tag in sorted(checks)))
+    return "\n".join(lines)
 
 
 def spike_result(model, process):
@@ -1157,12 +1350,69 @@ def household_self_test(check, request, announced):
         check.assertEqual(grade([stop, other], *words)["signals"]["rewake_after_partial_action"], 0)
 
 
+def brief_self_test(check, now):
+    from copy import deepcopy
+
+    def brief(*rows, history=None):
+        return summarize(json.dumps(rows), 600, now, history, brief=True)
+
+    start = "2026-01-01T23:59:00Z"
+    sample = dict(started_at=start, status="ok", turn_id=900001, trigger="live", source_index=1,
+                  git_sha="abc1234", voice_model_id="grok-voice-latest", input_transcript_class="en",
+                  saw_input_transcript=True, scrubbed_summary="PRIVATE", voice_cues=["wake"],
+                  tools=[dict(tool="music.play", ok=True, started_ms=500, duration_ms=200,
+                              action_summary="PRIVATE")], local_vad_eos_ms=400, tool_call_ms=500,
+                  tool_done_ms=700, first_audio_ms=1000)
+    late = dict(sample, started_at="2026-01-01T23:59:25Z", turn_id=900002,
+                first_audio_ms=3500, voice_cues=["wake", "thinking", "thinking", "conversation_end"])
+    other = dict(sample, started_at="2026-01-01T23:59:24Z", source_index=2, first_audio_ms=1100)
+    result = brief(sample, late, late, other, dict(other, input_transcript_class="ru", turn_id=900003,
+                                                 source_index=1, first_audio_ms=1200))
+    check.assertEqual(result["status"], "attention")
+    group, = result["groups"]
+    check.assertEqual((group["turns"], group["affected_turns"]), (4, 1))
+    check.assertEqual(group["voice_cues"], dict(wake=4, thinking=2, conversation_end=1))
+    case, = group["incidents"]
+    check.assertEqual(case["latest"], dict(local_to_audio_ms=3100, endpoint_to_audio_ms=None, tool_ms=200,
+                                           local_to_tool_ms=100, tool_to_audio_ms=2800, local_to_receipt_ms=300))
+    check.assertEqual(case["nearby"]["local_to_audio_ms"], 600)
+    check.assertIn("--activity music-media", format_brief(result))
+    check.assertIn("+2500", format_brief(result))
+    for secret in ("PRIVATE", "900001", start):
+        check.assertNotIn(secret, json.dumps(result) + format_brief(result))
+    check.assertEqual(brief(sample)["status"], "observed")
+    check.assertEqual(brief()["status"], "unknown")
+    check.assertEqual(brief(dict(sample, voice_model_id="PRIVATE"))["status"], "unknown")
+    cue = brief(dict(sample, first_audio_ms=None, voice_cues=["thinking"]))
+    check.assertEqual(cue["groups"][0]["replies"]["n"], 0)
+    check.assertEqual(cue["status"], "unknown")
+    check.assertIsNone(brief(other, late)["groups"][0]["incidents"][0]["nearby"])
+    check.assertEqual(brief(dict(sample, tools=[], first_audio_ms=None, audio_chunks_pre_tool=0,
+                                 audio_chunks_post_tool=0, output_transcript_class="empty"))["status"], "attention")
+    many = brief(*(dict(sample, turn_id=i, error_kind=code) for i, code in enumerate(sorted(ERROR_KINDS))))
+    check.assertEqual(len(many["groups"][0]["incidents"]), 3)
+    check.assertIn("more flagged turns", format_brief(many))
+    # The controller revalidates every field before printing a remote summary.
+    for field in ("raw", "git_sha", "voice_cues", "voice_model_id", "turns"):
+        invalid = deepcopy(result)
+        invalid["groups"][0][field] = "PRIVATE"
+        with check.assertRaises(ValueError):
+            validate_brief(invalid)
+    for field in ("signals", "activities", "language", "latest", "nearby"):
+        invalid = deepcopy(result)
+        incident = invalid["groups"][0]["incidents"][0]
+        incident[field] = ["PRIVATE"] if isinstance(incident[field], list) else {"raw": "PRIVATE"}
+        with check.assertRaises(ValueError):
+            format_brief(invalid)
+
+
 def self_test():
     from unittest import TestCase
     from unittest.mock import patch
 
     check = TestCase()
     now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    brief_self_test(check, now)
     pair = dict(same_duration=True, same_literal_label=False, same_normalized_label=True,
                 distinct_receipt_targets=True)
     repeat = dict(started_at="2026-01-01T23:59:00Z", status="ok", turn_id=1,
@@ -1579,18 +1829,43 @@ def main():
     parser.add_argument("--since", type=duration, default="24h", help="e.g. 6h, 30m, 7d (default 24h)")
     parser.add_argument("--json", action="store_true", help="compact JSON")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--brief", action="store_true",
+                      help="summarize traces on stdin or read the active trace ring and optional local history with --state-dir")
     mode.add_argument("--live", action="store_true", help="probe each affected model once, silently")
     mode.add_argument("--self-test", action="store_true", help="run offline synthetic checks")
     mode.add_argument("--household", action="store_true",
                       help="read local traces and history in memory, emit aggregate signals only")
-    parser.add_argument("--until", help="end of --household window, ISO 8601 with UTC offset")
+    parser.add_argument("--until", help="end of --household or --brief window, ISO 8601 with UTC offset")
     parser.add_argument("--quackctl", metavar="PATH")
-    parser.add_argument("--state-dir", metavar="DIR", help="local OAuth state for Codex and xAI")
+    parser.add_argument("--state-dir", metavar="DIR", help="local state directory for --brief, --household or --live")
     parser.add_argument("--dialogue-fixtures", metavar="DIR",
                         help="replace Grok/GPT smoke probes with one affected synthetic scene each")
     args = parser.parse_args()
-    if args.until and not args.household:
-        parser.error("--until requires --household")
+    if args.until and not (args.household or args.brief):
+        parser.error("--until requires --household or --brief")
+    if args.brief:
+        if args.quackctl or args.dialogue_fixtures:
+            parser.error("--brief is offline and cannot run probes")
+        try:
+            now = datetime.fromisoformat(args.until.replace("Z", "+00:00")) if args.until else datetime.now(timezone.utc)
+            history = None
+            if args.state_dir:
+                root = Path(args.state_dir)
+                raw = (root / "voice-traces.jsonl").read_text(encoding="utf8")
+                if (root / "conversations.json").is_file():
+                    history = json.loads((root / "conversations.json").read_bytes(), object_pairs_hook=unique_object)
+                if not raw.strip():
+                    raw = "[]"
+            else:
+                raw = read_input()
+            if now.utcoffset() is None or history is not None and not isinstance(history, list):
+                raise ValueError
+            result = summarize(raw, args.since, now, history, brief=True)
+        except (ValueError, TypeError, AttributeError, KeyError, OverflowError, OSError, RecursionError):
+            print('{"error":"invalid_trace_input"}' if args.json else "Missing or invalid trace input.")
+            return 2
+        print(json.dumps(result, sort_keys=True) if args.json else format_brief(result))
+        return int(result["status"] != "observed")
     if args.household:
         if not args.state_dir or args.quackctl or args.dialogue_fixtures:
             parser.error("--household requires only --state-dir for local input")
