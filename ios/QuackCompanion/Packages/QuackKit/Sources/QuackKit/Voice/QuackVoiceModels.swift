@@ -186,9 +186,11 @@ public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
     public let tool: String
     public var isCompleted: Bool
     public var succeeded: Bool
+    public var timerID: String?
     public var timerEndDate: Date?
     public var timerLabel: String?
     public var undoPrompt: String?
+    public var isUndoRequested = false
     public var isUndone: Bool
 
     public init(
@@ -221,13 +223,24 @@ public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
     /// A request such as "undo the last change" belongs to just one card.
     /// Check the live list at release as well as when drawing the action.
     public func canRequestUndo(in badges: [Self], at now: Date) -> Bool {
-        guard isCompleted, succeeded, !isUndone, let undoPrompt, !undoPrompt.isEmpty else { return false }
+        guard isCompleted, succeeded, !isUndone, !isUndoRequested, let undoPrompt, !undoPrompt.isEmpty else { return false }
         if let timerEndDate, timerEndDate <= now { return false }
         let unnamedTimer = tool == "timer.set" && (timerLabel ?? "").isEmpty
         return badges.last { other in
             guard other.isCompleted && other.succeeded else { return false }
+            if tool == "home.set" || tool == "home.control", other.tool == "home.scene" { return true }
             return unnamedTimer ? other.tool == tool : other.undoPrompt == undoPrompt
         } == self
+    }
+
+    /// A successful send only queues a request. The actual tool receipt identifies the timer.
+    @discardableResult
+    public mutating func confirmTimerCancellation(id: String) -> Bool {
+        guard tool == "timer.set", !id.isEmpty, timerID == id, !isUndone else { return false }
+        isUndoRequested = false
+        isUndone = true
+        timerEndDate = nil
+        return true
     }
 
     /// Deterministic 1-tap undo instruction for reversible home, sound, media, and timer actions.
@@ -242,7 +255,7 @@ public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
             return "Stop playing sounds."
         case "music.play", "youtube.play":
             return "Stop playback."
-        case let t where t.hasPrefix("home."):
+        case "home.set", "home.control":
             return "Undo the last smart home change you just made."
         default:
             return nil
@@ -256,7 +269,8 @@ public enum QuackVoiceEngineEvent: Equatable, Sendable {
     case inputCaption(String)
     case outputCaption(String)
     case toolCall(callId: String, tool: String)
-    case toolResult(callId: String, tool: String, ok: Bool, timerSeconds: TimeInterval? = nil, timerLabel: String? = nil)
+    case toolResult(callId: String, tool: String, ok: Bool, timerSeconds: TimeInterval? = nil,
+                    timerLabel: String? = nil, timerID: String? = nil)
     case bargeIn
     case turnComplete(closure: String)
     case error(String)
@@ -293,8 +307,10 @@ public enum QuackVoiceEngineEvent: Equatable, Sendable {
             let ok = (obj["ok"] as? Bool) ?? false
             var timerSecs: TimeInterval?
             var timerLabel: String?
+            var timerID: String?
             if tool == "timer.set", ok, let output = obj["output"] as? [String: Any] {
                 let timerObj = (output["timer"] as? [String: Any]) ?? output
+                timerID = timerObj["id"] as? String
                 if let secs = (timerObj["remaining_secs"] as? NSNumber)?.doubleValue
                     ?? (timerObj["duration_secs"] as? NSNumber)?.doubleValue
                     ?? (timerObj["seconds"] as? NSNumber)?.doubleValue,
@@ -304,8 +320,12 @@ public enum QuackVoiceEngineEvent: Equatable, Sendable {
                 if let lbl = timerObj["label"] as? String, !lbl.isEmpty {
                     timerLabel = lbl
                 }
+            } else if tool == "timer.cancel", ok, let output = obj["output"] as? [String: Any],
+                      let cancelled = output["cancelled"] as? [String: Any] {
+                timerID = cancelled["id"] as? String
             }
-            return .toolResult(callId: callId, tool: tool, ok: ok, timerSeconds: timerSecs, timerLabel: timerLabel)
+            return .toolResult(callId: callId, tool: tool, ok: ok, timerSeconds: timerSecs,
+                               timerLabel: timerLabel, timerID: timerID)
         case "barge_in":
             return .bargeIn
         case "turn_complete":

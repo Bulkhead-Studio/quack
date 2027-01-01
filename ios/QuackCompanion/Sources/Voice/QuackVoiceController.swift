@@ -228,7 +228,8 @@ final class QuackVoiceController {
                     resetOutputCaptionOnNextDelta = false
                     visionUtteranceTrigger.resetForNewSession()
                     outputLevel = 0
-                    toolBadges = []
+                    // An Undo from an idle screen opens a new turn. Retain its original card.
+                    toolBadges.removeAll { !$0.isUndoRequested }
                     phase = .connecting
                     haptics.playWake()
                     syncLiveActivity()
@@ -321,15 +322,29 @@ final class QuackVoiceController {
     func undoToolBadge(_ badge: VoiceToolBadge) async {
         guard badge.canRequestUndo(in: toolBadges, at: .now),
               let undoPrompt = badge.undoPrompt, let index = toolBadges.firstIndex(of: badge) else { return }
-        toolBadges[index].isUndone = true
-        toolBadges[index].timerEndDate = nil
-        haptics.playCancel()
-        syncLiveActivity()
         if isDemoMode {
+            toolBadges[index].isUndone = true
+            toolBadges[index].timerEndDate = nil
             outputCaption = badge.timerEndDate == nil ? "Undone" : "\(badge.displayLabel) timer canceled."
+            haptics.playCancel()
+            syncLiveActivity()
             return
         }
-        await sendText(undoPrompt)
+        var requested = badge
+        requested.isUndoRequested = true
+        toolBadges[index] = requested
+        errorMessage = nil
+        let failure = badge.tool == "timer.set" ? "Couldn’t send the cancellation. Try again." : "Couldn’t send Undo. Try again."
+        await sendText(undoPrompt, failureMessage: failure)
+        if errorMessage != nil || !phase.isActive, let current = toolBadges.firstIndex(of: requested) {
+            toolBadges[current].isUndoRequested = false
+        }
+    }
+
+    private func clearUndoRequests() {
+        for index in toolBadges.indices where toolBadges[index].isUndoRequested {
+            toolBadges[index].isUndoRequested = false
+        }
     }
 
     func ensureLiveActivityOnForeground() {
@@ -342,7 +357,7 @@ final class QuackVoiceController {
         activityManager.ensureActiveOnForeground()
     }
 
-    func sendText(_ text: String) async {
+    func sendText(_ text: String, failureMessage: String? = nil) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if isCameraStreaming {
@@ -359,9 +374,10 @@ final class QuackVoiceController {
             return
         }
         do {
-            try await backend?.sendTextTurn(trimmed)
+            guard let backend else { throw RustVoiceBackendError.ffiUnavailable }
+            try await backend.sendTextTurn(trimmed)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = failureMessage ?? error.localizedDescription
         }
     }
 
@@ -383,6 +399,7 @@ final class QuackVoiceController {
     }
 
     func stop() {
+        clearUndoRequests()
         demoTask?.cancel()
         demoTask = nil
         isHoldToTalkActive = false
@@ -442,6 +459,7 @@ final class QuackVoiceController {
         stopCameraVision()
         micLevel = 0
         outputLevel = 0
+        clearUndoRequests()
         errorMessage = "The microphone stopped responding."
         phase = .error
         haptics.playToolDone(succeeded: false)
@@ -455,6 +473,7 @@ final class QuackVoiceController {
             if newPhase != .speaking {
                 outputLevel = 0
             }
+            if !newPhase.isActive { clearUndoRequests() }
             if newPhase == .idle {
                 admission.cancel()
                 audioIO.stop()
@@ -482,11 +501,12 @@ final class QuackVoiceController {
         case .toolCall(let callId, let tool):
             toolBadges.append(VoiceToolBadge(id: callId, tool: tool))
             syncLiveActivity()
-        case .toolResult(let callId, let tool, let ok, let timerSecs, let timerLabel):
+        case .toolResult(let callId, let tool, let ok, let timerSecs, let timerLabel, let timerID):
             if let idx = toolBadges.firstIndex(where: { $0.id == callId }) {
                 toolBadges[idx].isCompleted = true
                 toolBadges[idx].succeeded = ok
                 toolBadges[idx].timerLabel = timerLabel
+                if tool == "timer.set" { toolBadges[idx].timerID = timerID }
                 if let timerSecs, timerSecs > 0 {
                     toolBadges[idx].timerEndDate = Date().addingTimeInterval(timerSecs)
                 }
@@ -494,9 +514,16 @@ final class QuackVoiceController {
                     toolBadges[idx].undoPrompt = VoiceToolBadge.defaultUndoPrompt(for: tool, timerLabel: timerLabel)
                 }
             }
+            if tool == "timer.cancel", ok, let timerID,
+               let original = toolBadges.lastIndex(where: { $0.tool == "timer.set" && $0.timerID == timerID }),
+               toolBadges[original].confirmTimerCancellation(id: timerID) {
+                // The original card now shows the outcome. Avoid a second generic cancellation row.
+                toolBadges.removeAll { $0.id == callId && $0.tool == "timer.cancel" }
+            }
             haptics.playToolDone(succeeded: ok)
             syncLiveActivity(urgent: true)
         case .bargeIn:
+            clearUndoRequests()
             audioIO.flushPlayback()
             outputCaption = ""
             outputLevel = 0
@@ -504,6 +531,7 @@ final class QuackVoiceController {
             haptics.playBargeIn()
             syncLiveActivity(urgent: true)
         case .turnComplete(let closure):
+            clearUndoRequests()
             outputLevel = 0
             resetOutputCaptionOnNextDelta = true
             visionUtteranceTrigger.markAssistantReplyOrTurnBoundary()
@@ -513,6 +541,7 @@ final class QuackVoiceController {
             }
             syncLiveActivity(urgent: true)
         case .error(let message):
+            clearUndoRequests()
             if let id = admission.cancel() { backend?.stopVoiceTurn(id) }
             isHoldToTalkActive = false
             errorMessage = message

@@ -341,7 +341,7 @@ struct QuackVoiceView: View {
             ForEach(voice.toolBadges) { badge in
                 QuackBentoCard(role: .panel, padding: 12) {
                     HStack(spacing: 10) {
-                        if !badge.isCompleted {
+                        if !badge.isCompleted || badge.isUndoRequested {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(systemName: badge.isUndone ? "arrow.uturn.backward.circle.fill"
@@ -355,6 +355,11 @@ struct QuackVoiceView: View {
                                 .font(QuackFont.body())
                                 .foregroundStyle(badge.isUndone ? palette.idleInk.color : palette.inkWhite.color)
                                 .strikethrough(badge.isUndone)
+                            if badge.isUndoRequested {
+                                Text(badge.tool == "timer.set" ? "Cancel requested" : "Undo requested")
+                                    .font(QuackFont.caption())
+                                    .foregroundStyle(palette.idleInk.color)
+                            }
                             if let end = badge.timerEndDate, !badge.isUndone, end > now {
                                 Text(timerInterval: now...end, countsDown: true)
                                     .font(QuackFont.caption().monospacedDigit())

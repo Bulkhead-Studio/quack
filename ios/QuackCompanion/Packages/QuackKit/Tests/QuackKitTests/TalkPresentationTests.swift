@@ -61,6 +61,49 @@ struct TalkPresentationTests {
         #expect(!pasta.canRequestUndo(in: cards, at: now))
     }
 
+    @Test func onlyHomeChangesOfferUndo() {
+        for tool in ["home.list", "home.get", "home.scene"] {
+            #expect(VoiceToolBadge.defaultUndoPrompt(for: tool, timerLabel: nil) == nil)
+        }
+        let light = VoiceToolBadge(id: "light", tool: "home.set", isCompleted: true,
+                                   undoPrompt: VoiceToolBadge.defaultUndoPrompt(for: "home.set", timerLabel: nil))
+        let scene = VoiceToolBadge(id: "scene", tool: "home.scene", isCompleted: true)
+        #expect(!light.canRequestUndo(in: [light, scene], at: .now))
+    }
+
+    @Test func cancellationNeedsTheMatchingTimerReceipt() throws {
+        let started = try #require(QuackVoiceEngineEvent.decode(
+            fromJSONString: #"{"type":"tool_result","turn_id":7,"call_id":"a","tool":"timer.set","ok":true,"output":{"timer":{"id":"first","label":"Tea","duration_secs":60}}}"#
+        ))
+        #expect(started.event == .toolResult(callId: "a", tool: "timer.set", ok: true,
+                                              timerSeconds: 60, timerLabel: "Tea", timerID: "first"))
+        let cancelled = try #require(QuackVoiceEngineEvent.decode(
+            fromJSONString: #"{"type":"tool_result","turn_id":7,"call_id":"b","tool":"timer.cancel","ok":true,"output":{"cancelled":{"id":"second","label":"Tea"}}}"#
+        ))
+        #expect(cancelled.event == .toolResult(callId: "b", tool: "timer.cancel", ok: true, timerID: "second"))
+        let failed = try #require(QuackVoiceEngineEvent.decode(
+            fromJSONString: #"{"type":"tool_result","turn_id":7,"call_id":"c","tool":"timer.cancel","ok":false,"output":{"cancelled":{"id":"first"}}}"#
+        ))
+        #expect(failed.event == .toolResult(callId: "c", tool: "timer.cancel", ok: false))
+        let end = Date.now.addingTimeInterval(60)
+        var card = VoiceToolBadge(id: "a", tool: "timer.set", isCompleted: true, timerEndDate: end,
+                                  timerLabel: "Tea", undoPrompt: "Cancel the Tea timer.")
+        card.timerID = "first"
+        card.isUndoRequested = true
+        #expect(!card.canRequestUndo(in: [card], at: .now))
+        let other = card.confirmTimerCancellation(id: "second")
+        #expect(!other)
+        #expect(card.timerEndDate == end)
+        #expect(!card.isUndone)
+        card.isUndoRequested = false
+        #expect(card.canRequestUndo(in: [card], at: .now))
+        let matched = card.confirmTimerCancellation(id: "first")
+        #expect(matched)
+        #expect(card.timerEndDate == nil)
+        #expect(card.isUndone)
+        #expect(!card.canRequestUndo(in: [card], at: .now))
+    }
+
     @Test func phasesDistinguishStoppingFromInterrupting() {
         #expect(QuackVoicePhase.idle.actionLabel == "Start talking")
         #expect(QuackVoicePhase.connecting.actionLabel == "Cancel connection")
