@@ -1302,47 +1302,50 @@ fn muted_mic_status_row_clears_localized_clock_date_and_weather() {
     w.set_mic_off_line("Microphone off".into());
     w.set_mic_off(true);
 
-    let find_text = |tree: &serde_json::Value, label: &str| {
-        tree["elements"]
+    let text_bounds = |tree: &serde_json::Value, label: &str| -> Option<[f64; 4]> {
+        let el = tree["elements"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|el| el["label"] == label && el["role"] == "Text")
-            .cloned()
+            .find(|el| el["label"] == label && el["role"] == "Text")?;
+        Some(serde_json::from_value(el["bounds"].clone()).unwrap())
     };
+    // The header can stack the labels or place them side by side in either reading direction.
+    let separated = |[x, y, w, h]: [f64; 4], [u, v, a, b]: [f64; 4]| {
+        x + w + 8.0 <= u || u + a + 8.0 <= x || y + h + 8.0 <= v || v + b + 8.0 <= y
+    };
+    let timer = [crate::ui::TimerLineView {
+        id: "tea".into(),
+        name: "Tea".into(),
+        left: "04:32".into(),
+        detail: String::new(),
+        remaining: 0.5,
+        paused: false,
+    }];
 
     for (width, height) in [(1280.0_f32, 800.0_f32), (800.0_f32, 1280.0_f32)] {
         Screen::window(&w).set_size(LogicalSize::new(width, height));
-        w.set_active_timer_glance_text("".into());
-        w.invoke_reveal_clock_controls();
-
-        let (tree, _) = w.qa_ui_tree();
-        let mic_el = find_text(&tree, "Microphone off").expect("muted mic status label present");
-        let date_el = find_text(&tree, "Wednesday 30 September").expect("clock date label present");
-        let status_bottom = mic_el["bounds"][1].as_f64().unwrap() + mic_el["bounds"][3].as_f64().unwrap();
-        let date_top = date_el["bounds"][1].as_f64().unwrap();
-        let date_right = date_el["bounds"][0].as_f64().unwrap() + date_el["bounds"][2].as_f64().unwrap();
-        let mic_left = mic_el["bounds"][0].as_f64().unwrap();
-        assert!(
-            status_bottom + 8.0 <= date_top || date_right + 8.0 <= mic_left,
-            "muted mic status ({mic_el:?}) must clear clock date ({date_el:?}) in {width}x{height}"
-        );
-
-        // With an active timer glance pill stacked above, status row and date must still stay clear.
-        w.set_active_timer_glance_text("4:32".into());
-        let (tree_timer, _) = w.qa_ui_tree();
-        let mic_timer = find_text(&tree_timer, "Microphone off").expect("muted mic visible with timer pill");
-        let date_timer = find_text(&tree_timer, "Wednesday 30 September").expect("clock date visible with timer pill");
-        let timer_status_bottom =
-            mic_timer["bounds"][1].as_f64().unwrap() + mic_timer["bounds"][3].as_f64().unwrap();
-        let timer_date_top = date_timer["bounds"][1].as_f64().unwrap();
-        let timer_date_right =
-            date_timer["bounds"][0].as_f64().unwrap() + date_timer["bounds"][2].as_f64().unwrap();
-        let timer_mic_left = mic_timer["bounds"][0].as_f64().unwrap();
-        assert!(
-            timer_status_bottom + 8.0 <= timer_date_top || timer_date_right + 8.0 <= timer_mic_left,
-            "with timer glance pill, mic status ({mic_timer:?}) must clear date ({date_timer:?}) in {width}x{height}"
-        );
+        for active in [false, true] {
+            Screen::set_quack_timer_rows(&w, if active { &timer } else { &[] });
+            w.invoke_reveal_clock_controls();
+            slint::platform::update_timers_and_animations();
+            let (tree, _) = w.qa_ui_tree();
+            let mic = text_bounds(&tree, "Microphone off").expect("muted mic status label present");
+            let date = text_bounds(&tree, "Wednesday 30 September").expect("clock date label present");
+            assert!(
+                separated(mic, date),
+                "mic {mic:?} must clear date {date:?} in {width}x{height}, timer={active}"
+            );
+            let weather = text_bounds(&tree, "22°");
+            assert_eq!(weather.is_some(), width > height && !active);
+            assert_eq!(text_bounds(&tree, "Tea").is_some(), active);
+            if let Some(other) = weather.or_else(|| text_bounds(&tree, "Tea")) {
+                assert!(
+                    separated(mic, other) && separated(date, other),
+                    "mic {mic:?} and date {date:?} must clear {other:?} in {width}x{height}, timer={active}"
+                );
+            }
+        }
     }
 }
 
