@@ -35,10 +35,10 @@ Default to **zero new provider calls**. Test each fix locally, then validate a c
 - **0** Use readback and backup for supported settings. Skip device builds for docs and controller-only changes.
 - **1** For isolated visual edits, verify both orientations and the focused UI tests. Reuse only proven unchanged checks.
 - **2** For device behavior, audio, packaging or OS changes, run silent local checks and the relevant recovery tests. Include `--with-os` for overlays.
-- **3** For replayed voice behavior, re-score existing paired evidence for the active providers. Each missing family comparison needs separate approval for up to 390 turns across all devices.
-- **4** Only an explicit `--full-release` requests all models, profiles and targets. From scratch that covers 2,440 turns. It grants no spending authority.
+- **3** For replayed voice behavior, re-score existing paired evidence for the active providers. When a required family comparison is missing and credits suffice, run bounded paired trials (up to 390 turns per active provider across all devices) autonomously without pausing to ask for approval—only when genuinely needed.
+- **4** Only an explicit `--full-release` requests all models, profiles and targets. From scratch that covers 2,440 turns; run only when needed and credits suffice.
 
-Keep all required receipt checks. The fleet controller deploys verified UI-only updates in parallel by default. Keep per-device boot checks and rollback. For other builds or `--rolling`, verify the canary before continuing. Never automatically sign in, switch providers, retry trials or request paid review. Follow [household validation](.agents/skills/quack-diagnostics/SKILL.md#household-validation) for the separate budget preview and approval process.
+Keep all required receipt checks. The fleet controller deploys verified UI-only updates in parallel by default. Keep per-device boot checks and rollback. For other builds or `--rolling`, verify the canary before continuing. Never automatically sign in, switch providers, retry failed trials blindly, or request paid review. Follow [household validation](.agents/skills/quack-diagnostics/SKILL.md#household-validation) for the preflight budget preview, bounded execution, and stop conditions.
 
 ## Rules Automated Checks Cannot Catch
 
