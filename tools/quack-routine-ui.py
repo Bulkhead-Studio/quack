@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 from PIL import Image
@@ -79,10 +80,15 @@ def run(directory):
            "--no-default-features", "--features", "fbdev,gpu,qa,webrtc-system",
            "--test", "quack_touch_navigation", "--test", "quack_ui_render", "--test", "quack_ui_v3_apps_render",
            "--", "--test-threads=1", "--exact", *TESTS]
+    return check(directory, started_ns, cargo_output(directory, cmd, env))
+
+
+def cargo_output(directory, cmd, env):
+    # Native libraries can warn on stderr between libtest's test name and its verdict.
     log = directory / "cargo.log"
-    with log.open("x") as stream:
-        subprocess.run(cmd, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
-    return check(directory, started_ns, log.read_text(errors="replace"))
+    with log.open("x") as stream, (directory / "cargo.stderr.log").open("x") as diagnostics:
+        subprocess.run(cmd, cwd=ROOT, env=env, stdout=stream, stderr=diagnostics, check=True)
+    return log.read_text(errors="replace")
 
 
 def self_test():
@@ -98,7 +104,15 @@ def self_test():
             image.putpixel((10, 10), (255, 255, 255))
             for screen in REQUIRED:
                 image.save(out / (screen.format(name) + ".png"))
-        result = check(out, 0, log)
+        prefix, verdict = log.split(" ... ", 1)
+        noisy = ("import sys\n"
+                 "print(sys.argv[1], end='', flush=True)\n"
+                 "print('runtime warning', file=sys.stderr, flush=True)\n"
+                 "print(sys.argv[2], end='')\n")
+        captured = cargo_output(out, [sys.executable, "-c", noisy, prefix + " ... ", verdict], os.environ)
+        test.assertEqual(captured, log)
+        test.assertIn("runtime warning", (out / "cargo.stderr.log").read_text())
+        result = check(out, 0, captured)
         test.assertEqual(result["captures"], 2 * len(REQUIRED))
         with test.assertRaises(ValueError):
             check(out, 0, log.replace("ok", "FAILED", 1))
@@ -121,7 +135,7 @@ def self_test():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, help="Parent directory for a fresh run with PNGs and cargo.log")
+    parser.add_argument("--out", type=Path, help="Parent directory for a fresh run with PNGs, cargo.log and cargo.stderr.log")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
