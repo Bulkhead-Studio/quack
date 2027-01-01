@@ -565,6 +565,7 @@ def build_startup_welcome_html(tokens: dict) -> str:
 
 
 def build_companion_manifest(tokens: dict) -> str:
+    citrus = tokens["palettes"]["citrus"]
     manifest = {
         "name": f"{tokens['brand']['name']} Companion",
         "short_name": tokens["brand"]["short_name"],
@@ -572,8 +573,8 @@ def build_companion_manifest(tokens: dict) -> str:
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
-        "background_color": tokens["colors"]["obsidian"],
-        "theme_color": tokens["colors"]["obsidian"],
+        "background_color": citrus["plate_upper"],
+        "theme_color": citrus["screen_bg"],
         "icons": [
             {
                 "src": "/icon.svg",
