@@ -1833,23 +1833,40 @@ fn display_focal(photo: &SlidePhoto, pixels: Option<&PhotoPixels>) -> (f32, f32)
         let d = a.r.abs_diff(b.r).max(a.g.abs_diff(b.g)).max(a.b.abs_diff(b.b));
         u32::from(d.saturating_sub(16).min(MAX_CONTRAST)).pow(2)
     };
-    let mut columns = [0u32; N];
-    let mut rows = [0u32; N];
-    for y in 1..N - 1 {
-        for x in 1..N - 1 {
-            let edge = contrast(sample(x - 1, y), sample(x + 1, y))
-                + contrast(sample(x, y - 1), sample(x, y + 1));
-            columns[x] += edge;
-            rows[y] += edge;
+    // Remove contrast common to a whole line. A horizon or door frame can
+    // otherwise outweigh the subject and pull the crop back to the middle.
+    fn accumulate(
+        along: &mut [u32; N],
+        across: &mut [u32; N],
+        edge: impl Fn(usize, usize) -> u32,
+    ) {
+        for i in 1..N - 1 {
+            let mut line = [0; N];
+            for j in 1..N - 1 {
+                line[j] = edge(i, j);
+            }
+            let mean = line.iter().sum::<u32>() / (N - 2) as u32;
+            for j in 1..N - 1 {
+                let weight = line[j].saturating_sub(mean);
+                along[i] += weight;
+                across[j] += weight;
+            }
         }
     }
-    let total: u32 = columns.iter().sum();
-    if total < 8 * u32::from(MAX_CONTRAST).pow(2) {
-        return stored;
-    }
-    // Center the middle 80% of the edge energy on each axis. Keep the original framing
-    // for diffuse scenes or widely separated subjects that have no clear center.
+    let mut columns = [0; N];
+    let mut rows = [0; N];
+    accumulate(&mut columns, &mut rows, |x, y| contrast(sample(x - 1, y), sample(x + 1, y)));
+    accumulate(&mut rows, &mut columns, |y, x| contrast(sample(x, y - 1), sample(x, y + 1)));
+
+    // Center the middle 80% of above-average detail on each axis. Preserve
+    // the stored point for weak signals or widely separated subjects.
     let center = |weights: &[u32; N], fallback: f32| {
+        let mean = weights.iter().sum::<u32>() / (N - 2) as u32;
+        let weights = weights.map(|v| v.saturating_sub(mean));
+        let total = weights.iter().sum::<u32>();
+        if total < 8 * u32::from(MAX_CONTRAST).pow(2) {
+            return fallback;
+        }
         let mut sum = 0;
         let mut first = 0;
         for (i, &weight) in weights.iter().enumerate() {

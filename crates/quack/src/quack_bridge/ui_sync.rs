@@ -445,11 +445,7 @@ impl QuackApplianceController {
                 );
                 let already_showing = screen.is_sounds_overlay_active();
                 screen.set_sounds_pinned(ctx.sounds.is_pack_pinned(&active_sound.pack_id));
-                screen.set_sounds_framing(
-                    active_sound.focal_x,
-                    active_sound.focal_y,
-                    &active_sound.portrait_mode,
-                );
+                screen.set_sounds_framing(active_sound.focal_x, active_sound.focal_y);
                 if !already_showing {
                     screen.set_sounds_visual_key(&visual_key);
                 }

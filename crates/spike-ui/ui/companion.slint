@@ -887,7 +887,6 @@ export component CompanionWindow inherits Window {
     in property <string> sounds-toast: "";
     in property <float> sounds-focal-x: 0.5;
     in property <float> sounds-focal-y: 0.25;
-    in property <string> sounds-portrait-mode: "cover";
     in-out property <bool> sounds-controls-visible: false;
     callback sounds-again();
     callback sounds-different();
@@ -1392,7 +1391,7 @@ export component CompanionWindow inherits Window {
             root.sounds-open-t = root.sounds-live ? 1.0 : 0.0;
             root.sounds-open-snapping = false;
             if (!root.sounds-live) {
-                root.sounds-cur = { focal-x: 0.5, focal-y: 0.25, portrait-mode: "cover" };
+                root.sounds-cur = { focal-x: 0.5, focal-y: 0.25 };
             }
             if (!root.sounds-ambient-live) {
                 root.ambient-held = { bg: Theme.screen-bg };
@@ -1404,8 +1403,8 @@ export component CompanionWindow inherits Window {
     property <bool> sounds-ambient-live: root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night;
     private property <string> effective-sound-key: root.sounds-visual-key != "" ? root.sounds-visual-key : root.sounds-title;
     private property <bool> sounds-was-live: false;
-    private property <SoundCardSnap> sounds-cur: { focal-x: 0.5, focal-y: 0.25, portrait-mode: "cover" };
-    private property <SoundCardSnap> sounds-prev: { focal-x: 0.5, focal-y: 0.25, portrait-mode: "cover" };
+    private property <SoundCardSnap> sounds-cur: { focal-x: 0.5, focal-y: 0.25 };
+    private property <SoundCardSnap> sounds-prev: { focal-x: 0.5, focal-y: 0.25 };
     private property <string> sounds-flip-mode: "";
     private property <string> sounds-flip-voice-phase: "speaking";
     private property <bool> sounds-flip-snapping: false;
@@ -1449,7 +1448,7 @@ export component CompanionWindow inherits Window {
         triggered => {
             self.running = false;
             if (!root.sounds-live) {
-                root.sounds-cur = { focal-x: 0.5, focal-y: 0.25, portrait-mode: "cover" };
+                root.sounds-cur = { focal-x: 0.5, focal-y: 0.25 };
             }
         }
     }
@@ -1462,7 +1461,6 @@ export component CompanionWindow inherits Window {
             subtitle: root.sounds-subtitle,
             focal-x: root.sounds-focal-x,
             focal-y: root.sounds-focal-y,
-            portrait-mode: root.sounds-portrait-mode,
             generated: root.sounds-generated,
             pinned: root.sounds-pinned,
             key: root.effective-sound-key,
@@ -1537,7 +1535,7 @@ export component CompanionWindow inherits Window {
                 root.sounds-open-snapping = true;
                 root.sounds-open-t = 0.0;
                 root.sounds-open-snapping = false;
-                root.sounds-cur = { focal-x: 0.5, focal-y: 0.25, portrait-mode: "cover" };
+                root.sounds-cur = { focal-x: 0.5, focal-y: 0.25 };
             }
         }
     }
@@ -5878,7 +5876,6 @@ export component CompanionWindow inherits Window {
                 toast: "";
                 focal-x: root.sounds-live ? root.sounds-focal-x : root.sounds-cur.focal-x;
                 focal-y: root.sounds-live ? root.sounds-focal-y : root.sounds-cur.focal-y;
-                portrait-mode: root.sounds-live ? root.sounds-portrait-mode : root.sounds-cur.portrait-mode;
                 presence-near: root.quack-presence-near;
                 controls-visible <=> root.sounds-controls-visible;
                 still: root.quiet-motion;
@@ -5929,7 +5926,6 @@ export component CompanionWindow inherits Window {
                 image: root.sounds-prev.image;
                 focal-x: root.sounds-prev.focal-x;
                 focal-y: root.sounds-prev.focal-y;
-                portrait-mode: root.sounds-prev.portrait-mode;
                 still: root.quiet-motion;
             }
             if sounds-flip-stage.incoming-face: QuackSoundPhotoFace {
@@ -5938,7 +5934,6 @@ export component CompanionWindow inherits Window {
                 image: root.sounds-live ? root.sounds-image : root.sounds-cur.image;
                 focal-x: root.sounds-live ? root.sounds-focal-x : root.sounds-cur.focal-x;
                 focal-y: root.sounds-live ? root.sounds-focal-y : root.sounds-cur.focal-y;
-                portrait-mode: root.sounds-live ? root.sounds-portrait-mode : root.sounds-cur.portrait-mode;
                 still: root.quiet-motion;
             }
         }

@@ -2291,6 +2291,12 @@ impl QuackUiDriver {
             }
             return;
         };
+        log::debug!(
+            event = "sound_photo_framing",
+            matte_hint = active.portrait_mode == "matte",
+            off_center_x = active.focal_x != 0.5;
+            "preparing full-screen focal crop"
+        );
         let (clip_tx, clip_rx) = tokio::sync::oneshot::channel();
         let already_decoded = self
             .sound

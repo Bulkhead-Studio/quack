@@ -683,6 +683,41 @@ fn focal_target(w: u32, h: u32, cx: u32, cy: u32) -> PhotoPixels {
 }
 
 #[test]
+fn automatic_focal_ignores_a_bright_horizon_and_keeps_the_offcenter_subject() {
+    let mut photo = fixture_photo(Path::new(""), "horizon", 0, 0.38);
+    (photo.width, photo.height) = (640, 400);
+    let sky = Rgba8Pixel { r: 248, g: 252, b: 255, a: 255 };
+    for cx in [144, 496] {
+        let mut pixels = focal_target(640, 400, cx, 240);
+        pixels.make_mut_slice()[..640 * 100].fill(sky);
+        let (x, y) = display_focal(&photo, Some(&pixels));
+        assert!((x - cx as f32 / 640.0).abs() < 0.03, "subject at {cx}, got {x}");
+        assert!((y - 0.60).abs() < 0.04, "expected subject below horizon, got {y}");
+    }
+    // The same problem occurs along the other axis in a tall photo.
+    (photo.width, photo.height) = (400, 640);
+    let mut pixels = focal_target(400, 640, 240, 496);
+    for row in pixels.make_mut_slice().chunks_exact_mut(400) {
+        row[..100].fill(sky);
+    }
+    let (x, y) = display_focal(&photo, Some(&pixels));
+    assert!((x - 0.60).abs() < 0.04 && (y - 0.775).abs() < 0.03, "got {x}, {y}");
+}
+
+#[test]
+fn automatic_focal_keeps_the_truck_cab_visible_in_a_portrait_crop() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../spike-ui/fixtures/sounds/dump-truck.png");
+    let pixels = decode_photo_path(&path, SINGLE_MAX_EDGE).unwrap();
+    let mut photo = fixture_photo(Path::new(""), "truck", 0, 0.38);
+    (photo.width, photo.height) = (pixels.width(), pixels.height());
+    let (x, _) = display_focal(&photo, Some(&pixels));
+    // The front bumper and rear edge of the cab span x=646..920 in this 1280×800 photo.
+    let center = x * photo.width as f32;
+    let half_width = photo.height as f32 * (800.0 / 1280.0) / 2.0;
+    assert!(center - half_width <= 646.0 && center + half_width >= 920.0, "cab clipped at {x}");
+}
+
+#[test]
 fn automatic_focal_refines_cached_panes_and_yields_to_same_coordinate_backfill() {
     let mut a = fixture_photo(Path::new(""), "a", 0, 0.38);
     (a.width, a.height) = (640, 400);

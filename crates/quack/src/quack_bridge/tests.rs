@@ -799,9 +799,13 @@ ru = "Утка"
 [[images]]
 id = "img-1"
 path = "duck-1.png"
+focal_x = 0.2
+portrait_mode = "matte"
 [[images]]
 id = "img-2"
 path = "duck-2.png"
+focal_x = 0.8
+portrait_mode = "matte"
 [[takes]]
 id = "take-1"
 path = "duck-1.wav"
@@ -814,23 +818,13 @@ path = "duck-2.wav"
         let samples = vec![0; 12_000];
         audio::wav::write_mono(&pack.join("duck-1.wav"), 24_000, &samples).unwrap();
         audio::wav::write_mono(&pack.join("duck-2.wav"), 24_000, &samples).unwrap();
-        let make_png = |path: &Path, r: u8| {
-            let file = std::fs::File::create(path).unwrap();
-            let mut enc = png::Encoder::new(file, 4, 4);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut writer = enc.write_header().unwrap();
-            let mut px = vec![0u8; 4 * 4 * 4];
-            for chunk in px.chunks_exact_mut(4) {
-                chunk[0] = r;
-                chunk[1] = 80;
-                chunk[2] = 160;
-                chunk[3] = 255;
-            }
-            writer.write_image_data(&px).unwrap();
-        };
-        make_png(&pack.join("duck-1.png"), 200);
-        make_png(&pack.join("duck-2.png"), 40);
+        // Same landscape pixels, different subjects. A centered crop or fitted view
+        // would show both colors instead of filling the screen with the selected half.
+        let photo = image::RgbImage::from_fn(128, 80, |x, _| {
+            image::Rgb([if x < 64 { 200 } else { 40 }, 80, 160])
+        });
+        photo.save(pack.join("duck-1.png")).unwrap();
+        photo.save(pack.join("duck-2.png")).unwrap();
 
         let mut rt_cfg = QuackRuntimeConfig::new(temp.0.clone());
         rt_cfg.locale = quack_agent::state::LocaleConfig {
@@ -843,6 +837,16 @@ path = "duck-2.wav"
         let audio = audio::Audio::start(&config.audio_config(), Box::new(|_| {})).unwrap();
         let (core_tx, _) = std::sync::mpsc::channel();
         let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(800, 1280));
+        Screen::set_still(&prepared.screen, true);
+        let check_frame = |path: &str| {
+            let expected = if path.ends_with("duck-1.png") { 200 } else { 40 };
+            let pixels = prepared.screen.window().take_snapshot().unwrap();
+            for (x, y) in [(20, 300), (780, 300), (20, 640), (780, 640)] {
+                let p = pixels.as_slice()[y * 800 + x];
+                assert_eq!([p.r, p.g, p.b], [expected, 80, 160], "wrong crop at {x},{y}");
+            }
+        };
         let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
         driver.sync_now(&prepared.screen);
 
@@ -865,6 +869,7 @@ path = "duck-2.wav"
             .active()
             .unwrap()
             .visual_path;
+        check_frame(&first_path);
         assert_eq!(
             prepared.screen.get_sounds_subtitle().as_str(),
             "ברווז · Утка"
@@ -901,6 +906,7 @@ path = "duck-2.wav"
             assert!(Instant::now() < deadline, "timed out decoding alternate take");
             std::thread::sleep(Duration::from_millis(5));
         }
+        check_frame(&next_path);
         assert_eq!(
             prepared.screen.get_sounds_subtitle().as_str(),
             "ברווז · Утка"

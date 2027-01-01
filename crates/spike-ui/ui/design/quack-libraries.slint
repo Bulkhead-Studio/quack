@@ -104,14 +104,13 @@ export component AppPhotoCorners inherits Rectangle {
     }
 }
 
-// One crop for the active photo and the two turning card faces.
+// Playback and both flip faces always fill the display around the photo's focal point.
+// A pack's matte hint only applies to library cards.
 export component QuackSoundPhotoFace inherits Rectangle {
     in property <image> image;
     in property <float> focal-x: 0.5;
     in property <float> focal-y: 0.25;
-    in property <string> portrait-mode: "cover";
     in property <bool> still: false;
-    out property <bool> matte: root.height > root.width && root.portrait-mode == "matte";
 
     background: #000000;
     clip: true;
@@ -123,16 +122,8 @@ export component QuackSoundPhotoFace inherits Rectangle {
         source: root.image;
         focal-x: root.focal-x;
         focal-y: root.focal-y;
-        image-opacity: root.matte ? 0.18 : Theme.is-night ? 0.42 : 1.0;
         show-scrim: false;
         still: root.still || Theme.is-night;
-    }
-
-    // Wide subjects such as trains need the complete frame over a dimmed, focal-cropped matte.
-    if root.matte: Image {
-        width: parent.width; height: parent.height;
-        source: root.image; image-fit: contain;
-        opacity: Theme.is-night ? 0.42 : 1.0;
     }
 
     Rectangle {
@@ -249,7 +240,6 @@ export component QuackSoundsOverlay inherits Rectangle {
     in property <string> language: "en";
     in property <bool> back-to-library: true;
     in property <bool> rtl: root.title.starts-with("\u{2067}");
-    in property <string> portrait-mode: "cover";
     in property <bool> presence-near: false;
     in-out property <bool> controls-visible: false;
     in property <bool> still: false;
@@ -347,9 +337,8 @@ export component QuackSoundsOverlay inherits Rectangle {
     QuackSoundPhotoFace {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
         image: root.image; focal-x: root.focal-x; focal-y: root.focal-y;
-        portrait-mode: root.portrait-mode;
         still: root.motion-off;
-        transform-scale: self.matte ? 1.0 : 1.0 + 0.035 * root.replay-scale;
+        transform-scale: 1.0 + 0.035 * root.replay-scale;
     }
 
     // A photo tap replays the active pack and reveals its controls.

@@ -479,7 +479,7 @@ fn render_refined_minimal_portrait(w: &impl Screen, out_dir: &Path) {
 }
 
 #[test]
-fn render_sounds_portrait_hybrid_framing_and_toast_800x1280() {
+fn render_sounds_portrait_focal_cover_and_toast_800x1280() {
     let root = repo_root();
     let out_dir = qa_output_dir(&root);
     std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
@@ -488,10 +488,10 @@ fn render_sounds_portrait_hybrid_framing_and_toast_800x1280() {
     if let Some(fb_win) = prepared.fb_window() {
         fb_win.set_size(slint::PhysicalSize::new(800, 1280));
     }
-    render_sounds_portrait_hybrid_framing(&prepared.screen, &out_dir);
+    render_sounds_portrait_focal_cover(&prepared.screen, &out_dir);
 }
 
-fn render_sounds_portrait_hybrid_framing(w: &impl Screen, out_dir: &Path) {
+fn render_sounds_portrait_focal_cover(w: &impl Screen, out_dir: &Path) {
     w.set_still(true);
     w.set_night(false, "", false);
     w.set_character_visible(false);
@@ -518,7 +518,7 @@ fn render_sounds_portrait_hybrid_framing(w: &impl Screen, out_dir: &Path) {
 
     // 1. Portrait "cover" with focal_x = 0.15 -> crops the left warm-coral zone.
     w.set_sounds_controls_visible(false);
-    w.set_sounds_framing(0.15, 0.5, "cover");
+    w.set_sounds_framing(0.15, 0.5);
     w.set_sounds_fullbleed("Grand Piano", "פסנתר · Пианино", wide_img.clone(), false, "");
     let cover_left = render_and_save_at_size(
         w,
@@ -534,7 +534,7 @@ fn render_sounds_portrait_hybrid_framing(w: &impl Screen, out_dir: &Path) {
     );
 
     // 2. Portrait "cover" with focal_x = 0.85 -> pans smoothly to the right teal zone.
-    w.set_sounds_framing(0.85, 0.5, "cover");
+    w.set_sounds_framing(0.85, 0.5);
     let cover_right = render_and_save_at_size(
         w,
         out_dir,
@@ -548,20 +548,20 @@ fn render_sounds_portrait_hybrid_framing(w: &impl Screen, out_dir: &Path) {
         right_px
     );
 
-    // Matte retains both edges of wide subjects over a dimmed full-bleed photo.
-    w.set_sounds_framing(0.5, 0.5, "matte");
+    // A centered 500px crop leaves only 36px of each outer band in the source.
+    // The same crop must fill the space above, inside and below the former fitted strip.
+    w.set_sounds_framing(0.5, 0.5);
     w.set_sounds_fullbleed("Grand Piano", "פסנתר · Пианино", wide_img, false, "Creating Tuba…");
-    let matte = render_and_save_at_size(w, out_dir, "sounds-portrait-matte-toast.png", (800, 1280));
-    assert_rgb(&matte, 8, 640, [235, 95, 70]);
-    assert_rgb(&matte, 400, 640, [220, 190, 95]);
-    assert_rgb(&matte, 792, 640, [60, 195, 225]);
-    let backdrop = pixel_at(&matte, 400, 300);
-    assert!(backdrop.r > 0 && backdrop.r < 80, "dimmed matte background");
-    // Sample inside the gradient (65% down) and above the bottom of the fitted image.
-    let upper = pixel_at(&matte, 400, 842);
-    let lower = pixel_at(&matte, 400, 883);
-    assert!(lower.r < upper.r && upper.r < 220, "continuous photo scrim");
-    assert!(gold_mark_pixels(&matte) > 300, "creation mark");
+    let cover = render_and_save_at_size(w, out_dir, "sounds-portrait-cover-toast.png", (800, 1280));
+    for y in [300, 640, 800] {
+        assert_rgb(&cover, 8, y, [235, 95, 70]);
+        assert_rgb(&cover, 100, y, [220, 190, 95]);
+        assert_rgb(&cover, 700, y, [220, 190, 95]);
+        assert_rgb(&cover, 792, y, [60, 195, 225]);
+    }
+    let lower = pixel_at(&cover, 400, 930);
+    assert!(lower.r > 130 && lower.r < 220, "photo continues under the caption gradient");
+    assert!(gold_mark_pixels(&cover) > 300, "creation mark");
     w.clear_sounds_fullbleed();
 }
 

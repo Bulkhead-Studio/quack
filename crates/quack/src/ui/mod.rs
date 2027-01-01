@@ -876,7 +876,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn get_sounds_pending_handoff(&self) -> bool;
     fn set_sounds_visual_key(&self, key: &str);
     fn set_sounds_fullbleed(&self, title: &str, subtitle: &str, image: Image, generated: bool, toast: &str);
-    fn set_sounds_framing(&self, focal_x: f32, focal_y: f32, portrait_mode: &str);
+    fn set_sounds_framing(&self, focal_x: f32, focal_y: f32);
     fn clear_sounds_fullbleed(&self);
     fn set_sounds_controls_visible(&self, visible: bool);
     fn get_sounds_controls_visible(&self) -> bool;
@@ -2942,10 +2942,9 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_sounds_toast(self, toast.into());
                 $m::CompanionWindow::set_sounds_title(self, title.into());
             }
-            fn set_sounds_framing(&self, focal_x: f32, focal_y: f32, portrait_mode: &str) {
+            fn set_sounds_framing(&self, focal_x: f32, focal_y: f32) {
                 $m::CompanionWindow::set_sounds_focal_x(self, focal_x.clamp(0.0, 1.0));
                 $m::CompanionWindow::set_sounds_focal_y(self, focal_y.clamp(0.0, 1.0));
-                $m::CompanionWindow::set_sounds_portrait_mode(self, portrait_mode.into());
             }
             fn clear_sounds_fullbleed(&self) {
                 $m::CompanionWindow::set_sounds_pending_handoff(self, false);
@@ -2956,7 +2955,6 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_sounds_toast(self, "".into());
                 $m::CompanionWindow::set_sounds_focal_x(self, 0.5);
                 $m::CompanionWindow::set_sounds_focal_y(self, 0.25);
-                $m::CompanionWindow::set_sounds_portrait_mode(self, "cover".into());
                 $m::CompanionWindow::set_sounds_generated(self, false);
                 $m::CompanionWindow::set_sounds_controls_visible(self, false);
                 $m::CompanionWindow::set_sounds_image(self, Image::default());

@@ -499,7 +499,7 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
         false,
         "",
     );
-    w.set_sounds_framing(0.52, 0.25, "cover");
+    w.set_sounds_framing(0.52, 0.25);
     capture(w, "sound-stage", size);
     assert!(!w.get_sounds_controls_visible());
     let (replay, replays) = std::sync::mpsc::channel();
