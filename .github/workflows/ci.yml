@@ -63,7 +63,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libasound2-dev libudev-dev libwayland-dev \
+            build-essential pkg-config meson ninja-build libclang-dev \
+            libasound2-dev libudev-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-0 libfontconfig-dev libfreetype-dev
       - name: Fetch pinned TensorFlow Lite Micro sources
         run: crates/wakeword/tools/fetch-tflm.sh
@@ -82,7 +83,7 @@ jobs:
           echo "QUACK_ORT_LIB=${ort_dir}/onnxruntime-linux-x64-${ort_ver}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
       - name: Check Quack appliance default build
         run: cargo check --locked -p quack
-      - name: Test Quack appliance library
-        run: cargo test --locked -p quack --lib --features qa
+      - name: Test Quack appliance library with WebRTC echo cancellation
+        run: cargo test --locked -p quack --lib --features qa,webrtc
       - name: Test subsystem crates
         run: cargo test --locked -p audio -p wakeword -p character -p locale -p webview-proto
