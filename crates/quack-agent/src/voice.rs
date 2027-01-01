@@ -777,6 +777,16 @@ pub struct VoiceSessionConfig {
     pub manual_vad: bool,
 }
 
+impl VoiceSessionConfig {
+    /// Bind the selected voice before the Gemini cache splits off dynamic
+    /// screen state. Both the display and the phone use this session config.
+    pub fn with_voice_grammar(mut self) -> Self {
+        self.system_instruction =
+            crate::prompt::with_voice_grammar(self.system_instruction, &self.voice);
+        self
+    }
+}
+
 /// Synchronously authorizes a realtime frame at the point it enters the sink.
 pub type VoiceFrameAuthorizer<'guard> = dyn for<'a> Fn(
         &'a mut (dyn FnMut() -> Result<(), String> + 'a),
@@ -1053,7 +1063,12 @@ pub fn format_sound_lead_in(title: &str, lang: Option<&str>) -> String {
             if clean.is_empty() {
                 "הנה הצליל.".to_string()
             } else {
-                format!("הנה {clean}.")
+                // Pronunciation hints are speech-only, never a change to the
+                // stored title, aliases, or what is printed on the display.
+                let spoken = clean.split_whitespace()
+                    .map(|word| match word { "טוקן" => "טוּקָן", _ => word })
+                    .collect::<Vec<_>>().join(" ");
+                format!("הנה {spoken}.")
             }
         }
         "ru" => {
@@ -1110,6 +1125,31 @@ pub fn format_sound_lead_in(title: &str, lang: Option<&str>) -> String {
     }
 }
 
+/// Give a reviewed subtype its own short introduction. Only use inflected
+/// Hebrew where we know the noun. Other names keep the neutral introduction.
+pub fn reviewed_sound_lead_in(title: &str, lang: Option<&str>) -> String {
+    let plain = format_sound_lead_in(title, lang);
+    match crate::state::normalize_lang_tag(lang.unwrap_or("en")).as_str() {
+        "he" => {
+            let verb = match title.split_whitespace().next() {
+                Some("עורב" | "ינשוף" | "ברווז" | "ברבור" | "כלב" | "גור" | "חתול" | "אריה" | "מסוק") => "נשמע",
+                Some("ציפור" | "יונה" | "ברווזה" | "כלבה" | "חתולה" | "לביאה" | "תרנגולת") => "נשמעת",
+                _ => return plain,
+            };
+            format!("ככה {verb} {title}.")
+        }
+        "en" if title.split_whitespace().count() <= 3 => {
+            match plain.strip_prefix("Here's ") {
+                Some(noun) if noun.starts_with("a ") || noun.starts_with("an ") => {
+                    format!("This one's {noun}")
+                }
+                _ => plain,
+            }
+        }
+        _ => plain,
+    }
+}
+
 /// Accept untrusted photo variant labels in spoken intros/lead-ins only when they are a short
 /// noun phrase compatible with the target turn script (never injecting Hebrew/Cyrillic into an
 /// English intro where `validate_intro_caption` rejects non-Latin `ScriptDrift`).
@@ -1131,6 +1171,12 @@ pub fn spoken_variant_label_for_lang(label: &str, lang: &str) -> bool {
         .next()
         .unwrap_or("en")
         .to_ascii_lowercase();
+    if matches!(base_lang.as_str(), "he" | "ru") {
+        return trimmed.chars().filter(|c| c.is_alphabetic()).all(|c| match base_lang.as_str() {
+            "he" => ('א'..='ת').contains(&c),
+            _ => ('\u{0400}'..='\u{04FF}').contains(&c),
+        });
+    }
     if base_lang == "en"
         && (!trimmed.chars().any(|c| c.is_ascii_alphabetic())
             || trimmed.chars().any(|c| {
@@ -1183,6 +1229,11 @@ pub fn extract_sound_lead_in_response(name: &str, val: &Value) -> Option<String>
         return Some(explicit.to_string());
     }
     let reply_lang = val.get("reply_lang").and_then(Value::as_str);
+    if let Some(title) = pres.get("reviewed_title").and_then(Value::as_str)
+        && spoken_variant_label_for_lang(title, reply_lang.unwrap_or("en"))
+    {
+        return Some(reviewed_sound_lead_in(title, reply_lang));
+    }
     let title = pres
         .get("title")
         .or_else(|| pres.get("subject"))
@@ -3818,6 +3869,30 @@ mod tests {
         );
         conn.session.send_pcm16_16k(&[0; 4]).await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn gemini_hebrew_grammar_stays_with_the_voice_on_resume() {
+        for (voice, expected) in [
+            ("Kore", "feminine forms for yourself"),
+            ("Puck", "masculine forms for yourself"),
+            ("custom", "neutrally"),
+        ] {
+            let cfg = VoiceSessionConfig {
+                model: "models/gemini-4-live".into(),
+                system_instruction: "rules\n\n# Live Device State\nforeground=home".into(),
+                voice: voice.into(),
+                tools: vec![],
+                manual_vad: false,
+            }.with_voice_grammar();
+            let opts = VoiceConnectOptions::default();
+            let cold = build_gemini_live_setup(&cfg, &opts);
+            let resumed = build_gemini_live_setup(&cfg, &opts.with_resume_handle(Some("saved".into())));
+            assert_eq!(resumed["systemInstruction"], cold["systemInstruction"]);
+            let rules = cold["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+            assert!(rules.contains(expected) && rules.contains("להשמיע שוב?"));
+            assert!(!rules.contains("foreground=home"));
+        }
     }
 
     #[test]

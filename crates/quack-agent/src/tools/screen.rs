@@ -711,14 +711,12 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         Ok(json!({ "status": "replaying", "pack_id": pres.pack_id }))
                                     }
                                     "different" => {
-                                        let pid = c.sessions.begin_presentation();
-                                        let lang = c.locale().ui_language;
-                                        let (pres, _) = c
-                                            .commit_sound_over_youtube(false, || {
-                                                c.sounds.different_with_options(pid, false, &lang)
-                                            })
-                                            .map_err(tool_err)?;
-                                        Ok(json!({ "status": "playing", "pack_id": pres.pack_id }))
+                                        let result = super::sounds::different(&c, None)?;
+                                        if result["status"] == "no_alternate" {
+                                            Ok(result)
+                                        } else {
+                                            Ok(json!({ "status": "playing", "pack_id": result["presentation"]["pack_id"] }))
+                                        }
                                     }
                                     "close" => {
                                         let (stopped, _) = c.sounds.close();

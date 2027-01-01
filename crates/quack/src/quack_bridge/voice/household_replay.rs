@@ -3356,11 +3356,11 @@ fn spoken_sound_followups_preserve_same_take_and_switch_different_take_in_en_he_
         let current = sounds.active().unwrap();
         assert_eq!(current.presentation_id, single.presentation_id);
         assert!(current.audio_stopped);
-        assert!(matches!(
-            session.tool_responses.lock().unwrap()[4].2["status"].as_str(),
-            Some("creating_different" | "needs_create")
-        ));
-        finish_intro("Making another one.");
+        let receipt = session.tool_responses.lock().unwrap()[4].2.clone();
+        assert_eq!(receipt["status"], "no_alternate");
+        assert_eq!(receipt["reply_lang"], lang);
+        assert!(controller.runtime().ctx.jobs.list(None, Some("sounds.create")).jobs.is_empty());
+        finish_intro(receipt["ask_parent"].as_str().unwrap());
         assert!(wait_until(DEADLINE, || {
             let _ = player.render_frames(MIXER_CHUNK_FRAMES, 2);
             controller.runtime().ctx.traces.recent(8).len() >= 5

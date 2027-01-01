@@ -49,6 +49,54 @@ struct APIClientTests {
 
     private let baseURL = URL(string: "http://192.0.2.10:8080/")!
 
+    @Test("Sound requests reserve locally and publish only approved pairs with the display owner credential")
+    func soundRequestWireFormat() async throws {
+        let draftID = UUID().uuidString.lowercased()
+        MockURLProtocol.setHandler { request in
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer owner-test")
+            #expect(request.value(forHTTPHeaderField: "xi-api-key") == nil)
+            let data: Data
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/api/sounds/requests"):
+                data = Data(#"{"requests":[{"id":"q","pack_id":"bird","name":"bird","more":true,"hebrew":"ציפור","category":"animals","draft_id":null}]}"#.utf8)
+            case ("POST", "/api/sounds/requests/decision"):
+                let body = try JSONDecoder().decode([String: String].self, from: Self.readRequestBody(request))
+                #expect(body == ["id":"q","action":"prepare","draft_id":draftID])
+                data = Data(#"{"ok":true}"#.utf8)
+            case ("POST", "/api/sounds/publish"):
+                let body = try JSONSerialization.jsonObject(with: Self.readRequestBody(request)) as! [String:Any]
+                #expect(Set(body.keys) == ["request_id","draft_id","pack_id","name","english","hebrew","category","clips"])
+                #expect(body["draft_id"] as? String == draftID)
+                #expect(body["request_id"] as? String == "q")
+                #expect(body["pack_id"] as? String == "bird")
+                let clips = try #require(body["clips"] as? [[String:Any]])
+                #expect(clips.count == 2)
+                #expect(clips[0]["image_source"] as? String == "import")
+                #expect(clips[0]["audio"] as? String == "AQ==")
+                #expect(clips[1]["hebrew"] as? String == "ינשוף")
+                data = Data(#"{"ok":true,"installed":false}"#.utf8)
+            default:
+                throw URLError(.badURL)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+        }
+        defer { MockURLProtocol.setHandler(nil) }
+        let client = makeClient()
+        let token = "owner-test"
+        let rows = try await client.soundRequests(baseURL: baseURL, token: token)
+        let row = try #require(rows.first)
+        #expect(row.more && row.packID == "bird" && row.hebrew == "ציפור")
+        try await client.decideSoundRequest(baseURL: baseURL, token: token, request: row.id,
+                                           draft: draftID, prepare: true)
+        let pairs = [
+            SoundPair(english: "Crow", hebrew: "עורב", subtype: true, audio: Data([1]), image: Data([2])),
+            SoundPair(english: "Owl", hebrew: "ינשוף", subtype: true, audio: Data([3]), image: Data([4]))
+        ]
+        let package = SoundPackage(requestID: row.id, draftID: draftID, packID: row.packID,
+                                   name: row.name, english: "Bird", hebrew: "ציפור", category: "animals", clips: pairs)
+        try await client.publishSounds(baseURL: baseURL, token: token, package: package)
+    }
+
     @Test("Image provider is optional on older displays and round-trips separately from voice")
     func imageProviderCoding() throws {
         let decoder = JSONDecoder()

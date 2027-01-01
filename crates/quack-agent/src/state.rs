@@ -2726,6 +2726,34 @@ pub struct SoundTake {
     pub provenance: Option<String>,
 }
 
+// An optional note should never force an otherwise localized card into English.
+fn local_note(note: &str, lang: &str) -> bool {
+    match lang {
+        "he" => note.chars().any(|c| ('א'..='ת').contains(&c)),
+        "ru" => note.chars().any(|c| ('А'..='я').contains(&c)),
+        _ => !note.is_empty(),
+    }
+}
+
+/// Only repair legacy gaps for a known complete subject. Never overwrite
+/// a supplied Hebrew title, infer a species from the picture, or show a
+/// synonym list as a caption.
+fn restore_hebrew_title(titles: &mut BTreeMap<String, String>, subject: &str, id: &str) {
+    if titles.get("he").is_some_and(|name| local_note(name, "he")) {
+        return;
+    }
+    let english = titles.get("en").map(String::as_str).unwrap_or_default();
+    let known = [english, subject, id].into_iter().find_map(|key| {
+        let (_, aliases, _) =
+            crate::pack_index::multilingual_aliases_for(&key.replace(['-', '_'], " "));
+        aliases.split(',').next().map(str::trim)
+            .filter(|s| !s.is_empty()).map(str::to_owned)
+    });
+    if let Some(name) = known {
+        titles.insert("he".into(), name);
+    }
+}
+
 impl SoundTake {
     pub fn new(id: impl Into<String>, path: impl Into<String>) -> Self {
         Self {
@@ -2743,13 +2771,8 @@ impl SoundTake {
     /// Deliberately NEVER returns raw `self.id` (e.g. `"duck-take-1"`).
     pub fn label_for_lang(&self, lang: &str) -> String {
         let base = normalize_lang_tag(lang);
-        if let Some(lbl) = self.labels.get(&base).filter(|s| !s.trim().is_empty()) {
-            return lbl.trim().to_string();
-        }
-        if let Some(lbl) = self.labels.get("en").filter(|s| !s.trim().is_empty()) {
-            return lbl.trim().to_string();
-        }
-        String::new()
+        self.labels.get(&base).map(|s| s.trim())
+            .filter(|s| local_note(s, &base)).unwrap_or_default().to_string()
     }
 }
 
@@ -2920,6 +2943,24 @@ pub fn multilingual_subtitle(
 }
 
 impl SoundPackEntry {
+    /// A caption is never a search alias. Only a reviewed, explicitly named
+    /// pair can supply a second localized name for an exact subtype jump.
+    pub(crate) fn variant_names<'a>(&'a self, image: &'a SoundImage) -> impl Iterator<Item = &'a str> {
+        let name = image.variant_label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let he = name.and_then(|_| {
+            if !image.id.starts_with("reviewed-")
+                || !self.tags.iter().any(|t| t == "companion-reviewed")
+            {
+                return None;
+            }
+            self.takes.iter()
+                .find(|t| t.id.starts_with("reviewed-") && t.image_id.as_ref() == Some(&image.id))?
+                .labels.get("he").map(String::as_str)
+                .filter(|s| crate::voice::spoken_variant_label_for_lang(s, "he"))
+        });
+        name.into_iter().chain(he)
+    }
+
     /// Resolve the best display title for `lang` (e.g. `"Duck"` / `"ברווז"` / `"Утка"`),
     /// with graceful fallback to `"en"`, legacy `self.title`, and `self.subject`.
     pub fn title_for_lang(&self, lang: &str) -> String {
@@ -2948,7 +2989,7 @@ impl SoundPackEntry {
         self.qualifier
             .as_deref()
             .map(str::trim)
-            .filter(|q| !q.is_empty())
+            .filter(|q| local_note(q, &normalize_lang_tag(lang)))
             .unwrap_or("")
             .to_string()
     }
@@ -3028,6 +3069,7 @@ impl SoundPackEntry {
                 subject.clone()
             };
             titles.entry("en".into()).or_insert_with(|| title.clone());
+            restore_hebrew_title(&mut titles, &subject, &id);
             let top_thumb = parsed
                 .thumb
                 .as_deref()
@@ -3050,13 +3092,10 @@ impl SoundPackEntry {
                     Some(img)
                 })
                 .collect();
-            if images.is_empty() {
+            let reviewed = parsed.tags.iter().any(|t| t == "companion-reviewed");
+            if images.is_empty() && !reviewed {
                 images = discover_disk_images(dir, &id, parsed.generated);
             }
-            let visual_path = images
-                .first()
-                .map(|img| img.path.clone())
-                .ok_or_else(|| format!("pack '{}' missing visual asset on disk", id))?;
 
             let declared = !parsed.takes.is_empty();
             let mut takes: Vec<SoundTake> = parsed
@@ -3088,6 +3127,28 @@ impl SoundPackEntry {
                     });
                 }
             }
+            if reviewed {
+                // A missing or rejected asset invalidates only its own pair.
+                // Never substitute a neighboring recording or photograph.
+                let has_stock_photo = images.iter().any(|i| !i.id.starts_with("reviewed-"));
+                takes.retain(|t| {
+                    if !t.id.starts_with("reviewed-") {
+                        return has_stock_photo;
+                    }
+                    images.iter().any(|img| t.image_id.as_ref() == Some(&img.id))
+                });
+                let has_stock_audio = takes.iter().any(|t| !t.id.starts_with("reviewed-"));
+                images.retain(|img| {
+                    if !img.id.starts_with("reviewed-") {
+                        return has_stock_audio;
+                    }
+                    takes.iter().any(|t| t.image_id.as_ref() == Some(&img.id))
+                });
+            }
+            let visual_path = images
+                .first()
+                .map(|img| img.path.clone())
+                .ok_or_else(|| format!("pack '{}' missing visual asset on disk", id))?;
             if takes.is_empty() {
                 return Err(format!("pack '{}' missing audio asset on disk", id));
             }
@@ -3164,6 +3225,7 @@ impl SoundPackEntry {
             }
         }
         titles.entry("en".into()).or_insert_with(|| title.clone());
+        restore_hebrew_title(&mut titles, &subject, &id);
         let qualifier = meta
             .as_ref()
             .and_then(|m| m.get("qualifier").and_then(Value::as_str))
@@ -3409,9 +3471,15 @@ pub struct ActiveSoundPresentation {
     pub pack_id: String,
     pub subject: String,
     pub title: String,
+    /// Retain the spoken language for touch actions, independent of UI locale.
+    #[serde(default)]
+    pub lang: String,
     /// Localized display titles for the active Pack (`en`, `he`, `ru`, ...).
     #[serde(default)]
     pub titles: BTreeMap<String, String>,
+    /// Optional localized, explicitly reviewed name for this exact pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_title: Option<String>,
     /// Clean localized variation subtitle (empty unless a meaningful variation exists;
     /// NEVER raw `take_id` like `"duck-take-1"` or `"lion-take-1"`).
     #[serde(default)]
@@ -3559,6 +3627,7 @@ fn load_persisted_play_history(
                     last_take: rec.last_take,
                     image_ring: Vec::new(),
                     take_ring: Vec::new(),
+                    subtype_plays: 0,
                 },
             );
         }
@@ -3586,6 +3655,7 @@ struct PackShuffleState {
     last_take: Option<usize>,
     image_ring: Vec<usize>,
     take_ring: Vec<usize>,
+    subtype_plays: u8,
 }
 
 fn shuffle_indices(indices: &mut [usize]) {
@@ -4005,10 +4075,7 @@ impl SoundsCatalog {
                 continue;
             }
             for (idx, img) in pack.images.iter().enumerate() {
-                if let Some(ref lbl) = img.variant_label
-                    && !lbl.trim().is_empty()
-                    && normalize_subject(lbl) == q
-                {
+                if pack.variant_names(img).any(|label| normalize_subject(label) == q) {
                     return Some((pack.clone(), idx));
                 }
             }
@@ -4017,52 +4084,7 @@ impl SoundsCatalog {
     }
 
     pub(crate) fn select_indices_for_play(&self, pack: &SoundPackEntry) -> (usize, usize) {
-        let image_count = pack.images.len().max(1);
-        let take_count = pack.takes.len().max(1);
-        let persist_snapshot = {
-            let mut history = self.play_history.lock().unwrap();
-            let state = history.entry(pack.id.clone()).or_default();
-            let take_idx = next_from_ring(
-                &mut state.take_ring,
-                &mut state.known_takes,
-                state.last_take,
-                take_count,
-            );
-            let paired_img = if pack.takes.len() > 1 {
-                pack.takes
-                    .get(take_idx)
-                    .and_then(|t| t.image_id.as_ref())
-                    .and_then(|id| pack.images.iter().position(|img| &img.id == id))
-            } else {
-                None
-            };
-            let image_idx = match paired_img {
-                Some(idx) if image_count <= 1 || state.last_image != Some(idx) => {
-                    sync_ring_len(&mut state.image_ring, &mut state.known_images, image_count);
-                    if let Some(pos) = state.image_ring.iter().position(|&v| v == idx) {
-                        state.image_ring.remove(pos);
-                    }
-                    idx
-                }
-                _ => next_from_ring(
-                    &mut state.image_ring,
-                    &mut state.known_images,
-                    state.last_image,
-                    image_count,
-                ),
-            };
-            state.last_take = Some(take_idx);
-            state.last_image = Some(image_idx);
-            let snapshot = self
-                .has_history_path
-                .load(Ordering::Acquire)
-                .then(|| Self::snapshot_persisted_history(&history));
-            (image_idx, take_idx, snapshot)
-        };
-        if let Some(snapshot) = persist_snapshot.2 {
-            self.persist_play_history(snapshot);
-        }
-        (persist_snapshot.0, persist_snapshot.1)
+        self.select_pair(pack, None, None)
     }
 
     pub(crate) fn select_indices_for_different(
@@ -4071,50 +4093,89 @@ impl SoundsCatalog {
         prev_image: usize,
         prev_take: usize,
     ) -> (usize, usize) {
-        let image_count = pack.images.len().max(1);
+        self.select_pair(pack, Some((prev_image, prev_take)), None)
+    }
+
+    fn select_pair(
+        &self,
+        pack: &SoundPackEntry,
+        previous: Option<(usize, usize)>,
+        forced: Option<usize>,
+    ) -> (usize, usize) {
         let take_count = pack.takes.len().max(1);
-        let persist_snapshot = {
-            let mut history = self.play_history.lock().unwrap();
-            let state = history.entry(pack.id.clone()).or_default();
-            let next_take = next_from_ring(
-                &mut state.take_ring,
-                &mut state.known_takes,
-                Some(prev_take),
-                take_count,
-            );
-            let paired_img = pack
-                .takes
-                .get(next_take)
-                .and_then(|t| t.image_id.as_ref())
-                .and_then(|id| pack.images.iter().position(|img| &img.id == id));
-            let next_image = match paired_img {
-                Some(idx) if image_count <= 1 || idx != prev_image => {
-                    sync_ring_len(&mut state.image_ring, &mut state.known_images, image_count);
-                    if let Some(pos) = state.image_ring.iter().position(|&v| v == idx) {
-                        state.image_ring.remove(pos);
-                    }
-                    idx
-                }
-                _ if image_count > 1 => next_from_ring(
-                    &mut state.image_ring,
-                    &mut state.known_images,
-                    Some(prev_image),
-                    image_count,
-                ),
-                _ => 0,
-            };
-            state.last_take = Some(next_take);
-            state.last_image = Some(next_image);
-            let snapshot = self
-                .has_history_path
-                .load(Ordering::Acquire)
-                .then(|| Self::snapshot_persisted_history(&history));
-            (next_image, next_take, snapshot)
+        let mut history = self.play_history.lock().unwrap();
+        let state = history.entry(pack.id.clone()).or_default();
+        let (prev_image, prev_take) = previous
+            .map(|(image, take)| (Some(image), Some(take)))
+            .unwrap_or((state.last_image, state.last_take));
+        let forced = forced.filter(|&i| i < pack.images.len());
+        // A reviewed photo is inseparable from its recording, including when
+        // a child asks for that exact subtype before the shuffle reaches it.
+        let exact = forced.and_then(|index| {
+            let img = &pack.images[index];
+            pack.takes.iter().position(|t| t.image_id.as_ref() == Some(&img.id))
+                .or_else(|| {
+                    // A photo-only stock variant must never borrow a newly
+                    // reviewed recording from a different pair.
+                    pack.takes.iter().any(|t| t.id.starts_with("reviewed-"))
+                        .then(|| pack.takes.iter().position(|t| !t.id.starts_with("reviewed-"))).flatten()
+                })
+        });
+        let take_idx = if let Some(idx) = exact {
+            state.take_ring.retain(|&n| n != idx);
+            idx
+        } else {
+            next_from_ring(&mut state.take_ring, &mut state.known_takes, prev_take, take_count)
         };
-        if let Some(snapshot) = persist_snapshot.2 {
+        let take = pack.takes.get(take_idx);
+        // Companion appends pairs after the original gallery. Only original
+        // photos may rotate independently on unpaired legacy recordings.
+        let image_count = pack.images.iter().position(|i| i.id.starts_with("reviewed-"))
+            .unwrap_or(pack.images.len()).max(1);
+        let linked = take.filter(|t| take_count > 1 || t.id.starts_with("reviewed-"))
+            .and_then(|t| t.image_id.as_ref())
+            .and_then(|id| pack.images.iter().position(|img| &img.id == id))
+            .filter(|&idx| image_count <= 1 || prev_image != Some(idx) || pack.images[idx].id.starts_with("reviewed-"));
+        let image_idx = if let Some(idx) = forced.or(linked) {
+            sync_ring_len(&mut state.image_ring, &mut state.known_images, image_count);
+            state.image_ring.retain(|&v| v != idx);
+            idx
+        } else {
+            next_from_ring(&mut state.image_ring, &mut state.known_images, prev_image, image_count)
+        };
+        state.last_take = Some(take_idx);
+        state.last_image = Some(image_idx);
+        let snapshot = self.has_history_path.load(Ordering::Acquire)
+            .then(|| Self::snapshot_persisted_history(&history));
+        drop(history);
+        if let Some(snapshot) = snapshot {
             self.persist_play_history(snapshot);
         }
-        (persist_snapshot.0, persist_snapshot.1)
+        (image_idx, take_idx)
+    }
+
+    // The parent must have identified this exact photo and recording as a
+    // named subtype. Captions, stock image labels and filenames never qualify.
+    fn reviewed_title(&self, pack: &SoundPackEntry, image: usize, take: usize,
+                      lang: &str, requested: bool) -> Option<String> {
+        let t = pack.takes.get(take)?;
+        let img = pack.images.get(image)?;
+        if !t.id.starts_with("reviewed-") || t.image_id.as_deref() != Some(img.id.as_str())
+            || img.variant_label.is_none() || !pack.tags.iter().any(|tag| tag == "companion-reviewed")
+        {
+            return None;
+        }
+        let title = t.label_for_lang(lang);
+        if !crate::voice::spoken_variant_label_for_lang(&title, lang) {
+            return None;
+        }
+        if !requested {
+            let mut history = self.play_history.lock().unwrap();
+            let state = history.entry(pack.id.clone()).or_default();
+            state.subtype_plays = (state.subtype_plays + 1) % 3;
+            if state.subtype_plays != 2 { return None; }
+        }
+        Some(title)
     }
 
     /// Play a specific local pack by canonical ID with frame-before-audio readiness and
@@ -4176,10 +4237,10 @@ impl SoundsCatalog {
         forced_image_index: Option<usize>,
         allow_commit: impl FnOnce() -> bool,
     ) -> Result<Option<ActiveSoundPresentation>, String> {
-        let (default_image_idx, take_idx) = self.select_indices_for_play(&pack);
-        let image_idx = forced_image_index
-            .filter(|&i| i < pack.images.len())
-            .unwrap_or(default_image_idx);
+        let (image_idx, take_idx) = match forced_image_index {
+            Some(index) => self.select_pair(&pack, None, Some(index)),
+            None => self.select_indices_for_play(&pack),
+        };
         let visual_path_str = pack.visual_path_for_index(image_idx).to_string();
         let visual_path_obj = Path::new(&visual_path_str);
         let visual_disk = std::fs::read(visual_path_obj).ok();
@@ -4280,10 +4341,12 @@ impl SoundsCatalog {
         let active_decoded_bytes = ram.total_bytes();
 
         let pres = ActiveSoundPresentation {
+            reviewed_title: self.reviewed_title(&pack, image_idx, take_idx, lang, forced_image_index.is_some()),
             presentation_id,
             pack_id: pack.id,
             subject: pack.subject,
             title,
+            lang: normalize_lang_tag(lang),
             titles: pack.titles,
             subtitle,
             category: pack.category,
@@ -4398,6 +4461,7 @@ impl SoundsCatalog {
             if Path::new(&take.path).is_absolute() && !crate::sound_source::allowed(take) {
                 return Err("alternate recording no longer available".into());
             }
+            pres.reviewed_title = self.reviewed_title(pack, next_image, next_take, lang, false);
             pres.take_index = next_take;
             pres.take_id = take.id.clone();
             pres.audio_path = take.path.clone();
@@ -4426,6 +4490,7 @@ impl SoundsCatalog {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
             }
+            pres.lang = normalize_lang_tag(lang);
             pres.title = pack.title_for_lang(lang);
             pres.titles = pack.titles.clone();
             pres.presentation_id = next_presentation_id(pres.presentation_id, presentation_id);
@@ -4449,17 +4514,15 @@ impl SoundsCatalog {
                     .filter(|s| !s.is_empty())
                     .map(String::from);
             }
+            pres.lang = normalize_lang_tag(lang);
             pres.title = pack.title_for_lang(lang);
             pres.titles = pack.titles.clone();
         }
         Ok((pres.clone(), needs_create))
     }
 
-    /// Keep the subject on screen and advance to an alternate take (or indicate creation needed).
-    ///
-    /// Always advances `presentation_id` (see [`Self::replay`]) so "Different" re-triggers
-    /// playback: the next take when the pack has several, otherwise the current take again
-    /// while the returned `needs_create = true` tells the caller a new take must be created.
+    /// Advance to a different take, or leave the current presentation in place
+    /// and report that there is no alternative.
     pub fn different(
         &self,
         presentation_id: u64,

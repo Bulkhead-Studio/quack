@@ -916,6 +916,17 @@ export component CompanionWindow inherits Window {
     in-out property <bool> sounds-controls-visible: false;
     callback sounds-again();
     callback sounds-different();
+    in property <string> sound-offer-id;
+    in property <string> sound-offer-title;
+    in property <string> sound-offer-question;
+    in property <string> sound-offer-send;
+    in property <string> sound-offer-cancel;
+    in property <bool> sound-offer-rtl;
+    callback sound-offer-answered(string, bool);
+    private property <bool> sound-offer-open: root.sound-offer-id != "" && !root.ringing
+        && !root.starting && !root.noticing && !root.is-night && !root.sleep-clock
+        && !root.restart-confirmation-open && !root.ask-shown && !root.ask-done
+        && !root.voice-error-open && !root.quack-companion-open && root.dialog == "";
     callback sounds-active-pin-toggled();
     callback sounds-stop();
     callback sounds-back();
@@ -1964,7 +1975,7 @@ export component CompanionWindow inherits Window {
         || root.norm-page == "home-app" || root.norm-page == "youtube" || root.norm-page == "cameras"
         || root.norm-page == "airplay" || root.norm-page == "quack-settings" || root.norm-page == "wake-words"
         || root.norm-page == "play" || (root.quack-weather-ready && root.norm-page == "weather"));
-    property <bool> has-back-overlay: root.quack-weather-detail-kind != "" || root.quack-companion-open
+    property <bool> has-back-overlay: root.sound-offer-open || root.quack-weather-detail-kind != "" || root.quack-companion-open
         || (root.norm-page == "quack-settings" && root.settings-section != 0) || root.wake-options || root.wake-editing != ""
         || root.quack-presence-setup-open
         || root.quack-screensaver-setup-open
@@ -1983,7 +1994,7 @@ export component CompanionWindow inherits Window {
     out property <string> screen-overlay: root.ringing ? "timer_ringing"
         : root.starting ? "startup" : root.noticing ? "notice"
         : root.is-night || root.sleep-clock ? "night"
-        : root.restart-confirmation-open || root.mic-hud-shown ? "confirmation"
+        : root.sound-offer-open || root.restart-confirmation-open || root.mic-hud-shown ? "confirmation"
         : root.volume-shown ? "volume" : root.brightness-shown ? "brightness"
         : root.jobs-sheet-open && root.sounds-title == "" ? "jobs"
         : root.quack-companion-open ? "companion"
@@ -2251,7 +2262,9 @@ export component CompanionWindow inherits Window {
     in-out property <string> chat-open-session-meta: "";
 
     function dismiss-shell-overlay() -> bool {
-        if root.youtube-cast-help {
+        if (root.sound-offer-open) {
+            root.sound-offer-answered(root.sound-offer-id, false);
+        } else if root.youtube-cast-help {
             root.youtube-cast-help = false;
         } else if root.youtube-queue-open {
             root.youtube-queue-open = false;
@@ -6605,6 +6618,22 @@ export component CompanionWindow inherits Window {
             type-size: root.show-false-wake ? 21px : 24px; fill: #ffffff52; ink: voice-bar.phase-ink; border-radius: Grid.tile-radius;
             activated => { if (root.show-false-wake) { root.false-wake-clicked(); } else { root.voice-tool-undo(); } }
         }
+    }
+
+    if root.sound-offer-open: Dialog {
+        box-width: min(636px, root.width - 64px);
+        icon: QuackIcons.sounds-note;
+        icon-color: Theme.level-ink;
+        title: root.sound-offer-title;
+        text: root.sound-offer-question;
+        action-key: root.sound-offer-id;
+        rtl: root.sound-offer-rtl;
+        cancel: root.sound-offer-cancel;
+        confirm: root.sound-offer-send;
+        swipe-dismiss: true;
+        scrim: root.sound-offer-send != "";
+        answered(send) => { root.sound-offer-answered(root.sound-offer-id, send); }
+        closed => { root.sound-offer-answered(root.sound-offer-id, false); }
     }
 
     if root.voice-error-open: Dialog {

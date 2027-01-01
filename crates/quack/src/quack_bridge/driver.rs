@@ -464,6 +464,15 @@ impl QuackUiDriver {
             1.0
         });
         let night = settings.focus_mode.is_sleep();
+        if screen.has_sound_request() {
+            let ctx = &self.controller.runtime.ctx;
+            if night || phase == crate::core::Phase::Ringing {
+                ctx.sound_requests.clear();
+            }
+            if !ctx.sound_requests.is_visible(ctx.sessions.current_presentation_id()) {
+                screen.set_sound_request(None);
+            }
+        }
         self.poll_startup_welcome(screen, night, phase);
         let mut ready = false;
         self.project_cameras(screen, phase);

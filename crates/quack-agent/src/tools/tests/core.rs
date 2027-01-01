@@ -103,7 +103,7 @@ async fn conversation_end_clears_resume_token_clock_now_and_sounds_v2_tools() {
     assert!(rt.ctx.effective_resume_token().is_none());
 
     // 4. sounds.play("cat") NEVER substitutes "lion" and does NOT auto-create by default;
-    //    explicit `auto_create: true` still enqueues cat creation.
+    //    legacy `auto_create: true` cannot enqueue a job either.
     let cat = rt
         .invoke(
             CallerPrincipal::FamilyVoice,
@@ -124,7 +124,7 @@ async fn conversation_end_clears_resume_token_clock_now_and_sounds_v2_tools() {
         .await;
     assert!(cat_create.ok, "{:?}", cat_create.output);
     assert_eq!(cat_create.output["status"], "cache_miss");
-    assert!(cat_create.output["create_job"]["job"]["job_id"].is_string());
+    assert!(cat_create.output["create_job"].is_null());
 
     // 5. sounds.play from Sounds Grid + sounds.close returns cleanly to "sounds", NOT "clock"!
     let _ = rt.ctx.settings.set_active_app("sounds");
@@ -155,7 +155,7 @@ async fn conversation_end_clears_resume_token_clock_now_and_sounds_v2_tools() {
     assert_eq!(closed.output["active_app"], "sounds");
     assert_eq!(rt.ctx.settings.get().active_app, "sounds");
 
-    // 6. sounds.different on a single-take pack ("jet") auto-enqueues a new-take creation job!
+    // 6. A single recording offers a parent request with no job.
     let _ = rt
         .invoke(
             CallerPrincipal::TouchUi,
@@ -167,9 +167,9 @@ async fn conversation_end_clears_resume_token_clock_now_and_sounds_v2_tools() {
         .invoke(CallerPrincipal::TouchUi, "sounds.different", json!({}))
         .await;
     assert!(diff.ok, "{:?}", diff.output);
-    assert_eq!(diff.output["needs_create"], true);
-    assert_eq!(diff.output["creating_new_take"], true);
-    assert!(diff.output["create_job"]["job"]["job_id"].is_string());
+    assert_eq!(diff.output["status"], "no_alternate");
+    assert!(diff.output["ask_parent"].is_string());
+    assert!(diff.output["create_job"].is_null());
 }
 
 

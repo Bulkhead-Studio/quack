@@ -412,13 +412,13 @@ def load_prod_system_instruction(language_lock: str | None = None) -> str:
 QUACK_COMPACT_TOOLS: list[dict[str, Any]] = [
     {
         "name": "sounds",
-        "description": "Play, replay, vary, create, or close animal/object sounds.",
+        "description": "Play, replay, vary, or close installed sounds. Read ask_parent once on a miss.",
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["play", "replay", "different", "close", "create"],
+                    "enum": ["play", "replay", "different", "close"],
                 },
                 "subject": {
                     "type": "string",
@@ -1920,21 +1920,21 @@ def build_mock_tool_response(name: str, args: dict[str, Any]) -> dict[str, Any]:
         common = {"retryable": False, "reply_lang": lang}
         if action == "close":
             return {**common, "status": "stopped"}
-        if not requested and action in ("play", "create"):
+        if action not in ("play", "replay", "different"):
+            return {**common, "status": "error", "error": "Unsupported sound action"}
+        if not requested and action == "play":
             return {**common, "status": "error", "error": f"sounds.{action} requires subject"}
         subject = requested or "duck"
         matched = next((pack for pack, label in SOUND_VARIANTS.items()
                         if requested == label.lower() or (requested == pack and qualifier == label.lower())), None)
         subject = matched or subject
-        if action == "create" or subject not in SOUND_SUBJECTS:
-            job = {"job_id": f"sound-{subject.replace(' ', '-')}", "kind": "sounds.create",
-                   "label": subject, "status": "queued", "stage": "queued", "progress": 0.0}
-            if action == "create":
-                return {**common, "status": "ok", "job": job, "coalesced": False}
-            return {**common, "status": "cache_miss", "subject": subject, "qualifier": qualifier or None,
-                    "cache_hit": False, "rehydrated": False, "rehydrate_unavailable": False,
-                    "create_job": {"job": job, "coalesced": False}, "candidates": [],
-                    "available_packs": SOUND_SUBJECTS, "hint": "Background creation is already queued."}
+        if subject not in SOUND_SUBJECTS:
+            question = {
+                "he": "עדיין אין לי צליל כזה. לשלוח בקשה להורים?",
+                "ru": "Такого звука пока нет. Попросить родителей?",
+            }.get(lang, "I don’t have that one yet. Ask a parent?")
+            return {**common, "status": "cache_miss", "ask_parent": question,
+                    "hint": "Ask the question once. The display handles the answer locally."}
         status = {"play": "playing", "replay": "replaying", "different": "playing_alternate"}.get(action)
         if not status:
             return {**common, "status": "error", "error": "Unsupported sound action"}
@@ -5723,11 +5723,11 @@ def run_self_test() -> dict[str, Any]:
         and "variant_label" not in generic.get("presentation", {})
         and breed.get("presentation", {}).get("variant_label") == "Mallard Duck"
         and "subtitle" not in json.dumps([generic, breed])
-        and missing["status"] == "cache_miss" and missing["create_job"]["job"]["status"] == "queued"
-        and create["status"] == "ok" and create["job"]["job_id"] == missing["create_job"]["job"]["job_id"]
+        and missing["status"] == "cache_miss" and "Ask a parent?" in missing["ask_parent"]
+        and "create_job" not in missing and create["status"] == "error" and "job" not in create
     )
-    proto_sub.append({"id": "sounds-play-variant-miss-create", "status": "pass" if sounds_ok else "fail",
-                      "details": "Verified normalized playback, explicit subtype and queued job shapes."})
+    proto_sub.append({"id": "sounds-play-variant-miss-parent", "status": "pass" if sounds_ok else "fail",
+                      "details": "Verified playback, exact subtypes and a parent question with no job."})
 
     ws_decl = next((t for t in QUACK_COMPACT_TOOLS if t.get("name") == "web_search"), None)
     ws_mock = build_mock_tool_response("web_search", {"query": "Mount Everest height", "lang": "en"})

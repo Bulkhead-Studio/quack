@@ -548,7 +548,10 @@ pub fn requested_live_model(input: &str) -> &str {
 pub fn build_chatgpt_live_session_json(cfg: &VoiceSessionConfig) -> Value {
     let model = requested_live_model(&cfg.model);
     let voice = resolve_chatgpt_live_voice(&cfg.voice);
-    let instructions = build_delegation_voice_instructions(&cfg.system_instruction);
+    let instructions = crate::prompt::with_voice_grammar(
+        build_delegation_voice_instructions(&cfg.system_instruction),
+        voice,
+    );
     json!({
         "model": model,
         "speech_eagerness": DEFAULT_CODEX_SPEECH_EAGERNESS,
@@ -760,7 +763,7 @@ pub(crate) fn enrich_realtime_tool_description(name: &str, raw: Option<&str>) ->
         return desc.to_string();
     }
     match name {
-        "sounds" => "Play, replay, search, remix, or create a real audio Sound Pack and full-bleed photo for any animal, vehicle, or object sound request or 'what sound does X make?' question.".to_string(),
+        "sounds" => "Play, replay, change or search for an installed Sound Pack and full-bleed photo for any animal, vehicle, or object sound request or 'what sound does X make?' question.".to_string(),
         "weather" => "Check current local or requested city weather and today's forecast, or show the Weather screen.".to_string(),
         "timer" => "Set, cancel, pause, resume, add time to, or list countdown timers and local alarms.".to_string(),
         "home_control" => "List, inspect, or control smart home lights, switches, fans, climate, covers, and scenes.".to_string(),
@@ -2079,7 +2082,10 @@ impl OpenAiCodexLiveSession {
             opts.base_url.clone(),
             opts.brain_model.clone(),
             access_token.trim().to_string(),
-            build_codex_brain_instructions(&cfg.system_instruction),
+            crate::prompt::with_voice_grammar(
+                build_codex_brain_instructions(&cfg.system_instruction),
+                resolve_chatgpt_live_voice(&cfg.voice),
+            ),
             &cfg.tools,
         ));
 
@@ -6520,11 +6526,8 @@ pub(crate) fn mock_prod_facade_tool_response(
                     "status": "closed",
                     "presentation": { "playing": false }
                 }),
-                "create" => json!({
-                    "ok": true,
-                    "status": "creating",
-                    "subject": subj,
-                    "presentation": { "playing": false }
+                "create" | "remix" | "answer_request" => json!({
+                    "ok": false, "error": "unsupported_action"
                 }),
                 "ambient" => json!({
                     "ok": true,
@@ -6532,14 +6535,9 @@ pub(crate) fn mock_prod_facade_tool_response(
                     "subject": subj,
                     "presentation": { "playing": true }
                 }),
-                "remix" => json!({
-                    "ok": true,
-                    "status": "remixed",
-                    "subject": subj,
-                    "presentation": { "playing": false }
-                }),
                 _ if subj.eq_ignore_ascii_case("platypus") => json!({
                     "status": "cache_miss",
+                    "ask_parent": crate::sound_requests::question(arguments["lang"].as_str().unwrap_or("en"), false),
                     "subject": "platypus",
                     "presentation": { "playing": false }
                 }),
@@ -6822,7 +6820,7 @@ pub async fn run_codex_voice_spike_with_options(
                     parameters: Some(json!({
                         "type": "object",
                         "properties": {
-                            "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
+                            "action": { "type": "string", "enum": ["play", "search", "ambient", "replay", "different", "close"] },
                             "subject": { "type": "string" },
                             "lang": { "type": "string", "enum": ["en", "he", "ru"] }
                         },
@@ -7108,6 +7106,19 @@ pub(crate) mod tests {
             DEFAULT_CODEX_LIVE_MODEL
         );
         assert_eq!(payload["audio"]["output"]["voice"], "sol");
+        for (requested, actual, form) in [
+            ("Aoede", "sol", "neutrally"),
+            ("Juniper", "juniper", "feminine forms for yourself"),
+            ("Cove", "cove", "masculine forms for yourself"),
+        ] {
+            let frame = build_chatgpt_live_session_json(&VoiceSessionConfig {
+                voice: requested.into(),
+                ..cfg.clone()
+            });
+            assert_eq!(frame["audio"]["output"]["voice"], actual);
+            let rules = frame["input"][0]["content"][0]["text"].as_str().unwrap();
+            assert!(rules.contains(form) && rules.contains("להשמיע שוב?"));
+        }
         assert_eq!(payload["speech_eagerness"], "medium");
         assert_eq!(payload["delegation"], json!({"type": "client"}));
         assert!(payload.get("instructions").is_none());

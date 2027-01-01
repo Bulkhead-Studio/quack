@@ -1884,7 +1884,7 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
         throw mapHTTPError(statusCode: http.statusCode, data: data, url: url)
     }
 
-    private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+    final class RejectRedirects: NSObject, URLSessionTaskDelegate {
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -1958,5 +1958,47 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
         } catch {
             throw QuackAPIError.decodingFailed(error.localizedDescription)
         }
+    }
+}
+
+// MARK: - Parent-approved Sounds
+
+public protocol SoundRequestAPI: Sendable {
+    func soundRequests(baseURL: URL, token: String) async throws -> [SoundRequest]
+    func decideSoundRequest(baseURL: URL, token: String, request: String,
+                            draft: String?, prepare: Bool) async throws
+    func publishSounds(baseURL: URL, token: String, package: SoundPackage) async throws
+}
+
+extension QuackAPIClient: SoundRequestAPI {
+    private struct SoundAck: Decodable { let ok: Bool }
+
+    public func soundRequests(baseURL: URL, token: String) async throws -> [SoundRequest] {
+        struct Inbox: Decodable { let requests: [SoundRequest] }
+        let inbox: Inbox = try await sendJSON(
+            method: "GET", url: try endpoint(baseURL, path: "api/sounds/requests"),
+            bearerToken: token, body: Optional<EmptyPayload>.none, allowRedirects: false)
+        return inbox.requests
+    }
+
+    public func decideSoundRequest(baseURL: URL, token: String, request: String,
+                                   draft: String?, prepare: Bool) async throws {
+        struct Decision: Encodable {
+            let id: String
+            let draft_id: String?
+            let action: String
+        }
+        let ack: SoundAck = try await sendJSON(
+            method: "POST", url: try endpoint(baseURL, path: "api/sounds/requests/decision"),
+            bearerToken: token, body: Decision(id: request, draft_id: draft, action: prepare ? "prepare" : "decline"),
+            allowRedirects: false)
+        guard ack.ok else { throw QuackAPIError.denied }
+    }
+
+    public func publishSounds(baseURL: URL, token: String, package: SoundPackage) async throws {
+        let ack: SoundAck = try await sendJSON(
+            method: "POST", url: try endpoint(baseURL, path: "api/sounds/publish"),
+            bearerToken: token, body: package, timeout: 30, allowRedirects: false)
+        guard ack.ok else { throw QuackAPIError.denied }
     }
 }

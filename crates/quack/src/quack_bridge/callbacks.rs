@@ -62,19 +62,10 @@ impl QuackApplianceController {
         }
     }
 
-    /// Handle tapping Retry on a failed background job card.
+    /// Old sound jobs may only be dismissed. Only Companion prepares drafts.
     pub fn handle_job_retry(&self, job_id: &str) {
         let trimmed = job_id.trim();
-        let sound_rec = self.runtime.ctx.sounds_pipeline.job_status(trimmed);
         self.invoke_touch("jobs.dismiss", json!({ "job_id": trimmed }));
-        if let Some(rec) = sound_rec {
-            let mut args = serde_json::Map::new();
-            args.insert("subject".into(), json!(rec.subject));
-            if let Some(q) = rec.qualifier {
-                args.insert("qualifier".into(), json!(q));
-            }
-            self.invoke_touch("sounds.create", serde_json::Value::Object(args));
-        }
     }
 
     fn stop_media_from_screen(&self, screen: &impl Screen) {
@@ -195,6 +186,12 @@ impl QuackApplianceController {
             let c = Arc::clone(&controller);
             screen.on_sounds_again(move || {
                 c.invoke_touch("sounds.replay", json!({}));
+            });
+        }
+        {
+            let c = Arc::clone(&controller);
+            screen.on_sound_request_answer(move |offer, send| {
+                c.invoke_touch("sounds.answer_request", json!({"offer":offer, "send":send}));
             });
         }
         {
@@ -473,7 +470,7 @@ impl QuackApplianceController {
                 }
                 c.invoke_touch(
                     "sounds.play",
-                    json!({ "subject": pack_id, "parent_surface": "sounds", "auto_create": false }),
+                    json!({ "subject": pack_id, "parent_surface": "sounds" }),
                 );
             });
         }

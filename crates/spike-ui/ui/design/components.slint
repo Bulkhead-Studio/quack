@@ -1124,6 +1124,9 @@ export component DoneCard inherits Rectangle {
 // taps outside do nothing); without it a tap outside closes, like the X.
 export component Dialog inherits Rectangle {
     in property <image> icon;
+    in property <bool> rtl: false;
+    // A replacement request between press and release needs its own tap.
+    in property <string> action-key;
     in property <color> icon-color: Theme.accent;
     in property <string> title;
     in property <string> text;
@@ -1278,7 +1281,7 @@ export component Dialog inherits Rectangle {
         property <length> btn-w: root.cancel != "" && root.confirm != ""
             ? (self.width - 96px - 16px) / 2 : self.width - 96px;
         if root.cancel != "": cancel-btn := Rectangle {
-            x: 48px;
+            x: root.rtl && root.confirm != "" ? 48px + box.btn-w + 16px : 48px;
             y: box.buttons-y;
             width: box.btn-w;
             height: 80px;
@@ -1299,8 +1302,12 @@ export component Dialog inherits Rectangle {
                 accessible-role: button;
                 accessible-enabled: root.interactive;
                 accessible-label: root.cancel;
+                property <string> pressed-key;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) { self.pressed-key = root.action-key; }
+                }
                 clicked => {
-                    if (root.interactive) {
+                    if (root.interactive && self.pressed-key == root.action-key) {
                         Feedback.tap();
                         root.answered(false);
                     }
@@ -1309,7 +1316,7 @@ export component Dialog inherits Rectangle {
         }
         if root.confirm != "": confirm-btn := Rectangle {
             property <color> ink: root.destructive ? Theme.danger : Theme.butter-ink;
-            x: root.cancel != "" ? 48px + box.btn-w + 16px : 48px;
+            x: !root.rtl && root.cancel != "" ? 48px + box.btn-w + 16px : 48px;
             y: box.buttons-y;
             width: box.btn-w;
             height: 80px;
@@ -1345,8 +1352,12 @@ export component Dialog inherits Rectangle {
                 accessible-role: button;
                 accessible-enabled: root.interactive;
                 accessible-label: root.confirm-name;
+                property <string> pressed-key;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) { self.pressed-key = root.action-key; }
+                }
                 clicked => {
-                    if (root.interactive) {
+                    if (root.interactive && self.pressed-key == root.action-key) {
                         Feedback.tap();
                         root.answered(true);
                     }

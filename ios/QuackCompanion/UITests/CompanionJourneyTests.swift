@@ -28,6 +28,53 @@ final class CompanionJourneyTests: XCTestCase {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title + ",")).firstMatch
     }
 
+    func testSoundsSeparatesRecordingSearchFromPaidEffects() {
+        open("sounds")
+        let dragon = app.buttons["sound.request.dragon"]
+        checkControl(dragon)
+        dragon.tap()
+        let cost = app.buttons["Review generation cost"]
+        XCTAssertTrue(cost.waitForExistence(timeout: 5))
+        XCTAssertFalse(cost.isEnabled)
+        XCTAssertFalse(app.buttons["Approve and search"].exists)
+        let effect = XCTAttachment(screenshot: app.screenshot())
+        effect.name = "Private effect approval"
+        effect.lifetime = .keepAlways
+        add(effect)
+        app.buttons["Close"].firstMatch.tap()
+        let helicopter = app.buttons["sound.request.helicopter"]
+        checkControl(helicopter)
+        helicopter.tap()
+        XCTAssertTrue(app.buttons["Approve and search"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Approve and search"].isEnabled)
+        XCTAssertFalse(app.buttons["Review generation cost"].exists)
+        let field = XCTAttachment(screenshot: app.screenshot())
+        field.name = "Real recordings approval"
+        field.lifetime = .keepAlways
+        add(field)
+    }
+
+    func testHebrewSoundRequests() {
+        continueAfterFailure = false
+        app.launchArguments = ["--demo-mode", "--demo-screen", "sounds", "--demo-palette", "citrus",
+                               "-AppleLanguages", "(he)", "-AppleLocale", "he_IL"]
+        app.launch()
+        let dragon = app.buttons["sound.request.dragon"]
+        checkControl(dragon)
+        XCTAssertTrue(dragon.label.contains("דרקון"))
+        let inbox = XCTAttachment(screenshot: app.screenshot())
+        inbox.name = "Hebrew sound requests"
+        inbox.lifetime = .keepAlways
+        add(inbox)
+        dragon.tap()
+        XCTAssertTrue(app.buttons["בדיקת עלות היצירה"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["בדיקת עלות היצירה"].isEnabled)
+        let effect = XCTAttachment(screenshot: app.screenshot())
+        effect.name = "Hebrew effect approval"
+        effect.lifetime = .keepAlways
+        add(effect)
+    }
+
     func testRoomClockPreviewCanBeDiscarded() {
         open("flock")
         checkControl(app.buttons["Add a display"])

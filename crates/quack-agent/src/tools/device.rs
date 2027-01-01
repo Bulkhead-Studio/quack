@@ -236,6 +236,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "diagnostics": diag,
                         "music_queue": {"requested": requested, "radio": radio},
                         "sound_creation": c.sounds_pipeline.creation_stats(),
+                        "sound_requests": c.sound_requests.diagnostics(),
                         "picture_creation": c.canvas.picture_stats(),
                         "session": c.sessions.status(),
                         "api_usage": c.api_usage.summary(),

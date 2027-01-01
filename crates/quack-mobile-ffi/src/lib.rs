@@ -448,7 +448,7 @@ impl QuackMobileHandle {
                         voice: opts.voice.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| DEFAULT_GEMINI_LIVE_VOICE.into()),
                         tools: voice_facade_tool_definitions(&runtime),
                         manual_vad: false,
-                    };
+                    }.with_voice_grammar();
                     let connect = VoiceConnectOptions::default().with_resume_handle(runtime.ctx.sessions.resume_token());
                     match connect_session_bounded(
                         TungsteniteGeminiLiveSession::connect_with_options(opts.api_key.trim(), cfg, connect),

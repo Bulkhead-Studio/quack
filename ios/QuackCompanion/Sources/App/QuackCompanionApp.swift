@@ -342,6 +342,7 @@ private struct RootAppView: View {
                 FlockHomeView(
                     coordinator: coordinator,
                     autoPresentDemoPairing: demoConfig.enabled && demoConfig.screen == "pairing",
+                    autoPresentDemoSounds: demoConfig.enabled && demoConfig.screen == "sounds",
                     onToggleDemoMode: onToggleDemoMode
                 )
                 .navigationDestination(item: activeUnitBinding) { unit in

@@ -32,6 +32,9 @@ use serde::{Deserialize, Serialize};
 pub use crate::security::sha256_hex;
 use tokio::sync::broadcast;
 
+mod reviewed;
+pub(crate) use reviewed::ReviewedPack;
+
 use crate::decisions::{DecisionChoice, DecisionRequest, DecisionSelector};
 use crate::jobs::{JobRegistry, JobStatus};
 use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
@@ -1500,7 +1503,15 @@ impl SoundsPipeline {
         {
             return Err(format!("invalid canonical pack id '{canonical_id}'"));
         }
-        let (_publication, _dir_lock) = self.acquire_publication_locks().await?;
+        let (_publication, dir_lock) = self.acquire_publication_locks().await?;
+        self.rehydrate_locked(canonical_id, &dir_lock).await
+    }
+
+    async fn rehydrate_locked(
+        &self,
+        canonical_id: &str,
+        dir_lock: &crate::stock_packs::StockPacksDirLock,
+    ) -> Result<PackManifest, String> {
         let rec = self
             .pack_index
             .get(canonical_id)?
@@ -1553,7 +1564,7 @@ impl SoundsPipeline {
                 &stage_path,
                 canonical_id,
                 &rec.sha256,
-                &_dir_lock,
+                dir_lock,
             )
             .await;
         if stage_path.exists() {
@@ -1648,6 +1659,10 @@ impl SoundsPipeline {
             }
         }
         manifest.last_used_unix = now_unix();
+        if stage_path.join("pack.toml").is_file() {
+            // Count every recording and photo, including approved additions.
+            manifest.total_bytes = dir_size_bytes(stage_path);
+        }
         if stage_path.join("manifest.json").is_file() {
             let updated_manifest = serde_json::to_vec_pretty(&manifest)
                 .map_err(|e| format!("serialize rehydrated manifest: {e}"))?;
@@ -3295,13 +3310,6 @@ impl SoundsPipeline {
         dir_lock: &crate::stock_packs::StockPacksDirLock,
         reused_visual: bool,
     ) -> Result<InstalledPack, SoundCreateFailure> {
-        let pack_id = &manifest.id;
-        let now_ts = manifest.last_used_unix;
-        let (default_en, default_he, default_ru) = multilingual_aliases_for(&manifest.subject);
-        let SoundPackTomlManifest {
-            titles, aliases: aliases_map, tags: pack_tags, category: resolved_category, ..
-        } = pack;
-
         // Linearize cancellation against irreversible publication (archive, LRU eviction, atomic
         // swap, and stock shadow stamping) under the JobRegistry mutex. The commit fence stays
         // active all the way through terminal `mark_ready` / `mark_failed` so neither concurrent
@@ -3311,6 +3319,34 @@ impl SoundsPipeline {
             return Err(SoundCreateFailure::Cancelled);
         }
 
+        self.install_verified(stage_path, &manifest, &pack, dir_lock).await?;
+        let titles = pack.titles;
+
+        // 10. Turn-ID & Presentation-ID fencing for Ready prompt.
+        let (orig_turn, orig_pres) = {
+            let jobs = self.jobs.lock().unwrap();
+            let rec = jobs.get(job_id).unwrap();
+            (rec.origin_turn_id, rec.origin_presentation_id)
+        };
+        let decision = if self.sessions.can_surface_async_result(orig_turn, orig_pres) {
+            ReadyPromptDecision::SurfacePrompt
+        } else {
+            ReadyPromptDecision::BackgroundInstalledFenced
+        };
+
+        Ok(InstalledPack { manifest, titles, ready_decision: decision, reused_visual })
+    }
+
+    // Both publication paths use the same lock order, storage budget and swap.
+    // Approved Companion packages never register a job or surface a ready prompt.
+    async fn install_verified(
+        &self,
+        stage_path: &Path,
+        manifest: &PackManifest,
+        pack: &SoundPackTomlManifest,
+        dir_lock: &crate::stock_packs::StockPacksDirLock,
+    ) -> Result<(), String> {
+        let pack_id = &manifest.id;
         // 6. Optional archive sync (before moving staging so archive is always complete & verified).
         let archive_uri = if let Some(ref adir) = self.archive_dir {
             let arch_dest = adir.join(pack_id);
@@ -3332,10 +3368,27 @@ impl SoundsPipeline {
 
         // 8. Atomic install directly into `<packs_dir>/<pack_id>` preserving working packs on error.
         let dest = self
-            .install_staged_pack_locked(stage_path, &manifest, dir_lock)
+            .install_staged_pack_locked(stage_path, manifest, dir_lock)
             .await?;
 
-        // 9. Update SQLite FTS5 Pack index + live hot Sounds catalog.
+        self.index_verified(&dest, manifest, pack, archive_uri)
+    }
+
+    // A retry may arrive after a successful directory swap but before SQLite
+    // or the in-memory catalog was updated. Reconcile from the verified files.
+    fn index_verified(
+        &self,
+        dest: &Path,
+        manifest: &PackManifest,
+        pack: &SoundPackTomlManifest,
+        archive_uri: Option<String>,
+    ) -> Result<(), String> {
+        let now_ts = manifest.last_used_unix;
+        let (default_en, default_he, default_ru) = multilingual_aliases_for(&manifest.subject);
+        let SoundPackTomlManifest {
+            aliases: aliases_map, tags: pack_tags, category: resolved_category, ..
+        } = pack;
+
         let aliases_en = aliases_map
             .get("en")
             .map(|v| v.join(", "))
@@ -3352,7 +3405,7 @@ impl SoundsPipeline {
             .filter(|s| !s.is_empty())
             .unwrap_or(default_ru);
         let mut tag_parts = pack_tags.clone();
-        if let Some(ref cat) = resolved_category
+        if let Some(cat) = resolved_category
             && !tag_parts.iter().any(|t| t == cat)
         {
             tag_parts.push(cat.clone());
@@ -3362,12 +3415,11 @@ impl SoundsPipeline {
             .map(crate::state::normalize_pack_category)
             .unwrap_or("everyday")
             .to_string();
-        let entry = SoundPackEntry::from_pack_dir(&dest)?;
+        let entry = SoundPackEntry::from_pack_dir(dest)?;
         let variant_labels = entry
             .images
             .iter()
-            .filter_map(|i| i.variant_label.as_deref().map(str::trim))
-            .filter(|s| !s.is_empty())
+            .flat_map(|img| entry.variant_names(img))
             .collect::<Vec<_>>()
             .join(", ");
         let tags = tag_parts.join(", ");
@@ -3401,19 +3453,7 @@ impl SoundsPipeline {
         })?;
         self.catalog.register_pack(entry);
 
-        // 10. Turn-ID & Presentation-ID fencing for Ready prompt.
-        let (orig_turn, orig_pres) = {
-            let jobs = self.jobs.lock().unwrap();
-            let rec = jobs.get(job_id).unwrap();
-            (rec.origin_turn_id, rec.origin_presentation_id)
-        };
-        let decision = if self.sessions.can_surface_async_result(orig_turn, orig_pres) {
-            ReadyPromptDecision::SurfacePrompt
-        } else {
-            ReadyPromptDecision::BackgroundInstalledFenced
-        };
-
-        Ok(InstalledPack { manifest, titles, ready_decision: decision, reused_visual })
+        Ok(())
     }
 
     /// Enforce installed cap & pinned reserve by LRU-evicting unpinned local media files only.
@@ -3481,15 +3521,21 @@ impl SoundsPipeline {
             || (!incoming_pinned && unpinned_bytes + incoming_bytes > max_unpinned)
         {
             if let Some((victim, path)) = unpinned.first().cloned() {
-                let _ = std::fs::remove_dir_all(&path);
+                unpinned.remove(0);
+                // An approved package can be the household's only copy. Keep
+                // counting its bytes but never evict it without an archive.
+                let archive = self.archive_dir.as_ref().map(|dir| dir.join(&victim.id));
+                if !reviewed::can_evict(&path, archive.as_deref()) {
+                    continue;
+                }
+                std::fs::remove_dir_all(&path).map_err(|e| format!("evict sound pack: {e}"))?;
                 self.catalog.remove_pack(&victim.id);
                 // Preserve SQLite FTS5 metadata row + archive_uri with local_path = NULL!
                 let _ = self.pack_index.mark_evicted(&victim.id);
                 unpinned_bytes = unpinned_bytes.saturating_sub(victim.total_bytes);
-                unpinned.remove(0);
             } else {
                 return Err(format!(
-                    "insufficient installed budget: pinned packs ({pinned_bytes} B) cannot be evicted"
+                    "insufficient installed budget: pinned ({pinned_bytes} B) or unarchived reviewed packs cannot be evicted"
                 ));
             }
         }
@@ -4080,6 +4126,9 @@ pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
     if parsed.id.trim().is_empty() || parsed.subject.trim().is_empty() {
         return Err("invalid pack.toml schema".into());
     }
+    if parsed.tags.iter().any(|tag| tag == "companion-reviewed") {
+        reviewed::verify_assets(stage_dir, &raw, &parsed)?;
+    }
     let visual_rel = parsed
         .images
         .first()
@@ -4119,9 +4168,16 @@ pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
         check_image_header_bounds(&tb, "staged thumbnail")?;
         let timg = image::load_from_memory(&tb)
             .map_err(|e| format!("invalid staged thumbnail: {e}"))?;
-        if timg.width() != THUMB_WIDTH || timg.height() != THUMB_HEIGHT {
+        // The v2 stock builder writes a checksummed 360×225 WebP. Keep
+        // its original artwork when extending or rehydrating those packs.
+        let stock_thumbnail = parsed.schema_version == 2
+            && tf == "thumb.webp"
+            && parsed.thumb_sha256.is_some()
+            && (timg.width(), timg.height()) == (360, 225)
+            && image::guess_format(&tb).ok() == Some(ImageFormat::WebP);
+        if !stock_thumbnail && (timg.width(), timg.height()) != (THUMB_WIDTH, THUMB_HEIGHT) {
             return Err(format!(
-                "thumbnail dimensions {}x{} do not match {THUMB_WIDTH}x{THUMB_HEIGHT}",
+                "thumbnail dimensions {}x{} do not match {THUMB_WIDTH}x{THUMB_HEIGHT} or stock WebP",
                 timg.width(),
                 timg.height()
             ));

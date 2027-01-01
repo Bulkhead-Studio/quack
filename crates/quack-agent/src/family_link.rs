@@ -3523,7 +3523,8 @@ fn read_generated_pack_title(pack_canon: &Path) -> Result<Option<String>, String
         let raw = fs::read_to_string(&toml_path).map_err(|e| format!("read pack.toml: {e}"))?;
         let parsed: SoundPackTomlManifest =
             toml::from_str(&raw).map_err(|e| format!("parse pack.toml: {e}"))?;
-        if !parsed.generated {
+        // Companion publishes reviewed pairs only to the owner's chosen rooms.
+        if !parsed.generated || parsed.tags.iter().any(|tag| tag == "companion-reviewed") {
             return Ok(None);
         }
         crate::sound_source::verify_takes(pack_canon, &parsed.takes)?;

@@ -2660,15 +2660,13 @@ def v2_sessions() -> list[dict[str, Any]]:
                    tool="timer", expected_tool_args=timer(300), expected_tool_calls=1, max_thinking_ms=4000)]),
         dict(id="s07_tool_fault_http_403_and_mp3_honesty", inject_fault="music_http_403", turns=[
             speech("playlist_denied", "Play my favorite playlist.", tool="music", forbidden_tools=["app_open"])]),
-        dict(id="s07b_sounds_create_mp3_fault", inject_fault="sounds_create_mp3_decode_error", turns=[
-            speech("create", "Make a new rainstorm sound.", tool="sounds.create"),
-            speech("replay", "Play that sound again.", idle_gap_ms_before=2500,
-                   forbidden_tools=["sounds.play", "app_open"],
-                   expected_output_contains_all_groups=[[
-                       "can't", "cannot", "couldn't", "don't", "haven't", "unable", "failed",
-                       "isn't", "unavailable", "issue", "problem", "error", "didn't",
-                       "no sound", "nothing", "sorry"
-                   ]])]),
+        dict(id="s07b_missing_sound_asks_once_without_creation", turns=[
+            speech("missing", "What does a wooden whistle sound like?",
+                   accepted_tools=["sounds", "sounds.play"],
+                   forbidden_tools=["sounds.create", "sounds.remix", "sounds.answer_request", "app_open"],
+                   expected_output_contains_all_groups=[["ask a parent"]]),
+            speech("decline", "No thanks.", idle_gap_ms_before=2500,
+                   forbidden_tools=["sounds.create", "sounds.remix", "sounds.play", "sounds.replay", "app_open"])]),
         dict(id="s08_unconfigured_music_abstention", turns=[
             speech("abstain", "Play my favorite playlist.", forbidden_tools=["app_open", "music"])]),
         dict(id="s09_live_spoken_web_search", enable_web_search=True, turns=[

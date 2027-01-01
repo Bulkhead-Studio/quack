@@ -333,6 +333,15 @@ fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
             }
         }
     }
+    if matches!(tool, "sounds.play" | "sounds.different" | "screen.act")
+        && let Some(question) = output["ask_parent"].as_str()
+    {
+        let status = if tool == "screen.act" { &output["result"]["status"] } else { &output["status"] };
+        return json!({
+            "ok": true, "status": status, "reply_lang": output["reply_lang"],
+            "ask_parent": question, "hint": output["hint"],
+        });
+    }
     if matches!(tool, "sounds.play" | "sounds.replay" | "sounds.different") {
         let variant_matched = output
             .get("variant_matched")
@@ -382,6 +391,11 @@ fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
                 {
                     localized_sound_title = Some(matched.to_string());
                 }
+                if let Some(title) = pres.get("reviewed_title").and_then(Value::as_str)
+                    && quack_agent::voice::spoken_variant_label_for_lang(title, &reply_lang)
+                {
+                    return Some(quack_agent::voice::reviewed_sound_lead_in(title, Some(&reply_lang)));
+                }
                 let lead_in_subject = if variant_matched
                     && let Some(v) = pres
                         .get("variant_label")
@@ -427,6 +441,7 @@ fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
             }
             for key in [
                 "subtitle",
+                "lang",
                 "visual_path",
                 "audio_path",
                 "image_provenance",
@@ -705,7 +720,7 @@ fn launch_applied(tool: &str, ok: bool, output: &Value) -> bool {
             output["presentation"]["playing"] == true
                 && !matches!(
                     output["status"].as_str(),
-                    Some("creating_different" | "needs_create" | "cache_miss" | "ambiguous_miss")
+                    Some("no_alternate" | "creating_different" | "needs_create" | "cache_miss" | "ambiguous_miss")
                 )
         }
         _ => launch_tool_family(tool).is_some(),
@@ -3505,10 +3520,10 @@ impl QuackApplianceController {
                                 &voice_cfg_bg.codex_voice,
                                 quack_agent::resolve_chatgpt_live_voice,
                             );
-                            let codex_instructions =
-                                quack_agent::build_delegation_voice_instructions(
-                                    &cfg.system_instruction,
-                                );
+                            let codex_instructions = quack_agent::prompt::with_voice_grammar(
+                                quack_agent::build_delegation_voice_instructions(&cfg.system_instruction),
+                                &codex_voice,
+                            );
                             let codex_prompt_sha256 =
                                 quack_agent::security::sha256_hex(codex_instructions.as_bytes());
                             // Stamp attempted provider model & actual serialized instruction digest
@@ -3619,8 +3634,10 @@ impl QuackApplianceController {
                                 &voice_cfg_bg.xai_voice,
                                 quack_agent::resolve_xai_live_voice,
                             );
-                            let xai_instructions =
-                                quack_agent::build_grok_voice_instructions(&cfg.system_instruction);
+                            let xai_instructions = quack_agent::prompt::with_voice_grammar(
+                                quack_agent::build_grok_voice_instructions(&cfg.system_instruction),
+                                &xai_voice,
+                            );
                             let xai_prompt_sha256 =
                                 quack_agent::security::sha256_hex(xai_instructions.as_bytes());
                             voice_model_id = xai_model.clone();
@@ -3717,9 +3734,10 @@ impl QuackApplianceController {
                                 last_err = "missing Gemini API key".into();
                                 continue;
                             };
+                            let gemini_cfg = cfg.clone().with_voice_grammar();
                             let (gemini_prefix, _) = quack_agent::voice::gemini_live_prompt_parts(
                                 &model,
-                                &cfg.system_instruction,
+                                &gemini_cfg.system_instruction,
                             );
                             voice_model_id = model.clone();
                             prompt_sha256 =
@@ -3735,7 +3753,7 @@ impl QuackApplianceController {
                                 .prompt_sha256
                                 .set_trace_str(prompt_sha256.clone());
                             let res = tokio::select! {
-                                result = connect_voice_session(api_key, cfg.clone(), opts.clone()) => result,
+                                result = connect_voice_session(api_key, gemini_cfg, opts.clone()) => result,
                                 _ = wake_bg.notified() => {
                                     preempted = true;
                                     break;
@@ -4363,6 +4381,7 @@ impl QuackApplianceController {
             let mut word_game = quack_agent::voice::spoken::WordGame::default();
             let mut word_game_before_turn: Option<quack_agent::voice::spoken::WordGame> = None;
             let mut activity_input = quack_agent::voice::activity::ActivityInput::default();
+            let mut parent_question = None;
             let mut activity_completed_locally = false;
             #[derive(Clone, Copy, PartialEq, Eq)]
             enum AfterDisplay {
@@ -4836,11 +4855,11 @@ impl QuackApplianceController {
                     || (!heard.is_empty() && !finalized_input
                         && quack_agent::voice::spoken::WordGame::setup_prefix(&heard));
                 let side_talk_open = side_talk.is_some_and(|(turn, _)| turn == provider_turn);
-                let awaiting_words = (session.requires_transcribed_input() || activity_input.presented() || quoted
+                let awaiting_words = (session.requires_transcribed_input() || activity_input.waits_for_answer() || quoted
                     || after_display == AfterDisplay::WaitingForWords)
                     && !(((admission == Admission::NativeRequest || admission.is_local())
                             && revision_deadline.is_none()
-                            && !activity_input.presented() && !quoted)
+                            && !activity_input.waits_for_answer() && !quoted)
                         || (admission.allows_reply() && saw_user_input_transcript && finalized_input))
                     && !proactive_prompt_sent_in_turn
                     && !awaiting_unvoiced_tool_rotation_reply;
@@ -5620,6 +5639,7 @@ impl QuackApplianceController {
                                             | "sounds.remix"
                                     )
                                     && completed.res.output["presentation"]["playing"] == true
+                                    && completed.res.output["status"] != "no_alternate"
                                     && completed.res.output["status"] != "creating_different"
                                     && completed.res.output["status"] != "needs_create"
                             });
@@ -5644,6 +5664,10 @@ impl QuackApplianceController {
                             continue;
                         }
                         if !late {
+                            parent_question = completed.res.output["presentation_id"].as_u64().filter(|_| {
+                                completed.res.ok && matches!(completed.res.tool.as_str(), "sounds.play" | "sounds.different" | "screen.act")
+                                    && completed.res.output["ask_parent"].is_string()
+                            });
                             if completed.res.tool == "music.play" {
                                 tool_loop_guard.recording_retry.observe(&completed.res.output);
                             }
@@ -6460,7 +6484,7 @@ impl QuackApplianceController {
                             if admission == Admission::Pending && saw_user_input_transcript
                                 && !self_echo_suppressed_in_turn && !finalized_input
                                 && pending_recognition.events.is_empty()
-                                && !activity_input.presented() && !word_game.awaiting_cue()
+                                && !activity_input.waits_for_answer() && !word_game.awaiting_cue()
                             {
                                 admission = Admission::local_lookup(&heard, &runtime.ctx.locale().spoken_languages,
                                     provider_turn > 0, asked_a_question);
@@ -6674,7 +6698,7 @@ impl QuackApplianceController {
                             finalized_input = true;
                             prefetch_deadline = None;
                             activity_input.bind(&runtime);
-                            if session.requires_transcribed_input() || activity_input.presented()
+                            if session.requires_transcribed_input() || activity_input.waits_for_answer()
                                 || after_display == AfterDisplay::WaitingForWords
                                 || word_game.awaiting_cue() || quack_agent::voice::spoken::WordGame::setup_prefix(&heard)
                             {
@@ -8089,6 +8113,7 @@ impl QuackApplianceController {
 );
                             runtime.ctx.traces.push(timer.finish("interrupted"));
                             let _ = runtime.ctx.traces.reset_spatial_turn_if_epoch(spatial_epoch);
+                            parent_question = None;
                             turn_id = runtime.ctx.sessions.barge_in();
                             pending_silent_job_notes.clear();
                             timer = ActiveTurnTimer::start(
@@ -8691,6 +8716,13 @@ impl QuackApplianceController {
                                 && let Some(resolved) = reply_language.resolve(&heard, &locale)
                             {
                                 last_session_reply_lang = Some(resolved.to_string());
+                            }
+                            if let Some(presentation) = parent_question.take()
+                                && delivered_audio && !turn_side_talk && !turn_self_echo_suppressed
+                                && !turn_output_suppressed && !meta_asr_suppressed_turn
+                                && runtime.ctx.sound_requests.arm_voice(presentation, turn_id, &answer)
+                            {
+                                asked_a_question = true;
                             }
                             let committed_pill = std::mem::take(&mut last_turn_pill_text);
                             if youtube_play_recheck_at(youtube_play_hold_deadline).is_none() {
@@ -16978,7 +17010,7 @@ mod capture_tests {
         );
         assert_eq!(
             shaped_explicit.get("lead_in").and_then(Value::as_str),
-            Some("הנה John Deere.")
+            Some("הנה טרקטור.")
         );
         assert!(!pres_explicit.contains_key("subtitle"));
 

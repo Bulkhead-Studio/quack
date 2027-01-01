@@ -7,6 +7,7 @@ import SwiftUI
 private enum HomeQuickRoute: String, Hashable, Identifiable {
     case ai
     case photos
+    case sounds
     case defaults
     case manage
     case discover
@@ -18,9 +19,11 @@ struct FlockHomeView: View {
     @Environment(\.quackPalette) private var palette
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.quackStill) private var isStill
+    @Environment(\.locale) private var locale
 
     @Bindable var coordinator: FlockCoordinator
     var autoPresentDemoPairing: Bool = false
+    var autoPresentDemoSounds: Bool = false
     var onToggleDemoMode: ((Bool) -> Void)? = nil
 
     @State private var displayToForget: SavedUnit?
@@ -162,6 +165,10 @@ struct FlockHomeView: View {
                 )
                 .environment(\.quackPalette, palette)
                 .environment(\.quackStill, isStill)
+            case .sounds:
+                SoundRequestsView(coordinator: coordinator, homeID: activeHome.id)
+                    .environment(\.quackPalette, palette)
+                    .environment(\.quackStill, isStill)
             case .defaults:
                 HomeDefaultsView(
                     coordinator: coordinator,
@@ -201,6 +208,9 @@ struct FlockHomeView: View {
             if !coordinator.isDemoMode {
                 coordinator.startConnectivity()
                 await coordinator.refreshFlock()
+            } else if autoPresentDemoSounds && !didAutoPresentDemo {
+                didAutoPresentDemo = true
+                quickRoute = .sounds
             } else if autoPresentDemoPairing && !didAutoPresentDemo,
                       let firstUnpaired = unpairedNearby.first {
                 didAutoPresentDemo = true
@@ -337,6 +347,11 @@ struct FlockHomeView: View {
             return "Set Up"
         }()
         let photoCount = anchorState?.screensaver.photoCount ?? 0
+        let soundRooms = coordinator.soundRooms(in: activeHome.id)
+        let requests = soundRooms.compactMap { coordinator.state(for: $0.id)?.soundRequestCount }.reduce(0, +)
+        let hebrew = locale.prefersHebrewSounds
+        let requestsTitle = hebrew ? "בקשות" : "Requests"
+        let soundLabel = requests > 0 ? "\(requestsTitle) (\(requests))" : requestsTitle
 
         return VStack(alignment: .leading, spacing: 8) {
             QuackSectionEyebrow(title: "Shared at home")
@@ -354,6 +369,16 @@ struct FlockHomeView: View {
                             title: "Photos", systemImage: "photo.on.rectangle.angled", iconTint: palette.warmAccent.color,
                             value: photoCount > 0 ? "\(photoCount) shared" : "Albums"
                         )
+                    }
+                    if !soundRooms.isEmpty {
+                        Divider().padding(.leading, 36)
+                        Button { quickRoute = .sounds } label: {
+                            QuackDestinationRow(
+                                title: hebrew ? "צלילים" : "Sounds", systemImage: "speaker.wave.2", iconTint: palette.warmAccent.color,
+                                value: soundLabel
+                            )
+                        }
+                        .accessibilityIdentifier("home.sound-requests")
                     }
                     Divider().padding(.leading, 36)
                     Button { quickRoute = .defaults } label: {

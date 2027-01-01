@@ -418,6 +418,8 @@ impl QuackApplianceController {
         }
 
         // 8. Active Sounds overlay, independent of the library page.
+        let prompt = ctx.sound_requests.prompt(ctx.sessions.current_presentation_id());
+        screen.set_sound_request(prompt.as_ref());
         let pending_first_sound = live_driver && screen.get_sounds_pending_handoff();
         let overlay_image = ctx.sounds.active().filter(|s| s.playing).and_then(|active| {
             if live_driver {

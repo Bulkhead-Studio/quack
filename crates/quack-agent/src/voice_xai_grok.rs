@@ -237,7 +237,7 @@ pub fn build_grok_session_update(cfg: &VoiceSessionConfig, silence_duration_ms: 
     let instructions = if cfg.tools.is_empty() {
         cfg.system_instruction.trim().to_string()
     } else {
-        build_grok_voice_instructions(&cfg.system_instruction)
+        crate::prompt::with_voice_grammar(build_grok_voice_instructions(&cfg.system_instruction), voice)
     };
     let mut session = json!({
         "voice": voice,
@@ -3420,6 +3420,16 @@ mod tests {
         let frame = build_grok_session_update(&cfg, 700);
         assert_eq!(frame["type"], "session.update");
         assert_eq!(frame["session"]["voice"], "rex");
+        let rules = frame["session"]["instructions"].as_str().unwrap();
+        assert!(rules.contains("masculine forms for yourself"));
+        assert!(rules.contains("להשמיע שוב?") && rules.contains("ask_parent"));
+        let fallback = build_grok_session_update(&VoiceSessionConfig {
+            voice: "Kore".into(),
+            ..cfg.clone()
+        }, 700);
+        assert_eq!(fallback["session"]["voice"], "ara");
+        assert!(fallback["session"]["instructions"].as_str().unwrap()
+            .contains("feminine forms for yourself"));
         assert_eq!(frame["session"]["audio"]["input"]["format"]["rate"], 16_000);
         assert_eq!(frame["session"]["audio"]["output"]["format"]["rate"], 24_000);
         assert_eq!(frame["session"]["tools"][0]["name"], "home.light");

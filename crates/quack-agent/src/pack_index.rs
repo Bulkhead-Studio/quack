@@ -1260,6 +1260,9 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
                 {
                     terms.push(t.clone());
                 }
+                if lang == "he" && entry.titles.get("he").is_some_and(|s| s == "משק כנפיים") {
+                    terms.extend(["נפנוף כנפיים".into(), "כנפיים מתנפנפות".into()]);
+                }
                 if lang == "en" {
                     let spaced = entry.id.replace(['-', '_'], " ");
                     if !terms.iter().any(|x| x.eq_ignore_ascii_case(&spaced)) {
@@ -1283,8 +1286,7 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
             let variant_labels_vec: Vec<String> = entry
                 .images
                 .iter()
-                .filter_map(|img| img.variant_label.as_deref().map(str::trim))
-                .filter(|s| !s.is_empty())
+                .flat_map(|img| entry.variant_names(img))
                 .map(String::from)
                 .collect();
             let variant_labels = variant_labels_vec.join(", ");
@@ -1970,6 +1972,20 @@ pub fn multilingual_aliases_for(subject: &str) -> (String, String, String) {
             "חייזר".into(),
             "пришелец, инопланетянин".into(),
         ),
+        "dragon" => ("dragon".into(), "דרקון".into(), "дракон".into()),
+        "unicorn" => ("unicorn".into(), "חד קרן".into(), "единорог".into()),
+        "wizard" => ("wizard".into(), "קוסם".into(), "волшебник".into()),
+        "fairy" => ("fairy".into(), "פיה".into(), "фея".into()),
+        "monster" => ("monster".into(), "מפלצת".into(), "монстр".into()),
+        "spaceship" => ("spaceship".into(), "חללית".into(), "космический корабль".into()),
+        "dinosaur" => ("dinosaur".into(), "דינוזאור".into(), "динозавр".into()),
+        "bird" => ("bird".into(), "ציפור".into(), "птица".into()),
+        "toucan" => ("toucan".into(), "טוקן".into(), "тукан".into()),
+        "helicopter" => ("helicopter, chopper".into(), "מסוק, הליקופטר".into(), "вертолёт".into()),
+        "rhino" | "rhinoceros" => ("rhino, rhinoceros".into(), "קרנף".into(), "носорог".into()),
+        "flap of wings" | "flapping wings" | "wings flapping" | "wing flaps" | "wing flap"
+        | "wingbeat" | "wingbeats" =>
+            ("flap of wings, wing flaps, wingbeats".into(), "משק כנפיים, נפנוף כנפיים".into(), "взмах крыльев".into()),
         "owl" => ("owl".into(), "ינשוף".into(), "сова".into()),
         "frog" => ("frog".into(), "צפרדע".into(), "лягушка".into()),
         "whale" => ("whale".into(), "לווייתן".into(), "кит, кита".into()),

@@ -258,7 +258,11 @@ fn test_unarchived_cat_never_substitutes_lion() {
         result["create_job"].is_null(),
         "sounds.play cache_miss must not auto-create by default"
     );
-    let created = app.call("sounds.play", json!({"subject":"cat","auto_create":true}));
+    let created = app.controller.invoke_sync(
+        quack_agent::CallerPrincipal::FamilyVoice, "sounds.play",
+        json!({"subject":"cat","auto_create":true}),
+    ).output;
+    assert!(created["ask_parent"].is_string());
     let mut min_lit = usize::MAX;
     let mut stage_lion = false;
     app.wait(Duration::from_millis(450), |a| {
@@ -294,7 +298,7 @@ fn test_unarchived_cat_never_substitutes_lion() {
         .iter()
         .any(|job| job.label.to_lowercase().contains("cat"));
     assert!(
-        !substituted && min_lit >= 2304 && queued,
+        !substituted && min_lit >= 2304 && !queued,
         "cat substituted lion={substituted}, minimum lit center pixels={min_lit}, cat creation queued={queued}, result={result}"
     );
 }
@@ -495,8 +499,63 @@ fn cached_whale_has_one_intro_and_one_effect_on_tool_replay() {
 }
 
 #[test]
-fn missing_whale_plays_once_when_installed_without_a_second_provider_prompt() {
+fn sound_request_touch_actions_follow_the_spoken_language_in_both_orientations() {
     let mut app = Appliance::new(false);
+    app.player.set_silent_tap(true, 48_000 * 8);
+    app.app("sounds");
+    for (lang, stance, width, height) in [("en", "landscape", 1280, 800), ("he", "portrait", 800, 1280)] {
+        app.call("display.orientation_set", json!({"mode": stance}));
+        assert!(app.wait(WAIT, |a| a.snap()["viewport_width"] == width && a.snap()["viewport_height"] == height));
+        for send in [false, true] {
+            let subject = if lang == "he" { "whale" } else { "dragon" };
+            let result = app.controller.invoke_sync(quack_agent::CallerPrincipal::FamilyVoice,
+                "sounds.play", json!({"subject":subject,"lang":lang}));
+            assert!(result.output["ask_parent"].is_string());
+            assert!(app.wait(WAIT, |a| a.ui.screen.has_sound_request()));
+            app.settle(Duration::from_millis(260));
+            if !send && let Some(dir) = std::env::var_os("QUACK_QA_MATRIX_DIR") {
+                let path = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&path).unwrap();
+                app.save(&path.join(format!("request-{stance}.png")));
+            }
+            let x = width as f32 / 2.0 + if send == (lang == "en") { 140.0 } else { -140.0 };
+            let y = height as f32 / 2.0 + 102.0;
+            app.gesture(&[[x, y]]);
+            if send {
+                let expected = if lang == "he" { 2 } else { 1 };
+                assert!(app.wait(WAIT, |a| a.call("device.diagnostics",json!({}))["sound_requests"]["pending"]==expected));
+                app.call("sounds.close",json!({}));
+            }
+            assert!(app.wait(WAIT, |a| !a.ui.screen.has_sound_request()));
+        }
+    }
+    assert!(app.controller.runtime().ctx.jobs.list(None, Some("sounds.create")).jobs.is_empty());
+    assert!(app.pcm.iter().all(|sample| *sample == 0));
+}
+
+#[test]
+fn missing_whale_only_queues_a_request_after_a_spoken_yes() {
+    answer_missing_sound("en", "Yes, please.", 1);
+}
+
+#[test]
+fn hebrew_decline_dismisses_without_saving_or_calling_a_provider() {
+    answer_missing_sound("he", "לא תודה", 0);
+}
+
+#[test]
+fn hebrew_accept_queues_only_the_requested_sound() {
+    answer_missing_sound("he", "כן, בבקשה.", 1);
+}
+
+fn answer_missing_sound(lang: &str, answer: &str, expected: usize) {
+    let mut app = Appliance::new(false);
+    // The household speaks both languages while the display stays in English.
+    app.controller.runtime().ctx.set_locale(quack_agent::state::LocaleConfig {
+        ui_language: "en".into(),
+        spoken_languages: vec!["en".into(), "he".into()],
+        follow_spoken_language: true,
+    });
     app.player.set_silent_tap(true, 48_000 * 8);
     let voice = app.start_voice();
     assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
@@ -504,65 +563,52 @@ fn missing_whale_plays_once_when_installed_without_a_second_provider_prompt() {
     let initial_prompts = voice.prompt_count();
     app.player.clear_tap();
     voice.push(VoiceEvent::InputTranscriptComplete(Some(
-        "Play a whale sound.".into(),
+        if lang == "he" { "איזה קול עושה לווייתן?" } else { "Play a whale sound." }.into(),
     )));
     voice.push(tool(
         "miss",
         "sounds",
-        json!({"action":"play","subject":"whale"}),
+        json!({"action":"play","subject":"whale","lang":lang}),
     ));
     assert!(app.wait(WAIT, |_| !voice.responses().is_empty()));
     let (_, result) = &voice.responses()[0];
     assert_eq!(result["status"], "cache_miss");
     assert!(result["create_job"].is_null());
-    voice.push(tool(
-        "create",
-        "sounds",
-        json!({"action":"create","subject":"whale"}),
-    ));
-    assert!(app.wait(WAIT, |_| voice.responses().len() >= 2));
-    let (_, create_res) = &voice.responses()[1];
-    let job_value = create_res["job"]["job_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    const CAPTION: &str = "I’ll make a whale sound.";
-    voice.push(VoiceEvent::OutputTranscript(CAPTION.into()));
+    let question = result["ask_parent"].as_str().unwrap().to_owned();
+    assert_eq!(result["reply_lang"], lang);
+    assert_eq!(
+        question,
+        if lang == "he" {
+            "עדיין אין לי צליל כזה. לשלוח בקשה להורים?"
+        } else {
+            "I don’t have that one yet. Ask a parent?"
+        }
+    );
+    assert!(result.get("presentation_id").is_none());
+    assert!(result.get("offer").is_none());
+    assert_eq!(app.call("device.diagnostics", json!({}))["sound_requests"]["pending"],0);
+    voice.push(VoiceEvent::OutputTranscript(question.clone()));
     voice.push(tone(120.0, 180));
+    // Direction markers belong to the visual caption, never the spoken text.
+    let caption = quack::ui::bidi::wrap_rtl_isolate(&question);
     assert!(app.wait(WAIT, |a| {
-        a.ui.screen.get_answer().as_str() == CAPTION
+        a.ui.screen.get_answer().as_str() == caption
             && tone_level(&a.player.tap_samples(480), 240.0) > 4000.0
     }));
     voice.push(VoiceEvent::TurnComplete);
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(400));
+    voice.push(VoiceEvent::InputTranscriptComplete(Some(answer.into())));
     assert!(app.wait(WAIT, |a| {
-        a.controller
-            .runtime()
-            .ctx
-            .jobs
-            .get(&job_value)
-            .is_some_and(|job| job.status == quack_agent::jobs::JobStatus::Ready)
+        a.controller.runtime().ctx.traces.recent(4).iter().any(|trace|
+            trace.tools.iter().any(|t| t.tool == "sounds.answer_request"))
     }));
-    let extra_prompt = app.wait(Duration::from_millis(650), |_| {
-        voice.prompt_count() > initial_prompts
-    });
-    if extra_prompt {
-        voice.push(tone(120.0, 180));
-        voice.push(VoiceEvent::TurnComplete);
-    }
-    app.settle(Duration::from_millis(750));
-    let pcm = app.player.tap_samples(48_000 * 8);
-    let intro = active_ranges(&pcm, 240.0, 4000.0);
-    let effect = active_ranges(&pcm, 48_000.0 / 440.0, 2200.0);
-    eprintln!("generated whale: intro={intro:?}, effect={effect:?}, extra prompt={extra_prompt}");
-    assert_eq!(
-        (intro.len(), effect.len()),
-        (1, 1),
-        "ready job triggered a second provider intro={extra_prompt}, intro={intro:?}, effect={effect:?}"
-    );
-    assert!(intro[0].end <= effect[0].start);
+    assert_eq!(app.call("device.diagnostics", json!({}))["sound_requests"]["pending"],expected);
+    assert!(app.controller.runtime().ctx.jobs.list(None,Some("sounds.create")).jobs.is_empty());
+    assert!(app.controller.runtime().ctx.sounds.active().is_none());
+    assert_eq!(voice.prompt_count(), initial_prompts);
+    assert_eq!(voice.responses().len(), 1);
     assert!(app.pcm.iter().all(|sample| *sample == 0));
-    assert!(!voice.closed());
 }
 
 struct GatedSoundAudio(tokio::sync::Notify);
@@ -597,12 +643,14 @@ fn sound_generated_during_followup_stays_in_background() {
         json!({"subject":"wooden whistle","auto_create":true}),
     ));
     assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
-    let job_id = voice.responses()[0].1["create_job"]["job"]["job_id"]
+    assert!(voice.responses()[0].1["create_job"].is_null());
+    // A separate maintainer fixture may finish while a family turn is active.
+    let job_id = app.call("sounds.create",json!({"subject":"wooden whistle"}))["job"]["job_id"]
         .as_str()
         .unwrap()
         .to_owned();
     voice.push(VoiceEvent::OutputTranscript(
-        "I’ll make a wooden whistle sound.".into(),
+        "I don’t have this sound yet. Ask a parent?".into(),
     ));
     voice.push(VoiceEvent::TurnComplete);
     assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));

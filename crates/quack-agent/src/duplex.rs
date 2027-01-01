@@ -77,7 +77,7 @@ pub fn waiting_for_device(output: &Value) -> bool {
 }
 
 pub fn receipt_needs_confirmation(output: &Value) -> bool {
-    output["status"] == "confirmation_required" || waiting_for_device(output)
+    output["status"] == "confirmation_required" || output["ask_parent"].is_string() || waiting_for_device(output)
 }
 
 /// A successful lookup can still require an AirPlay handoff. Only the player's
@@ -129,6 +129,7 @@ impl ToolTurnOutcome {
                 || matches!(v["session"]["tier"].as_str().or(v["tier"].as_str()), Some("creative_html"))
         };
         let terminal_display_action = match canonical_tool {
+            "sounds.answer_request" => ok,
             "canvas.close" => output["was_active"] == true,
             "canvas.show" | "canvas.interact" => !matches!(output["status"].as_str(), Some("stale_round" | "error"))
                 && (stage_led(output) || (canonical_tool == "canvas.show"

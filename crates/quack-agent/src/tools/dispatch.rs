@@ -130,6 +130,7 @@ impl QuackRuntime {
                     | "sounds.replay"
                     | "sounds.different"
                     | "sounds.create"
+                    | "sounds.answer_request"
                     | "sounds.close",
             ) => {
                 let st = result
@@ -483,7 +484,7 @@ impl QuackRuntime {
             }
         };
 
-        let final_output = match self
+        let mut final_output = match self
             .plugins
             .run_after_tool_call(tool, &final_args, raw_result.clone(), cb_ctx)
             .await
@@ -499,6 +500,19 @@ impl QuackRuntime {
             self.ctx.home_refresh.notify_one();
         }
         if ok {
+            if matches!(principal, CallerPrincipal::TouchUi | CallerPrincipal::FamilyVoice)
+                && ((canonical_name == "sounds.play" && final_output["status"] == "cache_miss"
+                    && final_output["partial_match"] == false)
+                    || (canonical_name == "sounds.different" && final_output["status"] == "no_alternate")
+                    || (canonical_name == "screen.act" && final_output["result"]["status"] == "no_alternate"))
+            {
+                self.ctx.sound_requests.offer(&self.ctx, &mut final_output);
+            } else if matches!(canonical_name.as_str(),
+                "media.stop" | "sounds.close" | "app.open" | "canvas.show" | "music.play" | "youtube.play")
+                || (canonical_name == "screen.act" && final_output["status"] == "done")
+            {
+                self.ctx.sound_requests.clear();
+            }
             if canonical_name == "canvas.show"
                 && final_args.get("update_current").and_then(Value::as_bool) != Some(true)
             {

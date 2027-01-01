@@ -20,6 +20,38 @@ use crate::pack_index::normalize_exact_phrase;
 use crate::sounds_pipeline::{CreatePackMetadata, ReadyPreference};
 use crate::state::{FocusMode, SoundPackEntry, SoundsCatalog, normalize_lang_tag};
 
+/// The sound command and the visible Different control share an outcome.
+/// A singleton stays on screen without replaying its only recording.
+pub(super) fn different(c: &RuntimeContext, language: Option<&str>) -> Result<Value, adk_core::AdkError> {
+    let lang = language
+        .map(normalize_lang_tag)
+        .filter(|s| !s.is_empty())
+        .or_else(|| c.sounds.active().map(|p| p.lang).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| c.locale().ui_language);
+    let presentation_id = c.sessions.begin_presentation();
+    let (pres, single) = c
+        .commit_sound_over_youtube(false, || {
+            c.sounds.different_with_options(presentation_id, false, &lang)
+        })
+        .map_err(tool_err)?;
+    if single {
+        return Ok(json!({
+            "status": "no_alternate",
+            "presentation_id": presentation_id,
+            "pack_id": pres.pack_id,
+            "subject": pres.subject,
+            "qualifier": c.sounds.get_pack(&pres.pack_id).and_then(|p| p.qualifier),
+            "reply_lang": lang,
+            "hint": "There is only one recording. Do not replay or create anything."
+        }));
+    }
+    Ok(json!({
+        "status": "playing_alternate",
+        "reply_lang": lang,
+        "presentation": pres,
+    }))
+}
+
 fn variant_image_indices(entry: &SoundPackEntry, label: &str) -> Vec<usize> {
     let want = normalize_exact_phrase(label);
     entry
@@ -27,8 +59,8 @@ fn variant_image_indices(entry: &SoundPackEntry, label: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(i, img)| {
-            let have = img.variant_label.as_deref()?;
-            (!want.is_empty() && !img.path.trim().is_empty() && normalize_exact_phrase(have) == want)
+            (!want.is_empty() && !img.path.trim().is_empty()
+                && entry.variant_names(img).any(|label| normalize_exact_phrase(label) == want))
                 .then_some(i)
         })
         .collect()
@@ -37,16 +69,14 @@ fn variant_image_indices(entry: &SoundPackEntry, label: &str) -> Vec<usize> {
 pub(super) fn live_variant_labels_csv(entry: &SoundPackEntry, strict_disk: bool) -> String {
     let mut seen = Vec::new();
     for img in &entry.images {
-        let Some(lbl) = img.variant_label.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
         let path = Path::new(&img.path);
         if img.path.trim().is_empty() || ((strict_disk || path.is_absolute()) && !path.is_file()) {
             continue;
         }
-        if !seen.iter().any(|s: &String| s.eq_ignore_ascii_case(lbl)) {
-            seen.push(lbl.to_string());
+        for label in entry.variant_names(img) {
+            if !seen.iter().any(|s: &String| s.eq_ignore_ascii_case(label)) {
+                seen.push(label.to_string());
+            }
         }
     }
     seen.join(", ")
@@ -161,7 +191,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "sounds.play",
-            "Play a sound and full-bleed picture for a subject via strict exact Pack lookup (local cache first, archive re-hydration if evicted, frame-before-audio; returns candidates/cache_miss when missing unless auto_create is explicitly true).",
+            "Play a sound and full-bleed picture for a subject via strict exact Pack lookup (local cache first, archive re-hydration if evicted, frame-before-audio; returns candidates/cache_miss when missing).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -206,10 +236,6 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map(normalize_lang_tag)
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| c.locale().ui_language);
-                    let auto_create = args
-                        .get("auto_create")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
                     let cur_app = c.settings.get().active_app;
                     let parent_surface = args
                         .get("parent_surface")
@@ -279,7 +305,9 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             "status": "playing", "cache_hit": !rehydrated, "rehydrated": rehydrated,
                             "regenerated": false, "reply_lang": lang, "ambient_bed": pres.ambient_bed,
                         });
-                        if variant.is_some() && let Some(label) = pres.variant_label.as_deref() {
+                        if variant.is_some()
+                            && let Some(label) = pres.reviewed_title.as_deref().or(pres.variant_label.as_deref())
+                        {
                             log::info!(event = "sounds_variant_matched", image_index = pres.image_index;
                                 "selected requested sound photo");
                             receipt["variant_matched"] = json!(true);
@@ -289,10 +317,11 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             // (so Grok receipts preserve localized subjects and never suffer
                             // cross-script drift), emitting `lead_in` only when script-safe.
                             if crate::voice::spoken_variant_label_for_lang(label, &lang) {
-                                receipt["lead_in"] = json!(crate::voice::format_sound_lead_in(
-                                    label,
-                                    Some(&lang)
-                                ));
+                                receipt["lead_in"] = json!(if pres.reviewed_title.is_some() {
+                                    crate::voice::reviewed_sound_lead_in(label, Some(&lang))
+                                } else {
+                                    crate::voice::format_sound_lead_in(label, Some(&lang))
+                                });
                             }
                         }
                         receipt["presentation"] = json!(pres);
@@ -358,7 +387,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                     Ok(PlayEntryOutcome::Played(receipt)) => return Ok(receipt),
                                     Ok(PlayEntryOutcome::VariantPhotoMissing { pack_id, live_labels }) => {
                                         // Heal stale index labels from disk truth and retry so sibling
-                                        // packs or full cache_miss/candidates/auto_create can run cleanly.
+                                        // packs or full cache_miss/candidates can run cleanly.
                                         let _ = c.pack_index.set_variant_labels(&pack_id, &live_labels);
                                         continue;
                                     }
@@ -425,7 +454,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         "qualifier": qualifier,
                                         "reply_lang": lang,
                                         "presentation_id": presentation_id,
-                                        "hint": "Call sounds.create to regenerate this Pack asynchronously."
+                                        "hint": "This recording is unavailable. Explain briefly."
                                     }));
                                 }
                                 Err(err) => {
@@ -441,7 +470,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         "reply_lang": lang,
                                         "presentation_id": presentation_id,
                                         "reason": err,
-                                        "hint": "Call sounds.create to regenerate this Pack asynchronously."
+                                        "hint": "This recording is unavailable. Explain briefly."
                                     }));
                                 }
                             }
@@ -458,7 +487,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 "qualifier": qualifier,
                                 "reply_lang": lang,
                                 "presentation_id": presentation_id,
-                                "hint": "Pack was evicted from hot cache with no archive available; call sounds.create to regenerate."
+                                "hint": "This recording is unavailable. Explain briefly."
                             }));
                         }
                     }
@@ -492,10 +521,9 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     //    - Build top-12 structured `candidates` so the voice model decides semantically.
                     //    - If close title/subject/alias candidates exist (e.g. "truck" -> dump-truck,
                     //      fire-truck) and no qualifier was forced, return `ambiguous_miss` WITHOUT
-                    //      wasteful blind generation so the model can immediately play or ask or create.
+                    //      wasteful blind generation so the model can immediately play or ask.
                     //    - If ZERO close candidates exist (e.g. "cat" when only "lion" exists, or
-                    //      "baby elephant"), return `cache_miss` (auto-creating only when
-                    //      `auto_create: true` is explicitly passed).
+                    //      "baby elephant"), return a non-playing miss.
                     let search_q = match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
                         Some(q) => format!("{subject} {q}"),
                         None => subject.to_string(),
@@ -575,7 +603,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             "presentation_id": presentation_id,
                             "create_job": Value::Null,
                             "candidates": candidates,
-                            "hint": "This subject does not make a real-world sound and may be a speech-recognition slip (for example Hebrew 'ספרה' when the speaker said 'פרה'/cow). Do NOT call sounds.create. If `candidates` lists the obviously intended animal or object, ask briefly if they meant it (or play it directly when clearly intended); otherwise tell them briefly that it doesn't make a sound."
+                            "hint": "This subject does not make a real-world sound and may be a speech-recognition slip (for example Hebrew 'ספרה' when the speaker said 'פרה'/cow). If `candidates` lists the obviously intended animal or object, ask briefly if they meant it (or play it directly when clearly intended); otherwise tell them briefly that it doesn't make a sound."
                         }));
                     }
 
@@ -591,30 +619,9 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             "presentation_id": presentation_id,
                             "create_job": Value::Null,
                             "candidates": candidates,
-                            "hint": "No exact pack matches this broad subject, but close installed packs appear in `candidates`. Decide directly: call `sounds(action=\"play\")` for the best matching candidate right away (or ask briefly which one), OR call `sounds(action=\"create\")` if they want a brand-new pack."
+                            "hint": "No exact pack matches this broad subject, but close installed packs appear in `candidates`. Ask which one they meant before playing anything."
                         }));
                     }
-
-                    // Clean cache miss (or partial single-word token overlap on a multi-word
-                    // request): only enqueue background `sounds.create` when explicitly opted in
-                    // via `auto_create: true`.
-                    let create_job = if auto_create {
-                        c.sounds_pipeline
-                            .enqueue_create_with_metadata(
-                                subject,
-                                qualifier,
-                                false,
-                                CreatePackMetadata {
-                                    lang: Some(lang.clone()),
-                                    spoken_languages: c.locale().spoken_languages,
-                                    ..Default::default()
-                                },
-                            )
-                            .ok()
-                            .map(|(rec, coalesced)| json!({ "job": rec, "coalesced": coalesced }))
-                    } else {
-                        None
-                    };
 
                     // Keep compact available_packs alongside structured top-12 candidates for compatibility.
                     let mut available_packs: Vec<String> = c
@@ -627,12 +634,10 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     available_packs.dedup();
                     available_packs.truncate(300);
 
-                    let hint = if create_job.is_some() {
-                        "Exact subject not installed; background creation is already queued in create_job. Review `candidates` (and `available_packs`): if one is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain why that installed pack is similar, and call sounds(action=\"play\") for it; otherwise say sit tight while you create it and you'll tell them when it's done."
-                    } else if partial_token_only {
-                        "Exact subject not installed; `candidates` matched only one word of the multi-word request (for example 'sea lion' matching 'lion' or 'tiger gate' matching 'tiger'). NEVER auto-play a different animal or sound — briefly ask whether they meant one of these candidates or wanted a new pack created."
+                    let hint = if partial_token_only {
+                        "Only part of the name matched. Ask which sound they meant before playing anything."
                     } else {
-                        "Exact subject not installed (auto_create is off by default). Do NOT auto-create on uncertain or garbled requests. Review `candidates` (and `available_packs`): if an installed pack matches or is likely what the speaker meant, play it or ask briefly. Only call sounds.create explicitly when the user clearly asked for a specific real-world sound that is missing from the library."
+                        "This recording is unavailable. Do not substitute another sound or promise to make one."
                     };
                     Ok(json!({
                         "status": "cache_miss",
@@ -643,7 +648,8 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "qualifier": qualifier,
                         "reply_lang": lang,
                         "presentation_id": presentation_id,
-                        "create_job": create_job,
+                        "create_job": Value::Null,
+                        "partial_match": partial_token_only,
                         "candidates": candidates,
                         "available_packs": available_packs,
                         "hint": hint
@@ -658,8 +664,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "qualifier": { "type": "string", "description": "Optional exact breed or variation (e.g. Golden Retriever for dog, in a cave, underwater)." },
                 "lang": { "type": "string", "description": "Optional language tag for localized display title (e.g. en, he, ru)." },
                 "ambient_bed": { "type": "string", "description": "Optional continuous ambient soundscape layered under the sound at -10 dB (e.g. rain, ocean, fireplace, brown_noise)." },
-                "parent_surface": { "type": "string", "description": "Origin surface to restore on sounds.close (e.g. sounds, clock)." },
-                "auto_create": { "type": "boolean", "description": "Auto-enqueue background sounds.create on cache miss (default false)." }
+                "parent_surface": { "type": "string", "description": "Origin surface to restore on sounds.close (e.g. sounds, clock)." }
             },
             "required": ["subject"]
         })));
@@ -798,6 +803,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map_err(tool_err)?;
                     Ok(json!({
                         "status": "replaying",
+                        "reply_lang": pres.lang,
                         "presentation": pres,
                     }))
                 }
@@ -814,63 +820,42 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "sounds.different",
-            "Play a genuinely different (take, image) pair of the current Sound subject, or automatically enqueue a background sounds.create new-take job when only one take exists or force_new is true.",
+            "Play another installed recording of this sound or report that there is only one.",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    let force_new = args
-                        .get("force_new")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let lang = args
-                        .get("lang")
-                        .and_then(Value::as_str)
-                        .map(normalize_lang_tag)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| c.locale().ui_language);
-                    let presentation_id = c.sessions.begin_presentation();
-                    let (pres, needs_create) = c
-                        .commit_sound_over_youtube(false, || {
-                            c.sounds.different_with_options(presentation_id, force_new, &lang)
-                        })
-                        .map_err(tool_err)?;
-                    let create_job = if needs_create {
-                        let pack_meta = c.sounds.get_pack(&pres.pack_id);
-                        let qualifier = pack_meta.as_ref().and_then(|p| p.qualifier.as_deref());
-                        let pinned = pack_meta.as_ref().is_some_and(|p| p.pinned);
-                        c.sounds_pipeline
-                            .enqueue_create_new_take(&pres.subject, qualifier, pinned, Some(lang.clone()))
-                            .ok()
-                            .map(|(rec, coalesced)| json!({ "job": rec, "coalesced": coalesced }))
-                    } else {
-                        None
-                    };
-                    let status = if needs_create {
-                        if create_job.is_some() {
-                            "creating_different"
-                        } else {
-                            "needs_create"
-                        }
-                    } else {
-                        "playing_alternate"
-                    };
-                    Ok(json!({
-                        "status": status,
-                        "needs_create": needs_create,
-                        "creating_new_take": create_job.is_some(),
-                        "create_job": create_job,
-                        "reply_lang": lang,
-                        "presentation": pres,
-                    }))
+                    different(&c, args.get("lang").and_then(Value::as_str))
                 }
             },
         )
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "force_new": { "type": "boolean", "description": "Force generating a brand-new take in the background even if alternate takes exist." },
                 "lang": { "type": "string", "description": "Optional language tag for localized title/subtitle." }
             }
+        })));
+    }
+
+    // A random, one-shot capability is issued to the local display only. This
+    // tool is deliberately absent from both the voice schema and MCP lists.
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "sounds.answer_request",
+            "Answer an active local sound request.",
+            move |_tctx, args| {
+                let c = c.clone();
+                async move {
+                    let token = args["offer"].as_str().ok_or_else(|| tool_err("missing offer"))?;
+                    let send = args["send"].as_bool().ok_or_else(|| tool_err("missing decision"))?;
+                    let status = c.sound_requests.answer(c.sessions.current_presentation_id(), token, send)
+                        .map_err(tool_err)?;
+                    Ok(json!({"status": status}))
+                }
+            },
+        ).with_parameters_schema_value(json!({
+            "type":"object", "properties":{"offer":{"type":"string"}, "send":{"type":"boolean"}},
+            "required":["offer","send"]
         })));
     }
 

@@ -2976,6 +2976,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
     public var aiConfig: RuntimeAiConfigSnapshot?
     public var apiUsage: ApiUsageSnapshot?
     public var homeAssistant: HomeAssistantStatusSnapshot
+    public var soundRequestCount: Int? = nil
     public var currentDevice: CurrentDeviceIdentity
     public var pairedDevices: [PairedDeviceSummary]
     public var voiceMemory: VoiceMemoryStatus
@@ -2986,6 +2987,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
         case aiConfig = "ai_config"
         case apiUsage = "api_usage"
         case homeAssistant = "home_assistant"
+        case soundRequestCount = "sound_request_count"
         case currentDevice = "current_device"
         case pairedDevices = "paired_devices"
         case voiceMemory = "voice_memory"
@@ -3041,6 +3043,7 @@ public struct CompanionStateResponse: Codable, Hashable, Sendable {
                 source: device.homeConfigured ? "external" : "none",
                 runtimeAttached: device.homeConfigured
             )
+        soundRequestCount = try c.decodeIfPresent(Int.self, forKey: .soundRequestCount)
         currentDevice = try c.decode(CurrentDeviceIdentity.self, forKey: .currentDevice)
         pairedDevices = try c.decode([PairedDeviceSummary].self, forKey: .pairedDevices)
         voiceMemory = try c.decode(VoiceMemoryStatus.self, forKey: .voiceMemory)

@@ -197,10 +197,14 @@ const OWNER_ONLY_COMPANION_TOOLS: &[&str] = &[
     "link.set_shared_albums",
 ];
 
+mod sounds;
+
 fn is_owner_only_route(method: &str, path: &str) -> bool {
     matches!(
         (method, path),
-        ("GET", "/api/backup/status")
+        ("GET", "/api/sounds/requests")
+            | ("POST", "/api/sounds/requests/decision" | "/api/sounds/publish")
+            | ("GET", "/api/backup/status")
             | ("POST", "/api/backup/recovery-key")
             | ("POST", "/api/backup/pull-token")
             | ("POST", "/api/backup/restore")
@@ -1691,11 +1695,12 @@ async fn read_http_body(
     reader: &mut BufReader<TcpStream>,
     head: &ParsedHead,
 ) -> Result<Vec<u8>, ReadRequestError> {
-    let is_photo_upload = head.method == "POST" && head.path == "/api/photos/upload";
+    let is_media_upload = head.method == "POST"
+        && matches!(head.path.as_str(), "/api/photos/upload" | "/api/sounds/publish");
     let is_backup_restore = head.method == "POST" && head.path == "/api/backup/restore";
     let max_body = if is_backup_restore {
         MAX_BACKUP_RESTORE_BODY
-    } else if is_photo_upload {
+    } else if is_media_upload {
         MAX_UPLOAD_BODY
     } else if head.path == "/api/link/wake-bid" {
         4096
@@ -1706,7 +1711,7 @@ async fn read_http_body(
     };
     let io_timeout = if is_backup_restore {
         BACKUP_IO_TIMEOUT
-    } else if is_photo_upload {
+    } else if is_media_upload {
         UPLOAD_IO_TIMEOUT
     } else {
         DEFAULT_IO_TIMEOUT
@@ -2355,6 +2360,9 @@ async fn dispatch_request(
         }
         ("GET", "/api/photos/synced") => handle_photos_synced(state, req).await,
         ("GET", "/api/photos/thumb") => handle_photos_thumb(state, req).await,
+        ("GET", "/api/sounds/requests") => sounds::list(state),
+        ("POST", "/api/sounds/requests/decision") => sounds::decide(state, req).await,
+        ("POST", "/api/sounds/publish") => sounds::publish(state, req).await,
         ("GET", "/api/sounds/thumb") => handle_sound_thumb(state, req).await,
         ("POST", "/api/photos/upload") => handle_photos_upload(state, req).await,
         ("POST", "/api/photos/metadata") => handle_photos_metadata(state, req).await,
@@ -3013,6 +3021,9 @@ async fn handle_get_state(
             "screensaver": screensaver.output,
             "timers": timers.output,
             "music": music.output,
+            "sound_request_count": if device.role == DeviceRole::Owner {
+                rt.ctx.sound_requests.list().ok().map(|requests|requests.len())
+            } else { None },
             "active_sound": rt.ctx.sounds.active().map(|sound| json!({
                 "pack_id": sound.pack_id,
                 "title": sound.title,
@@ -9480,6 +9491,8 @@ fn save_sessions(path: &Path, sessions: &[StoredSessionRecord]) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod sound_requests;
     use crate::tools::QuackRuntimeConfig;
     use chrono::Datelike;
     use image::codecs::png::PngEncoder;

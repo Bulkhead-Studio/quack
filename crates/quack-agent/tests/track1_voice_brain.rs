@@ -211,10 +211,18 @@ async fn dynamic_lang_enum_reply_lang_and_voice_device_control_languages() {
             json!(["it", "fr"]),
             "{tool_name}.lang enum must dynamically mirror locale.spoken_languages"
         );
-        assert_eq!(
-            params["properties"]["lang"]["description"],
-            "ISO lang."
-        );
+        let lang = &params["properties"]["lang"];
+        assert_eq!(lang["type"], "string");
+        // Canvas uses the compact schema. Only Sounds carries the ISO hint.
+        if tool_name == "sounds" {
+            assert_eq!(lang["description"], "ISO lang.");
+            assert_eq!(
+                params["properties"]["action"]["enum"],
+                json!(["play", "search", "ambient", "replay", "different", "close"])
+            );
+        } else {
+            assert!(lang.get("description").is_none());
+        }
     }
     let conv_def = defs.iter().find(|d| d.name == "conversation_end").unwrap();
     assert_eq!(
@@ -265,7 +273,7 @@ async fn dynamic_lang_enum_reply_lang_and_voice_device_control_languages() {
     assert!(!denied.ok);
     assert_eq!(denied.output["code"], "quack.policy.principal_denied");
 
-    // `reply_lang` is echoed on sounds.play (hit + miss), sounds.different, and sounds.create.
+    // Playback and the parent question stay in the language of this request.
     let play_hit = rt
         .invoke(
             CallerPrincipal::FamilyVoice,
@@ -296,6 +304,8 @@ async fn dynamic_lang_enum_reply_lang_and_voice_device_control_languages() {
     assert!(play_miss.ok, "{:?}", play_miss.output);
     assert_eq!(play_miss.output["status"], "cache_miss");
     assert_eq!(play_miss.output["reply_lang"], "he");
+    assert_eq!(play_miss.output["ask_parent"], "עדיין אין לי צליל כזה. לשלוח בקשה להורים?");
+    assert!(play_miss.output["create_job"].is_null());
 
     let created = rt
         .invoke(
@@ -304,8 +314,8 @@ async fn dynamic_lang_enum_reply_lang_and_voice_device_control_languages() {
             json!({ "action": "create", "subject": "owl", "lang": "it" }),
         )
         .await;
-    assert!(created.ok, "{:?}", created.output);
-    assert_eq!(created.output["reply_lang"], "it");
+    assert!(!created.ok, "the family cannot start a sound generator");
+    assert!(rt.ctx.jobs.list(None, None).jobs.is_empty());
 }
 
 #[test]

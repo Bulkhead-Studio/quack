@@ -422,6 +422,8 @@ pub(crate) fn maintainer_only_tool(name: &str) -> bool {
         || matches!(
             name,
             "agent.turn"
+                | "sounds.create"
+                | "sounds.remix"
                 | "ai.status"
                 | "ai.configure"
                 | "device.diagnostics"
@@ -468,8 +470,7 @@ pub fn is_allowed_for_family_voice(tool_name: &str) -> bool {
             | "sounds.replay"
             | "sounds.different"
             | "sounds.close"
-            | "sounds.create"
-            | "sounds.remix"
+            | "sounds.answer_request"
             | "conversation.end"
             | "clock.now"
             | "jobs.list"
@@ -1177,6 +1178,9 @@ impl EnhancedPlugin for QuackPolicyPlugin {
             && !(principal == CallerPrincipal::ExternalMcp && mcp_explicitly_scoped)
             && (maintainer_only_tool(tool_name) || maintenance_setting);
         let denied_for_principal = non_maintainer_blocked
+            || (matches!(tool_name, "sounds.create" | "sounds.remix") && !principal.is_maintainer())
+            || (tool_name == "sounds.answer_request"
+                && !matches!(principal, CallerPrincipal::FamilyVoice | CallerPrincipal::TouchUi))
             || (tool_name == "memory" && principal != CallerPrincipal::FamilyVoice)
             || (tool_name == crate::voice_facade::REQUEST_RESTART_TOOL
                 && !matches!(principal, CallerPrincipal::FamilyVoice | CallerPrincipal::ExternalMcp))

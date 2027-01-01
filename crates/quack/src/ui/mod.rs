@@ -930,6 +930,9 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_sounds_clicked(&self, f: impl Fn() + 'static);
     fn on_sounds_again(&self, f: impl Fn() + 'static);
     fn on_sounds_different(&self, f: impl Fn() + 'static);
+    fn set_sound_request(&self, prompt: Option<&quack_agent::sound_requests::RequestPrompt>);
+    fn has_sound_request(&self) -> bool;
+    fn on_sound_request_answer(&self, f: impl Fn(String, bool) + 'static);
     fn on_sounds_stop(&self, f: impl Fn() + 'static);
     fn on_sounds_back(&self, f: impl Fn() + 'static);
 
@@ -3041,6 +3044,26 @@ macro_rules! impl_screen {
             fn get_sounds_controls_visible(&self) -> bool { $m::CompanionWindow::get_sounds_controls_visible(self) }
             fn on_sounds_clicked(&self, f: impl Fn() + 'static) { $m::CompanionWindow::on_sounds_clicked(self, f) }
             fn on_sounds_again(&self, f: impl Fn() + 'static) { $m::CompanionWindow::on_sounds_again(self, f) }
+            fn set_sound_request(&self, prompt: Option<&quack_agent::sound_requests::RequestPrompt>) {
+                if let Some(p) = prompt {
+                    self.set_sound_offer_title(p.title.as_str().into());
+                    self.set_sound_offer_question(p.question.as_str().into());
+                    self.set_sound_offer_send(p.send.as_str().into());
+                    self.set_sound_offer_cancel(p.cancel.as_str().into());
+                    self.set_sound_offer_rtl(p.rtl);
+                    self.set_sound_offer_id(p.id.to_string().into());
+                } else if self.has_sound_request() {
+                    self.set_sound_offer_id("".into());
+                    self.set_sound_offer_title("".into());
+                    self.set_sound_offer_question("".into());
+                    self.set_sound_offer_send("".into());
+                    self.set_sound_offer_cancel("".into());
+                }
+            }
+            fn has_sound_request(&self) -> bool { !self.get_sound_offer_id().is_empty() }
+            fn on_sound_request_answer(&self, f: impl Fn(String, bool) + 'static) {
+                self.on_sound_offer_answered(move |token, send| f(token.to_string(), send));
+            }
             fn on_sounds_different(&self, f: impl Fn() + 'static) { $m::CompanionWindow::on_sounds_different(self, f) }
             fn on_sounds_stop(&self, f: impl Fn() + 'static) { $m::CompanionWindow::on_sounds_stop(self, f) }
             fn on_sounds_back(&self, f: impl Fn() + 'static) {

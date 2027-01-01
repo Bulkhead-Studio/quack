@@ -102,7 +102,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
+                    "action": { "type": "string", "enum": ["play", "search", "ambient", "replay", "different", "close"] },
                     "subject": { "type": "string" },
                     "qualifier": { "type": "string" },
                     "category": { "type": "string" },
@@ -476,40 +476,15 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             let obj = as_object_clean(args)?;
             let action = require_action(&obj, "sounds")?;
             match action.as_str() {
-                "play" | "create" => {
+                "play" => {
                     let subject = non_empty_str(&obj, "subject")
                         .ok_or_else(|| format!("sounds {action} requires subject"))?;
                     let mut out = Map::new();
                     out.insert("subject".into(), json!(subject));
                     copy_opt_str(&mut out, &obj, "qualifier");
                     copy_opt_str(&mut out, &obj, "lang");
-                    if action == "play" {
-                        copy_opt_str(&mut out, &obj, "ambient_bed");
-                    }
-                    Ok((format!("sounds.{action}"), Value::Object(out)))
-                }
-                "remix" => {
-                    let mut out = Map::new();
-                    let subj = non_empty_str(&obj, "subject");
-                    let qual = non_empty_str(&obj, "qualifier")
-                        .or_else(|| non_empty_str(&obj, "instruction"));
-                    match (subj, qual) {
-                        (Some(s), Some(inst)) => {
-                            out.insert("subject".into(), json!(s));
-                            out.insert("instruction".into(), json!(inst));
-                        }
-                        (None, Some(inst)) => {
-                            out.insert("instruction".into(), json!(inst));
-                        }
-                        (Some(inst), None) => {
-                            out.insert("instruction".into(), json!(inst));
-                        }
-                        (None, None) => {
-                            return Err("sounds remix requires qualifier or instruction".to_string());
-                        }
-                    }
-                    copy_opt_str(&mut out, &obj, "lang");
-                    Ok(("sounds.remix".into(), Value::Object(out)))
+                    copy_opt_str(&mut out, &obj, "ambient_bed");
+                    Ok(("sounds.play".into(), Value::Object(out)))
                 }
                 "search" => {
                     let mut out = Map::new();
@@ -1713,7 +1688,6 @@ mod tests {
             ("sounds", json!({ "action": "replay" }), "sounds.replay"),
             ("sounds", json!({ "action": "different", "lang": "en" }), "sounds.different"),
             ("sounds", json!({ "action": "close" }), "sounds.close"),
-            ("sounds", json!({ "action": "create", "subject": "owl", "qualifier": "night", "lang": "en" }), "sounds.create"),
             ("music", json!({ "action": "play", "query": "lofi", "provider": "spotify" }), "music.play"),
             ("music", json!({ "action": "pause", "provider": "spotify" }), "music.control"),
             ("music", json!({ "action": "resume", "provider": "spotify" }), "music.control"),
@@ -1910,11 +1884,11 @@ mod tests {
         assert!(r3.ok);
         assert_eq!(r3.output["status"], "confirmation_required");
 
-        // 4. Family-safe guardrail on sounds create
+        // 4. Missing sounds still pass the family-safety checks before any offer.
         let (c4, a4) = resolve_voice_facade_call(
             "sounds",
             json!({
-                "action": "create",
+                "action": "play",
                 "subject": "nude portrait",
                 "confirmed": true
             }),
@@ -2139,29 +2113,11 @@ mod tests {
                 json!({ "subject": "duck", "ambient_bed": "thunder" })
             )
         );
-        assert_eq!(
-            resolve_voice_facade_call(
-                "sounds",
-                json!({ "action": "remix", "qualifier": "put a birthday hat on it", "lang": "en" })
-            )
-            .unwrap(),
-            (
-                "sounds.remix".into(),
-                json!({ "instruction": "put a birthday hat on it", "lang": "en" })
-            )
-        );
-        assert_eq!(
-            resolve_voice_facade_call(
-                "sounds",
-                json!({ "action": "remix", "subject": "cat", "qualifier": "add sunglasses" })
-            )
-            .unwrap(),
-            (
-                "sounds.remix".into(),
-                json!({ "subject": "cat", "instruction": "add sunglasses" })
-            )
-        );
-        assert!(resolve_voice_facade_call("sounds", json!({ "action": "remix" })).is_err());
+        for action in ["create", "remix", "answer_request"] {
+            assert!(resolve_voice_facade_call("sounds", json!({
+                "action": action, "subject": "cat", "qualifier": "add sunglasses"
+            })).is_err());
+        }
 
         let (tool, args) = resolve_voice_facade_call(
             "screen_act",

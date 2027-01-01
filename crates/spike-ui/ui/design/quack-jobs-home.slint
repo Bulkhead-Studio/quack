@@ -49,7 +49,7 @@ export component QuackJobCard inherits TrayNotice {
         : root.job.kind.starts-with("sounds") ? QuackIcons.sounds-note : QuackIcons.sparkle;
     accent: root.failed ? Theme.danger : root.ready ? Theme.timer-ink : Theme.level-ink;
     detail-ink: root.failed ? Theme.danger : Theme.idle-ink;
-    action: root.failed && (root.job.kind == "sounds.create" || root.job.action-label == "Retry")
+    action: root.failed && root.job.kind != "sounds.create" && root.job.action-label == "Retry"
         ? root.copy("Retry","Повторить","ניסיון נוסף")
         : root.ready ? (root.job.action-label != "" ? root.job.action-label : root.copy("Open","Открыть","פתיחה")) : "";
     remove-label: (root.running ? root.copy("Cancel","Отменить","ביטול")

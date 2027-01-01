@@ -15,6 +15,7 @@ pub enum ActivityInput {
     #[default]
     Unbound,
     Outside,
+    SoundRequest(uuid::Uuid),
     Presented {
         session: u64,
         round: u64,
@@ -33,6 +34,13 @@ impl ActivityInput {
     pub fn bind(&mut self, runtime: &QuackRuntime) {
         if matches!(self, Self::Unbound) {
             *self = Self::Outside;
+            if let Some(id) = runtime.ctx.sound_requests.bind_voice(
+                runtime.ctx.sessions.current_presentation_id(),
+                runtime.ctx.sessions.current_turn_id(),
+            ) {
+                *self = Self::SoundRequest(id);
+                return;
+            }
             if let Some((session, round)) = runtime.ctx.canvas.game_revision() {
                 let snap =
                     VisibleScreenSnapshot::capture(&runtime.ctx, &runtime.ctx.settings.get());
@@ -49,6 +57,10 @@ impl ActivityInput {
 
     pub fn presented(self) -> bool {
         matches!(self, Self::Presented { .. })
+    }
+
+    pub fn waits_for_answer(self) -> bool {
+        self.presented() || matches!(self, Self::SoundRequest(_))
     }
 
     pub fn screen_gen(self) -> Option<u64> {
@@ -71,6 +83,14 @@ impl ActivityInput {
     pub fn resolve(self, runtime: &QuackRuntime, text: &str) -> Option<ActivityAction> {
         if text.is_empty() || text.len() > 512 {
             return None;
+        }
+        if let Self::SoundRequest(id) = self
+            && let Some(send) = crate::sound_requests::spoken_answer(text)
+        {
+            return Some(ActivityAction {
+                tool: "sounds.answer_request",
+                args: json!({"offer":id.to_string(),"send":send}),
+            });
         }
         let mut switch = None;
         if let Self::Presented { session, round, .. } = self {

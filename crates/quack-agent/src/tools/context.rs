@@ -67,6 +67,7 @@ pub struct RuntimeContext {
     pub ambient: Arc<AmbientController>,
     pub pack_index: Arc<PackIndex>,
     pub voice_prefetch: Arc<crate::voice::prefetch::PausePartialPrefetcher>,
+    pub sound_requests: crate::sound_requests::SoundRequests,
     pub sounds_pipeline: Arc<SoundsPipeline>,
     pub characters: Arc<CharacterCatalog>,
     pub character_pipeline: Arc<CharacterPipeline>,
@@ -234,7 +235,7 @@ impl crate::canvas::picture::PictureSource for std::sync::Weak<RuntimeContext> {
 }
 
 impl RuntimeContext {
-    pub(super) fn private_visual_terms(&self) -> Vec<String> {
+    pub(crate) fn private_visual_terms(&self) -> Vec<String> {
         let peers = self.family_link.list_peers_redacted();
         self.room
             .iter()

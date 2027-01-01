@@ -687,6 +687,7 @@ impl QuackRuntime {
                     crate::voice_memory::VoiceMemory::for_runtime(&cfg.data_dir, Arc::clone(&system2))
                 }
             },
+            sound_requests: crate::sound_requests::SoundRequests::new(&cfg.data_dir),
             data_dir: cfg.data_dir,
             settings,
             timers,
@@ -830,6 +831,11 @@ impl QuackRuntime {
         self.tools
             .values()
             .filter(|t| {
+                if t.name() == "sounds.answer_request"
+                    || (matches!(t.name(), "sounds.create" | "sounds.remix") && !principal.is_maintainer())
+                {
+                    return false;
+                }
                 if t.name() == "memory" && (principal != CallerPrincipal::FamilyVoice || !self.ctx.voice_memory.room_listening()) {
                     return false;
                 }

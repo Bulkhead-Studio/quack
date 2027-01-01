@@ -140,7 +140,7 @@ async fn sounds_create_rejects_254x660_and_accepts_1280x800() {
     let rt_bad = QuackRuntime::new(cfg_bad).unwrap();
     let res = rt_bad
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.create",
             json!({ "subject": "alien", "qualifier": "underwater", "wait": true }),
         )
@@ -162,7 +162,7 @@ async fn sounds_create_rejects_254x660_and_accepts_1280x800() {
     let _p = rt_ok.ctx.sessions.begin_presentation();
     let res_ok = rt_ok
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.create",
             json!({ "subject": "alien", "qualifier": "underwater", "wait": true }),
         )
@@ -628,7 +628,7 @@ async fn lru_eviction_and_archive_rehydration_via_sounds_play() {
     ] {
         let r = rt
             .invoke(
-                CallerPrincipal::FamilyVoice,
+                CallerPrincipal::MaintainerCli,
                 "sounds.create",
                 json!({ "subject": subj, "pinned": pinned, "wait": true }),
             )
@@ -678,7 +678,7 @@ async fn pack_install_generates_320x200_thumb_orders_pinned_first_and_pin_protec
     // 1. Install `frog` unpinned and verify 320x200 `thumb.jpg` (< 40 KB) + budget accounting.
     let c1 = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.create",
             json!({ "subject": "frog", "pinned": false, "wait": true }),
         )
@@ -726,7 +726,7 @@ async fn pack_install_generates_320x200_thumb_orders_pinned_first_and_pin_protec
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let r = rt
             .invoke(
-                CallerPrincipal::FamilyVoice,
+                CallerPrincipal::MaintainerCli,
                 "sounds.create",
                 json!({ "subject": subj, "pinned": false, "wait": true }),
             )
@@ -1075,7 +1075,7 @@ async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
     // 1. Run `sounds.create` and `character.create` to completion; both populate unified `jobs.list`.
     let sound_create = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.create",
             json!({ "subject": "duck", "qualifier": "in a cave", "wait": true }),
         )
@@ -1838,7 +1838,7 @@ async fn cloud_media_http_providers_end_to_end_sounds_create_pipeline() {
     // atomic install -> SQLite FTS5 indexing -> unified jobs.list "ready"!
     let create = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.create",
             json!({ "subject": "otter", "qualifier": "splashing", "wait": true }),
         )

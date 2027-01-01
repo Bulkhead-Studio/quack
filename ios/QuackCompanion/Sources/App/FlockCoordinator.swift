@@ -16,6 +16,7 @@ final class FlockCoordinator {
     let discovery: BonjourFlockDiscovery
     let haDiscovery: HomeAssistantDiscovery
     let apiClient: any QuackAPIClientProtocol
+    let soundRequests: SoundRequestCenter
     let isDemoMode: Bool
 
     private(set) var statesByUnitId: [String: CompanionStateResponse] = [:]
@@ -76,6 +77,7 @@ final class FlockCoordinator {
     ) {
         self.unitStore = unitStore
         self.apiClient = apiClient
+        self.soundRequests = SoundRequestCenter(api: isDemoMode ? nil : apiClient as? any SoundRequestAPI)
         self.stateCache = stateCache
         self.discovery = BonjourFlockDiscovery(apiClient: apiClient)
         self.haDiscovery = HomeAssistantDiscovery()
@@ -321,6 +323,16 @@ final class FlockCoordinator {
         return (baseURL, token)
     }
 
+    func soundRooms(in home: String) -> [SoundRoom] {
+        unitStore.units(in: home).compactMap { unit -> SoundRoom? in
+            guard let state = state(for: unit.id), state.isOwner, !authExpiredUnitIds.contains(unit.id)
+            else { return nil }
+            let access = connectionContext(for: unit)
+            return SoundRoom(id: unit.id, home: unit.homeId, name: unit.friendlyName,
+                             isOwner: state.isOwner, baseURL: access?.baseURL, token: access?.token)
+        }
+    }
+
     func state(for unitId: String) -> CompanionStateResponse? {
         statesByUnitId[unitId]
     }
@@ -489,6 +501,13 @@ final class FlockCoordinator {
                 haRefreshGenerations[effectiveUnitId, default: 0] &+= 1
             }
             authExpiredUnitIds.remove(effectiveUnitId)
+            if state.isOwner, !isDemoMode {
+                Task { [weak self] in
+                    guard let self, let room = self.soundRooms(in: effectiveUnit.homeId)
+                        .first(where: { $0.id == effectiveUnitId }) else { return }
+                    try? await self.soundRequests.resumeApproved(in: room)
+                }
+            }
 
             // Use embedded `unit.version` when available to skip an extra `/api/info` roundtrip.
             let version: String?

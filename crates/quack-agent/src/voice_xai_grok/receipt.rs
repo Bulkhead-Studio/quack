@@ -151,9 +151,9 @@ fn sound_intro_receipt(name: &str, data: &Value) -> Option<(String, String)> {
     if let Some(ref lang) = lang {
         payload["reply_lang"] = json!(lang);
     }
-    let subject = pres
-        .get("title")
-        .and_then(Value::as_str)
+    let reviewed = pres.get("reviewed_title").and_then(Value::as_str)
+        .filter(|title| lang.as_deref().is_some_and(|l| crate::voice::spoken_variant_label_for_lang(title, l)));
+    let subject = reviewed.or_else(|| pres.get("title").and_then(Value::as_str))
         .and_then(safe_sound_label)
         .or_else(|| {
             pres.get("subject")
@@ -172,7 +172,11 @@ fn sound_intro_receipt(name: &str, data: &Value) -> Option<(String, String)> {
         // ("הנה Cow.", "Вот Cow.") that Grok reads verbatim. Use the localized `lead_in` when
         // safe in `spoken`, or leave `words` empty so Grok translates naturally under `sound.rs`.
         if script_matches_lang(&subject, spoken) {
-            words = crate::voice::format_sound_lead_in(&subject, Some(spoken));
+            words = if reviewed.is_some() {
+                crate::voice::reviewed_sound_lead_in(&subject, Some(spoken))
+            } else {
+                crate::voice::format_sound_lead_in(&subject, Some(spoken))
+            };
         } else if let Some(lead_in) = data
             .get("lead_in")
             .and_then(Value::as_str)
@@ -182,7 +186,8 @@ fn sound_intro_receipt(name: &str, data: &Value) -> Option<(String, String)> {
         }
         payload["subject"] = json!(subject);
     }
-    if data.get("variant_matched").and_then(Value::as_bool) == Some(true)
+    if reviewed.is_none()
+        && data.get("variant_matched").and_then(Value::as_bool) == Some(true)
         && let Some(variant) = pres
             .get("variant_label")
             .and_then(Value::as_str)
@@ -284,6 +289,43 @@ fn drop_generated_label(timer: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hebrew_speech_uses_only_reviewed_variants_and_points_the_bird_name() {
+        let mut data = json!({"status":"playing","reply_lang":"he",
+            "presentation":{"playing":true,"presentation_id":3,"title":"ציפור",
+                            "variant_label":"Crow","subtitle":"Black feathers"}});
+        let (_, plain) = sent("sounds.play",data.clone(),false);
+        assert_eq!(plain["say"], "הנה ציפור.");
+        for (title, lang, words) in [
+            ("עורב", "he", "ככה נשמע עורב."),
+            ("ציפור שיר", "he", "ככה נשמעת ציפור שיר."),
+            ("טווס", "he", "הנה טווס."),
+            ("טוקן ענק", "he", "הנה טוּקָן ענק."),
+            ("חתול סיאמי", "he", "ככה נשמע חתול סיאמי."),
+            ("Crow", "en", "This one's a crow."),
+            ("Owl", "en", "This one's an owl."),
+            ("Siamese cat", "en", "This one's a siamese cat."),
+        ] {
+            data["reply_lang"] = json!(lang);
+            data["presentation"]["reviewed_title"] = json!(title);
+            let (_, variant) = sent("sounds.play", data.clone(), false);
+            assert_eq!(variant["say"], words);
+            assert!(super::super::sound::validate_intro_caption(words, Some(lang)).is_ok());
+            assert_eq!(
+                crate::voice::extract_sound_lead_in_response("sounds.play", &data).as_deref(),
+                Some(words)
+            );
+        }
+        data["reply_lang"] = json!("he");
+        data["presentation"]["reviewed_title"] = json!("Crow");
+        data["presentation"]["title"] = json!("טוקן");
+        let (_, toucan) = sent("sounds.play",data,false);
+        assert_eq!(toucan["subject"], "טוקן");
+        assert_eq!(toucan["say"], "הנה טוּקָן.");
+        assert!(super::super::sound::validate_intro_caption("הנה טוּקָן.", Some("he")).is_ok());
+        assert_eq!(crate::voice::format_sound_lead_in("טוקנים", Some("he")), "הנה טוקנים.");
+    }
 
     fn stored(id: &str, label: &str, paused: Option<u64>) -> Value {
         // Field for field what `LocalTimer` serializes.

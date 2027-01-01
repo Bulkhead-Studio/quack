@@ -106,7 +106,10 @@ impl Tool for AgentTurnTool {
         let mut executed_calls = Vec::new();
         let reply;
 
-        if let Some((tool_name, tool_args)) = planned {
+        if let Some((tool_name, mut tool_args)) = planned {
+            if matches!(tool_name.as_str(), "sounds.play" | "sounds.different") {
+                tool_args["lang"] = json!(lang);
+            }
             timer.mark_tool_call();
             let started_ms = timer.elapsed_ms();
             // Always run voice-routed actions under `FamilyVoice` so safety gates are truly tested!
@@ -114,7 +117,7 @@ impl Tool for AgentTurnTool {
                 .invoke(CallerPrincipal::FamilyVoice, &tool_name, tool_args.clone())
                 .await;
             timer.mark_tool_done();
-            if tool_name == "sounds.play" && res.ok {
+            if tool_name == "sounds.play" && res.ok && res.output["presentation"]["playing"] == true {
                 timer.mark_first_frame();
             }
             timer.mark_first_audio();
@@ -138,7 +141,7 @@ impl Tool for AgentTurnTool {
         } else {
             timer.mark_first_audio();
             reply = match lang.as_str() {
-                "he" => "בסדר, אני כאן אם תצטרך עזרה.".into(),
+                "he" => "בסדר, אני כאן אם צריך עזרה.".into(),
                 "ru" => "Хорошо, я здесь, если понадобится помощь.".into(),
                 _ => "Okay, I'm here if you need anything.".into(),
             };
@@ -382,8 +385,8 @@ pub(super) fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(St
     if lower.contains("duck") || lower.contains("ברווז") || lower.contains("утк") {
         if lower.contains("cave") {
             return Some((
-                "sounds.create".into(),
-                json!({ "subject": "duck", "qualifier": "in a cave", "wait": true }),
+                "sounds.play".into(),
+                json!({ "subject": "duck", "qualifier": "in a cave" }),
             ));
         }
         return Some(("sounds.play".into(), json!({ "subject": "duck" })));
@@ -514,8 +517,20 @@ pub(super) fn summarize_tool_reply(tool: &str, res: &ToolInvocationResult, lang:
             _ => "That action needs confirmation. Should I go ahead?".into(),
         };
     }
+    if let Some(question) = res.output["ask_parent"].as_str()
+        && matches!(tool, "sounds.play" | "sounds.different")
+    {
+        return question.to_owned();
+    }
+    if matches!(res.output["status"].as_str(), Some("cache_miss" | "ambiguous_miss" | "non_sound_subject" | "no_alternate")) {
+        return match lang {
+            "he" => "איזה צליל להשמיע?".into(),
+            "ru" => "Какой звук включить?".into(),
+            _ => "Which sound?".into(),
+        };
+    }
     match (tool, lang) {
-        ("sounds.play", "he") => "מנגן עכשיו את הצליל.".into(),
+        ("sounds.play", "he") => "הנה הצליל.".into(),
         ("sounds.play", "ru") => "Включаю звук.".into(),
         ("sounds.play", _) => "Playing that sound now.".into(),
         ("timer.set", "he") => "הטיימר הוגדר.".into(),

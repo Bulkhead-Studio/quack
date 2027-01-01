@@ -38,7 +38,7 @@ async fn sounds_delivery_can_stay_quiet_without_delaying_job_readiness() {
     let mut announcements = pipeline.subscribe_ready();
     for (index, subject) in ["clockwork", "rainfall"].into_iter().enumerate() {
         let result = rt.invoke(
-            CallerPrincipal::FamilyVoice, "sounds.create",
+            CallerPrincipal::MaintainerCli, "sounds.create",
             json!({ "subject": subject, "ready_preference": "when_convenient", "wait": true }),
         ).await;
         assert!(result.ok, "{:?}", result.output);
@@ -52,7 +52,7 @@ async fn sounds_delivery_can_stay_quiet_without_delaying_job_readiness() {
 
         if index != 0 {
             let retry = rt.invoke(
-                CallerPrincipal::FamilyVoice, "sounds.create",
+                CallerPrincipal::MaintainerCli, "sounds.create",
                 json!({ "subject": subject, "ready_preference": "quiet", "wait": true }),
             ).await;
             assert!(retry.ok, "{:?}", retry.output);
@@ -78,7 +78,7 @@ async fn sounds_delivery_can_stay_quiet_without_delaying_job_readiness() {
     assert_eq!(provider.calls.load(Ordering::Relaxed), 2);
 
     let result = rt.invoke(
-        CallerPrincipal::FamilyVoice, "sounds.create",
+        CallerPrincipal::MaintainerCli, "sounds.create",
         json!({ "subject": "waterfall", "wait": true }),
     ).await;
     assert!(result.ok, "{:?}", result.output);
@@ -242,7 +242,10 @@ async fn sounds_play_cache_miss_exposes_available_packs_for_llm_judgment_without
         .await;
     assert!(opt_in.ok, "{:?}", opt_in.output);
     assert_eq!(opt_in.output["status"], "cache_miss");
-    assert!(opt_in.output["create_job"].is_object());
+    assert!(opt_in.output["create_job"].is_null());
+    assert_eq!(opt_in.output["ask_parent"], "עדיין אין לי צליל כזה. לשלוח בקשה להורים?");
+    assert!(rt.ctx.jobs.list(None, None).jobs.is_empty());
+    assert!(rt.ctx.sound_requests.list().unwrap().is_empty());
 }
 
 
@@ -390,22 +393,36 @@ async fn sounds_play_resolves_rooster_qualifier_hebrew_and_different_on_single_t
     assert_eq!(diff_multi.output["status"], "playing_alternate");
     assert_ne!(diff_multi.output["presentation"]["take_id"], first_take);
 
-    // Single-take pack: sounds.different returns status="creating_different" without advancing presentation_id.
+    // A single take stays in place while the display offers to ask a parent.
     let play_jet = rt
-        .invoke(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "jet" }))
+        .invoke(CallerPrincipal::TouchUi, "sounds.play", json!({ "subject": "jet", "lang": "he" }))
         .await;
     let jet_pid = play_jet.output["presentation"]["presentation_id"].as_u64().unwrap();
     let diff_single = rt
         .invoke(CallerPrincipal::TouchUi, "sounds.different", json!({}))
         .await;
     assert!(diff_single.ok, "{:?}", diff_single.output);
-    assert_eq!(diff_single.output["status"], "creating_different");
-    assert_eq!(diff_single.output["needs_create"], true);
+    assert_eq!(diff_single.output["status"], "no_alternate");
+    assert!(diff_single.output["ask_parent"].is_string());
+    assert!(diff_single.output["presentation"].is_null());
+    assert!(rt.ctx.jobs.list(None, None).jobs.is_empty());
     assert_eq!(
-        diff_single.output["presentation"]["presentation_id"].as_u64().unwrap(),
+        rt.ctx.sounds.active().unwrap().presentation_id,
         jet_pid,
         "1-take sounds.different must not bump presentation_id to replay the same clip"
     );
+
+    rt.ctx.sound_requests.clear();
+    let screen = crate::screen_context::VisibleScreenSnapshot::capture(&rt.ctx, &rt.ctx.settings.get());
+    let control = screen.affordances.iter().find(|a| a.label == "Different").unwrap();
+    let hit = rt.invoke(CallerPrincipal::FamilyVoice, "screen.act",
+        json!({"id":control.id, "screen_gen":screen.screen_gen})).await;
+    assert!(hit.ok, "{:?}", hit.output);
+    assert_eq!(hit.output["result"]["status"], "no_alternate");
+    assert_eq!(hit.output["ask_parent"], crate::sound_requests::question("he", true));
+    assert_eq!(rt.ctx.sounds.active().unwrap().presentation_id, jet_pid);
+    assert!(rt.ctx.sound_requests.prompt(rt.ctx.sessions.current_presentation_id()).unwrap().rtl);
+    assert!(rt.ctx.sound_requests.list().unwrap().is_empty());
 }
 
 
@@ -506,11 +523,11 @@ async fn sounds_play_cycles_requested_photos_and_never_drops_a_missing_breed() {
         assert_eq!(pres["image_count"], 4);
         assert_eq!(pres["variant_label"], "Golden Retriever");
         // Keep localized pack subject intact on presentation for Grok receipts while
-        // emitting the script-safe variant lead-in for Codex/spoken handoffs.
+        // falling back to it when the matched breed has no Hebrew translation.
         assert_eq!(pres["titles"]["he"], "כלב");
         assert_eq!(pres["title"], "כלב");
         assert_eq!(crate::voice::extract_sound_lead_in_response("sounds.play", &res.output)
-            .as_deref(), Some("הנה Golden Retriever."));
+            .as_deref(), Some("הנה כלב."));
         let active = rt.ctx.sounds.active().unwrap();
         assert_eq!(active.visual_path, format!("packs/dog/photo_{}.webp", index + 1));
         assert_eq!(active.title, "כלב");
@@ -737,7 +754,7 @@ async fn sounds_remix_with_variant_subject_selects_matching_breed_photo() {
 
     let remix_res = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.remix",
             json!({ "subject": "golden retriever", "instruction": "wearing sunglasses" }),
         )
@@ -782,7 +799,7 @@ async fn sounds_remix_with_variant_subject_selects_matching_breed_photo() {
     assert_eq!(qualified_var_play.output["status"], "cache_miss");
     let qualified_var_remix = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.remix",
             json!({ "subject": "echo pup", "instruction": "wearing a hat" }),
         )
@@ -797,7 +814,7 @@ async fn sounds_remix_with_variant_subject_selects_matching_breed_photo() {
         .unwrap();
     let stale_err = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.remix",
             json!({ "subject": "poodle", "instruction": "wearing sunglasses" }),
         )
@@ -824,7 +841,7 @@ async fn sounds_remix_with_variant_subject_selects_matching_breed_photo() {
         .register_pack(SoundPackEntry::from_pack_dir(&gr_dir).unwrap());
     let dedicated_remix = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.remix",
             json!({ "subject": "golden retriever", "instruction": "wearing a party hat" }),
         )
@@ -1049,7 +1066,7 @@ async fn phase4_sounds_remix_roundtrip_and_privacy_negative_controls() {
     // Positive remix: appends remix JPEG strictly under <packs_dir>/cat/photos/, preserves [[photos]] & sha256/author losslessly, and projects into FTS5 immediately.
     let remix_res = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.remix",
             json!({ "instruction": "put a birthday hat on the cat" }),
         )
@@ -1121,7 +1138,7 @@ async fn phase4_sounds_remix_roundtrip_and_privacy_negative_controls() {
     // Negative control 1: family-unsafe remix instruction is rejected by QuackPolicyPlugin.
     let unsafe_res = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.remix",
             json!({ "instruction": "make it bloody horror gore" }),
         )
@@ -1151,7 +1168,7 @@ async fn phase4_sounds_remix_roundtrip_and_privacy_negative_controls() {
     rt.ctx.sounds.register_pack(unattr_pack);
     let unattr_res = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.remix",
             json!({ "subject": "unattributed-drop", "instruction": "add stars" }),
         )
@@ -1186,7 +1203,7 @@ async fn phase4_sounds_remix_roundtrip_and_privacy_negative_controls() {
     rt.ctx.sounds.register_pack(bad_pack);
     let leak_res = rt
         .invoke(
-            CallerPrincipal::FamilyVoice,
+            CallerPrincipal::MaintainerCli,
             "sounds.remix",
             json!({ "subject": "leak-test", "instruction": "add a rainbow" }),
         )
