@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "baseline_sha": "55ea2ae",
-  "updated_utc": "2026-12-31T22:20:00Z",
+  "updated_utc": "2027-01-01T14:32:42Z",
   "release_checks": [
     "invariants-check", "invariants-selftest", "spdx-check",
     "private-check", "brand-assets-check", "knowledge-stack",
@@ -12,9 +12,9 @@
     "stop-tflite-0db-recall", "voice-duplex-scorecard", "lab-standin", "voice-promotion", "monotonic-baseline-lock"
   ],
   "voice_reference": {
-    "git_sha": "340249bd183a",
-    "proofs_at": "340249bd183a",
-    "interruptions": { "p95_ms": [280, 280], "mean_ms": [225.92592592592592, 225.92592592592592], "missed": [0, 0], "measured_missed": [22, 23] },
+    "git_sha": "eb793b013ece",
+    "proofs_at": "eb793b013ece",
+    "interruptions": { "p95_ms": [280, 280], "mean_ms": [225.1851851851852, 225.1851851851852], "missed": [0, 0], "measured_missed": [22, 22] },
     "known_failures": {},
     "lab_standin_known_failures": {},
     "wake_pack_sha256": "1bd908eb1861d6c08af0b6b4a9432a89f887e21586d26ffb6af8341620e81e27",

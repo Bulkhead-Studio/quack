@@ -1189,7 +1189,7 @@ pub async fn run_xai_voice_spike_with_options(
                 parameters: Some(json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
+                        "action": { "type": "string", "enum": ["play", "search", "ambient", "replay", "different", "close"] },
                         "subject": { "type": "string" },
                         "lang": { "type": "string", "enum": ["en", "he", "ru"] }
                     },
