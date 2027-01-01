@@ -207,6 +207,7 @@ FAMILY_CASES = {
         "companion::tests::sound_requests::reviewed_pairs_are_never_evicted_when_the_archive_is_off",
         "companion::tests::sound_requests::reviewed_pairs_recover_after_full_cache_without_losing_the_only_good_copy",
         "companion::tests::sound_requests::legacy_wingbeat_without_translation_resolves_to_hebrew",
+        "companion::tests::sound_requests::wing_flapping_subject_localizes_even_with_a_descriptive_english_title",
         "companion::tests::sound_requests::sound_requests_owner_decides_then_publishes_only_verified_pairs_quietly",
         "voice_xai_grok::receipt::tests::hebrew_speech_uses_only_reviewed_variants_and_points_the_bird_name",
         "tools::tests::sounds_play_resolves_rooster_qualifier_hebrew_and_different_on_single_take",

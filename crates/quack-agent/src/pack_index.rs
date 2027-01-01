@@ -1983,8 +1983,8 @@ pub fn multilingual_aliases_for(subject: &str) -> (String, String, String) {
         "toucan" => ("toucan".into(), "טוקן".into(), "тукан".into()),
         "helicopter" => ("helicopter, chopper".into(), "מסוק, הליקופטר".into(), "вертолёт".into()),
         "rhino" | "rhinoceros" => ("rhino, rhinoceros".into(), "קרנף".into(), "носорог".into()),
-        "flap of wings" | "flapping wings" | "wings flapping" | "wing flaps" | "wing flap"
-        | "wingbeat" | "wingbeats" =>
+        "flap of wings" | "flapping wings" | "wings flapping" | "wing flapping"
+        | "wing flaps" | "wing flap" | "wingbeat" | "wingbeats" =>
             ("flap of wings, wing flaps, wingbeats".into(), "משק כנפיים, נפנוף כנפיים".into(), "взмах крыльев".into()),
         "owl" => ("owl".into(), "ינשוף".into(), "сова".into()),
         "frog" => ("frog".into(), "צפרדע".into(), "лягушка".into()),

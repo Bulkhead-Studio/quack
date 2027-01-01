@@ -254,6 +254,29 @@ labels = {{ en = "Stock field note" }}
 }
 
 #[test]
+fn wing_flapping_subject_localizes_even_with_a_descriptive_english_title() {
+    let dir = tempdir().unwrap();
+    let title = "Wing flapping by a bird in flight";
+    let path = stock(dir.path(), "bird-in-flight", title).join("pack.toml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let manifest = format!("subject = \"wing flapping\"\n{original}");
+    std::fs::write(&path, &manifest).unwrap();
+    let index = crate::pack_index::PackIndex::open_in_memory().unwrap();
+    let sounds = crate::state::SoundsCatalog::empty();
+    assert_eq!(index.sync_disk_packs(dir.path(), &sounds).unwrap(), 1);
+    for query in ["משק כנפיים", "נפנוף כנפיים"] {
+        let hit = index
+            .resolve_for_play_for_lang(query, None, Some("he"))
+            .unwrap()
+            .expect("find the recording by its Hebrew title or alias");
+        let entry = sounds.get_pack(&hit.canonical_id).unwrap();
+        assert_eq!(entry.title_for_lang("he"), "משק כנפיים");
+        assert_eq!(entry.title_for_lang("en"), title);
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), manifest);
+}
+
+#[test]
 fn legacy_wingbeat_without_translation_resolves_to_hebrew() {
     let dir = tempdir().unwrap();
     stock(dir.path(), "flap-of-wings", "Flap of wings");
