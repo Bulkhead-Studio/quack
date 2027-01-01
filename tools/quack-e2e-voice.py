@@ -81,6 +81,28 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 )
         return bar_bottom
 
+    def settings_bar(size, receipt=None):
+        # Settings keeps its header in place and reserves space beneath the scroll view.
+        elements = client.call("qa.ui_tree")["elements"]
+        bar = next((e for e in elements if e.get("label") == "Voice bar" and e.get("role") == "Button"), None)
+        page = next((e for e in elements if e.get("type") == "QuackSettingsPage"), None)
+        if not bar or not page:
+            raise AssertionError("Settings and its docked voice bar must both be visible")
+        x, y, width, height = bar["bounds"]
+        expected = (16, size[1] - 124, size[0] - 32, 112)
+        if any(abs(a - b) > 1 for a, b in zip(bar["bounds"], expected)):
+            raise AssertionError(f"expected Settings voice bar at {expected}, got {bar['bounds']}")
+        if abs(page["bounds"][1] + page["bounds"][3] - y) > 1:
+            raise AssertionError(f"Settings must end above the voice bar at {y}, got {page['bounds']}")
+        if any(e.get("label") == "Read thread" and e.get("role") == "Button" for e in elements):
+            raise AssertionError("docked voice bar must not expose Read thread")
+        for label, role in [("Stop", "Button")] + ([(receipt, "Text")] if receipt else []):
+            if not any(e.get("label") == label and e.get("role") == role
+                       and x <= e["center"][0] <= x + width and y <= e["center"][1] <= y + height
+                       for e in elements):
+                raise AssertionError(f"missing {label!r} inside the Settings voice bar")
+        return bar
+
     def nest_hub_topbar_sounds(portrait, orientation, size):
         client.call("app.open", app="sounds")
         library_snap = client.call(
@@ -334,7 +356,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             grab(f"09-conversation-history-on-{orientation}", annotate=False, expected_size=size)
 
             tap("Clear conversations")
-            tap("Clear")
+            tap("Clear all")
             expect_saving(True)
             if element(sample, "Text"):
                 raise AssertionError("Clear left the previous reply in history")
@@ -345,6 +367,7 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
         finally:
             if require_label(switch, "Switch").get("value") == "true":
                 tap(switch, "Switch")
+                tap("Stop & delete")
 
         expect_saving(False)
         require_label("Conversation history is off.")
@@ -383,8 +406,9 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                                            timeout_ms=3500)["snapshot"]
                     grab(f"09-voice-compact-{orientation}", annotate=False, expected_size=size)
                     require_label("Settings")
+                    settings_bar(size)
                     if bar_snap.get("voice_bar_height", 0) < 100:
-                        raise AssertionError(f"Settings must keep 112px docked Voice Top Bar, got {bar_snap}")
+                        raise AssertionError(f"Settings must keep 112px docked voice bar, got {bar_snap}")
                     if element(answer, "Text") or element(utterance, "Text"):
                         raise AssertionError("live voice surface must remain text-free during active turn")
 
@@ -392,12 +416,12 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                         tap("Voice bar")
                         after_tap = client.call("qa.snapshot")
                         if after_tap.get("voice_bar_height", 0) < 100:
-                            raise AssertionError("tapping in-app Voice Top Bar must not expand Full Voice Display")
+                            raise AssertionError("tapping in-app voice bar must not expand Full Voice Display")
                         if element(answer, "Text") or element(utterance, "Text"):
-                            raise AssertionError("tapping in-app Voice Top Bar leaked live transcript text")
+                            raise AssertionError("tapping in-app voice bar leaked live transcript text")
                         grab(f"09-voice-thread-{orientation}", annotate=False, expected_size=size)
 
-                    record_clip(f"09-voice-thread-{orientation}", f"Voice top bar · {orientation}",
+                    record_clip(f"09-voice-thread-{orientation}", f"Settings voice bar · {orientation}",
                                 probe_app_bar, fps=10, max_frames=16)
                 finally:
                     result = turn.result()
@@ -412,13 +436,13 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
             client.call("qa.voice", step="start")
             try:
                 client.call("qa.wait_for", page="quack-settings", state="listening", settled=True, timeout_ms=3000)
-                assert_topbar_bounds("Settings", "Text")
+                x, y = map(round, settings_bar(size)["center"])
                 client.call("qa.act", action="swipe", dispatch=dispatch,
-                            points=[[size[0] // 2, 18], [size[0] // 2, 66]],
+                            points=[[x, y], [x, y + 48]],
                             duration_ms=180, settle_ms=240)
                 after_down = client.call("qa.snapshot")
                 if after_down.get("voice_bar_height", 0) < 100:
-                    raise AssertionError("downward swipe on in-app Voice Top Bar must not expand Full Voice Display")
+                    raise AssertionError("downward swipe on in-app voice bar must not expand Full Voice Display")
                 tap("Stop")
                 app_visible(portrait)
                 if element("Voice bar", "Button") or element("Keep reading", "Button") or element("Stop", "Button"):
@@ -428,21 +452,23 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 if client.call("qa.snapshot")["state"] != "home":
                     client.call("qa.voice", step="finish")
 
-            # The same live turn fills Home and moves to the top of an opened app.
+            # The same live turn fills Home and docks below Settings.
             client.call("app.open", app="clock")
             client.call("qa.wait_for", page="home", settled=True, timeout_ms=3000)
             require_label("Apps", "Button")
 
             def open_app_during_voice():
                 client.call("qa.voice", step="start")
+                # The wave keeps animating during recording. Wait for the page and
+                # panels to land, then measure the actual bounds of both surfaces.
                 client.call("qa.wait_for", page="home", state="listening",
-                            voice_bar_height=0.0, settled=True, timeout_ms=3000)
+                            voice_bar_height=0.0, transitions_settled=True, timeout_ms=3000)
                 assert_fullscreen_voice(size)
                 grab(f"09-voice-home-fullscreen-{orientation}", annotate=False, expected_size=size)
                 client.call("app.open", app="settings")
                 client.call("qa.wait_for", page="quack-settings", state="listening",
-                            voice_bar_height=112.0, settled=True, timeout_ms=3000)
-                assert_topbar_bounds("Settings")
+                            voice_bar_height=112.0, transitions_settled=True, timeout_ms=3000)
+                settings_bar(size)
                 grab(f"09-voice-settings-bar-{orientation}", annotate=False, expected_size=size)
 
             try:
@@ -457,15 +483,15 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     client.call("qa.voice", step="finish")
 
             check(f"09-voice-conversation-{orientation}", True,
-                  "Home fills the screen, opening Settings moves voice to its 112px top bar, and Stop restores the app")
+                  "Home fills the screen, opening Settings moves voice to its 112px bottom bar, and Stop restores the app")
 
             # Issue #47 (UI): Docked voice bar swipe-up-to-cancel (>= 28px) returns cleanly to Idle.
             client.call("qa.voice", step="start")
             try:
                 client.call("qa.wait_for", page="quack-settings", state="listening", settled=True, timeout_ms=3000)
-                assert_topbar_bounds("Settings", "Text")
+                x, y = map(round, settings_bar(size)["center"])
                 client.call("qa.act", action="swipe", dispatch=dispatch,
-                            points=[[size[0] // 2, 58], [size[0] // 2, 16]],
+                            points=[[x, y], [x, y - 42]],
                             duration_ms=180, settle_ms=260)
                 swipe_snap = client.call("qa.wait_for", page="quack-settings", state="home",
                                          voice_bar_height=0.0, settled=True, timeout_ms=3000)["snapshot"]
@@ -494,27 +520,15 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                     pill_snap = client.call("qa.wait_for", page="quack-settings",
                                             voice_tool_pill_visible=True, settled=True,
                                             timeout_ms=4000)["snapshot"]
-                    pill_tree = client.call("qa.ui_tree")["elements"]
-                    settings_hdr = require_label("Settings", "Text")
-                    pill_el = next(
-                        (el for el in pill_tree
-                         if (el.get("type") in ("ShellVoiceBar", "QuackVoiceToolPill")
-                             or el.get("label") == "Voice bar")
-                         and el["bounds"][1] <= 104.0),
-                        None,
-                    )
+                    pill_el = settings_bar(size, pill_snap["voice_tool_text"])
                     undo_el = element("Undo", "Button")
-                    no_overlap = (
-                        pill_el is not None
-                        and pill_el["bounds"][1] + pill_el["bounds"][3] <= settings_hdr["bounds"][1] + 4.0
-                    )
                     grab(f"09-voice-tool-pill-{orientation}", annotate=False, expected_size=size)
                     check(f"09-voice-tool-pill-{orientation}",
                           pill_snap.get("voice_tool_pill_visible") is True
                           and "Brightness" in (pill_snap.get("voice_tool_text") or "")
-                          and no_overlap and undo_el is None,
+                          and undo_el is None,
                           f"pill={pill_snap.get('voice_tool_text')!r} undo={undo_el is not None} "
-                          f"pill_bounds={pill_el['bounds'] if pill_el else None} hdr_y={settings_hdr['bounds'][1]}")
+                          f"pill_bounds={pill_el['bounds']}")
                 finally:
                     tool_turn.result()
                     client.call("settings.patch", brightness=saved_brightness)
@@ -534,30 +548,20 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                                                   focus_mode="do_not_disturb",
                                                   voice_tool_pill_visible=True, settled=True,
                                                   timeout_ms=4000)["snapshot"]
-                    focus_tree = client.call("qa.ui_tree")["elements"]
-                    focus_hdr = require_label("Settings", "Text")
-                    focus_pill_el = next(
-                        (el for el in focus_tree
-                         if (el.get("type") in ("ShellVoiceBar", "QuackVoiceToolPill")
-                             or el.get("label") == "Voice bar")
-                         and el["bounds"][1] <= 104.0),
-                        None,
-                    )
-                    focus_undo_el = element("Undo", "Button")
-                    focus_no_overlap = (
-                        focus_pill_el is not None
-                        and focus_pill_el["bounds"][1] + focus_pill_el["bounds"][3] <= focus_hdr["bounds"][1] + 4.0
-                    )
-                    focus_undone_ok = False
-                    if focus_undo_el is not None:
-                        tap("Undo", "Button")
-                        focus_undone_ok = client.call(
-                            "qa.wait_for", focus_mode="off", timeout_ms=2500
-                        )["snapshot"].get("focus_mode") == "off"
+                    focus_bar = settings_bar(size, focus_pill_snap["voice_tool_text"])
+                    focus_undo_el = require_label("Undo", "Button")
+                    x, y, width, height = focus_bar["bounds"]
+                    cx, cy = focus_undo_el["center"]
+                    if not (x <= cx <= x + width and y <= cy <= y + height):
+                        raise AssertionError("Undo must stay inside the docked focus receipt")
+                    tap("Undo", "Button")
+                    focus_undone_ok = client.call(
+                        "qa.wait_for", focus_mode="off", timeout_ms=2500
+                    )["snapshot"].get("focus_mode") == "off"
                     check(f"09-voice-tool-undo-{orientation}",
                           focus_pill_snap.get("voice_tool_pill_visible") is True
                           and "Focus" in (focus_pill_snap.get("voice_tool_text") or "")
-                          and focus_no_overlap and focus_undo_el is not None and focus_undone_ok,
+                          and focus_undone_ok,
                           f"pill={focus_pill_snap.get('voice_tool_text')!r} undo={focus_undo_el is not None} undone={focus_undone_ok}")
                 finally:
                     focus_turn.result()

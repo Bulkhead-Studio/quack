@@ -22,8 +22,16 @@
     decidedVoiceRequest: null,
     pollTimer: null,
     activeTab: "home",
+    page: "home",
+    lookDraft: null,
+    timerId: null,
+    timers: [],
+    timerTick: null,
+    inviteMode: "create",
     pendingLinkCode: null,
-    addAlbumOpen: false,
+    albumId: null,
+    uploading: false,
+    uploadCover: null,
     addAlbumMode: "shared",
     expandedAlbumSlug: null,
     confirmRemoveAlbumId: null,
@@ -64,32 +72,54 @@
     hi: "Hindi",
   };
 
-  const ACCENT_PRESETS = {
-    citrus: { accent: "#64d6ef", onAccent: "#263337", dim: "rgba(100, 214, 239, 0.14)" },
-    alabaster: { accent: "#ffd859", onAccent: "#2b2410", dim: "rgba(255, 216, 89, 0.16)" },
-    lagoon: { accent: "#ff9a76", onAccent: "#29100b", dim: "rgba(255, 154, 118, 0.16)" },
-    ivory: { accent: "#efe9df", onAccent: "#0b0c0f", dim: "rgba(239, 233, 223, 0.12)" },
-    sage: { accent: "#7cc4a0", onAccent: "#0b0c0f", dim: "rgba(124, 196, 160, 0.14)" },
-    glacier: { accent: "#84b8e8", onAccent: "#0b0c0f", dim: "rgba(132, 184, 232, 0.14)" },
-    amber: { accent: "#dfb46c", onAccent: "#0b0c0f", dim: "rgba(223, 180, 108, 0.14)" },
-    terracotta: { accent: "#e0866c", onAccent: "#0b0c0f", dim: "rgba(224, 134, 108, 0.14)" },
-  };
-
   const $ = (id) => document.getElementById(id);
+  const roomName = () => state.info?.name || "Quack";
+  const pad = (n) => String(n).padStart(2, "0");
 
-  function applyAccentPreset(rawPreset) {
-    const key = String(rawPreset || "citrus").trim().toLowerCase();
-    const presetKey = Object.prototype.hasOwnProperty.call(ACCENT_PRESETS, key) ? key : "citrus";
-    const tokens = ACCENT_PRESETS[presetKey];
-    const rootStyle = document.documentElement.style;
-    rootStyle.setProperty("--accent", tokens.accent);
-    rootStyle.setProperty("--on-accent", tokens.onAccent);
-    rootStyle.setProperty("--accent-dim", tokens.dim);
-    document.querySelectorAll("[data-accent]").forEach((btn) => {
-      const active = btn.dataset.accent === presetKey;
-      btn.classList.toggle("active", active);
-      btn.setAttribute("aria-pressed", active ? "true" : "false");
+  function selectSegment(attribute, value) {
+    document.querySelectorAll("[" + attribute + "]").forEach((button) => {
+      const active = button.getAttribute(attribute) === value;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
     });
+  }
+
+  function currentLook() {
+    const settings = state.snapshot?.settings?.settings || {};
+    const face = settings.clock_face || "mint_light";
+    return { clock_face: face === "minimal" ? "mint_light" : face, accent: settings.accent || "citrus" };
+  }
+
+  function faceLabel(face) {
+    return Array.from(document.querySelectorAll("[data-clock]"))
+      .find((button) => button.dataset.clock === face)?.textContent || "Clock";
+  }
+
+  function previewLook() {
+    const { clock_face: face, accent } = { ...currentLook(), ...state.lookDraft };
+    selectSegment("data-clock", face);
+    selectSegment("data-accent", accent);
+    const preview = $("clock-preview");
+    preview.dataset.face = face;
+    // Classic presets map to the same display palettes as AccentPreset::palette_id.
+    preview.dataset.palette = ["lagoon", "sage", "glacier"].includes(accent)
+      ? "lagoon" : accent === "alabaster" ? "alabaster" : "citrus";
+    const date = new Date();
+    const hour = date.getHours(), minute = date.getMinutes();
+    $("clock-hours").textContent = pad(hour);
+    $("clock-minutes").textContent = pad(minute);
+    preview.style.setProperty("--hour", ((hour % 12) * 30 + minute / 2) + "deg");
+    preview.style.setProperty("--minute", (minute * 6) + "deg");
+    preview.setAttribute("aria-label", faceLabel(face) + " clock, " + accent + ", " + pad(hour) + ":" + pad(minute));
+  }
+
+  function showLevel(name, value) {
+    const range = $("range-" + name);
+    range.value = value;
+    $("val-" + name).textContent = range.value + "%";
+    range.setAttribute("aria-valuetext", range.value + "%");
+    const fraction = (range.value - range.min) / (range.max - range.min);
+    range.style.setProperty("--fill", (fraction * 100) + "%");
   }
 
   function showToast(msg, kind) {
@@ -101,6 +131,22 @@
     else if (kind === "ok") el.classList.add("toast-ok");
     clearTimeout(showToast._t);
     showToast._t = setTimeout(() => el.classList.add("hidden"), kind === "error" ? 4200 : 2800);
+  }
+
+  function reviewAction(title, message, confirm, destructive = false) {
+    const dialog = $("review");
+    if (dialog.open) return Promise.resolve(false);
+    $("review-title").textContent = title;
+    $("review-message").textContent = message;
+    $("review-confirm").textContent = confirm;
+    $("review-confirm").className = destructive ? "btn btn-danger" : "btn btn-primary";
+    dialog.returnValue = "";
+    dialog.showModal();
+    return new Promise((resolve) => {
+      dialog.addEventListener("close", () => {
+        resolve(state.paired && dialog.returnValue === "confirm");
+      }, { once: true });
+    });
   }
 
   function setButtonLoading(btn, loading) {
@@ -128,7 +174,7 @@
     }
   }
 
-  function handleSessionExpired(message) {
+  function handleSessionExpired() {
     const wasPaired = state.paired;
     stopPairPoll();
     clearTimeout(state.voiceMemoryTimer);
@@ -136,19 +182,18 @@
     state.voiceConsentDeadline = 0;
     state.suggestedLanguage = null;
     setPairedUi(false);
-    const banner = $("session-expired-banner");
-    const msgEl = $("session-expired-message");
-    if (banner && wasPaired) {
-      if (msgEl) {
-        msgEl.textContent = message || "Pair this phone again to reconnect to your display.";
-      }
-      banner.classList.remove("hidden");
+    if (wasPaired) {
+      $("session-expired-banner").classList.remove("hidden");
+      $("pair-intro").classList.add("hidden");
+      $("btn-pair-request").textContent = "Pair again";
+      document.querySelector("main").scrollTop = 0;
     }
   }
 
   function clearSessionExpiredBanner() {
-    const banner = $("session-expired-banner");
-    if (banner) banner.classList.add("hidden");
+    $("session-expired-banner").classList.add("hidden");
+    $("pair-intro").classList.remove("hidden");
+    $("btn-pair-request").textContent = "Request pairing code";
   }
 
   function extractErrorMessage(json, status) {
@@ -192,7 +237,7 @@
       err.status = res.status;
       err.body = json;
       if (res.status === 401 && !skipAuthReset) {
-        handleSessionExpired(err.message);
+        handleSessionExpired();
       }
       throw err;
     }
@@ -225,12 +270,12 @@
 
   function formatDuration(secs) {
     const s = Math.max(0, Math.floor(secs || 0));
-    const m = Math.floor(s / 60);
-    const r = s % 60;
-    return m + ":" + String(r).padStart(2, "0");
+    const minutes = Math.floor(s / 60);
+    return (minutes >= 60 ? Math.floor(minutes / 60) + ":" : "") + pad(minutes % 60) + ":" + pad(s % 60);
   }
 
   function setPairedUi(paired) {
+    const changed = paired !== state.paired;
     state.paired = paired;
     $("status-dot").classList.toggle("connected", paired);
     $("pairing-gate").classList.toggle("hidden", paired);
@@ -239,6 +284,31 @@
     $("btn-refresh").classList.toggle("hidden", !paired);
     if (paired) {
       clearSessionExpiredBanner();
+      $("manual-pair-code").value = "";
+      showPairError("");
+    } else {
+      clearInterval(state.timerTick);
+      hideRecoveryKeyPanel();
+      $("review").close("cancel");
+      state.albumAssetsCache.clear();
+      state.uploadTargetAlbum = null;
+      state.albumId = null;
+      state.decidedVoiceRequest = null;
+      state.confirmRemoveAlbumId = null;
+      state.timers = [];
+      state.timerId = null;
+      $("app-main").querySelectorAll('input[type="password"], input[type="file"], textarea').forEach((field) => {
+        field.value = "";
+      });
+      clearUploadCover();
+      state.snapshot = null;
+      if (state.page !== "home") switchTab("home");
+    }
+    // The previous focus may belong to a panel we just hid. Routine refreshes
+    // must leave an active form or a screen reader's position alone.
+    if (changed) {
+      const destination = paired ? $("tab-home").querySelector(".page-title") : $("btn-pair-request");
+      destination.focus({ preventScroll: true });
     }
   }
 
@@ -348,6 +418,37 @@
     }, { errorPrefix: "Language update failed" });
   }
 
+  function renderPairCode(left = "", right = "") {
+    const plates = $("pair-code-display").children;
+    plates[0].textContent = left;
+    plates[1].textContent = right;
+    // Announce one digit at a time, including leading zeroes.
+    $("pair-code-description").textContent = left
+      ? "Verification code " + [...left].join(" ") + ", " + [...right].join(" ")
+      : "";
+  }
+
+  function showPairForm() {
+    stopPairPoll();
+    renderPairCode();
+    $("pair-pending").classList.add("hidden");
+    $("pair-idle").classList.remove("hidden");
+    $("btn-pair-request").focus();
+  }
+
+  async function completePairing(result) {
+    showPairForm();
+    if (result?.token && window.QuackNative) {
+      await window.QuackNative.storeBearerToken?.(result.token);
+    }
+    state.suggestedLanguage = result?.suggested_language?.code ? result.suggested_language : null;
+    if (await loadAppState()) {
+      showToast("Paired with " + roomName(), "ok");
+    } else {
+      showPairError("Couldn’t confirm pairing. Reconnect to " + roomName() + " and try again.");
+    }
+  }
+
   async function claimQrCode(code, triggerBtn) {
     const clean = (code || "").trim();
     if (!clean) {
@@ -371,15 +472,7 @@
           client_kind: window.QuackNative ? "ios" : "web",
         }, detectDeviceLocalePayload())),
       });
-      if (res && res.token && window.QuackNative) {
-        await window.QuackNative.storeBearerToken?.(res.token);
-      }
-      state.suggestedLanguage = (res && res.suggested_language && res.suggested_language.code)
-        ? res.suggested_language
-        : null;
-      clearSessionExpiredBanner();
-      await loadAppState();
-      showToast("Paired with " + ((state.info && state.info.name) || "Quack"), "ok");
+      await completePairing(res);
     } catch (err) {
       showPairError("QR pairing failed: " + err.message);
     } finally {
@@ -401,9 +494,12 @@
           client_kind: window.QuackNative ? "ios" : "web",
         }, detectDeviceLocalePayload())),
       });
+      const code = /^(\d{3})\s?(\d{3})$/.exec(res.verification_code);
+      if (!code) throw new Error("Request a new code for " + roomName() + ".");
       $("pair-idle").classList.add("hidden");
       $("pair-pending").classList.remove("hidden");
-      $("pair-code-display").textContent = res.verification_code;
+      renderPairCode(code[1], code[2]);
+      $("pair-pending").querySelector("h2").focus();
       startPairPoll(res.request_id, res.poll_token, res.expires_at);
     } catch (err) {
       showPairError(err.message);
@@ -421,10 +517,15 @@
 
   function startPairPoll(id, pollToken, expiresAt) {
     stopPairPoll();
+    const progress = $("pair-progress");
+    progress.max = Math.max(1, expiresAt - Math.floor(Date.now() / 1000));
+    let fetching = false;
     const tick = async () => {
-      const now = Math.floor(Date.now() / 1000);
-      const rem = Math.max(0, expiresAt - now);
-      $("pair-countdown").textContent = "Tap Allow on the display (" + rem + "s)";
+      const rem = Math.max(0, expiresAt - Math.floor(Date.now() / 1000));
+      $("pair-countdown").textContent = formatDuration(rem);
+      progress.value = rem;
+      if (fetching) return;
+      fetching = true;
       try {
         const headers = {};
         if (window.QuackNative) {
@@ -434,46 +535,46 @@
           "/api/pair/status?id=" + encodeURIComponent(id) + "&poll=" + encodeURIComponent(pollToken),
           { method: "GET", headers, _skipAuthReset: true }
         );
+        if (state.pollTimer !== poll) return;
         if (res.status === "approved") {
-          stopPairPoll();
-          if (res.token && window.QuackNative) {
-            await window.QuackNative.storeBearerToken?.(res.token);
-          }
-          state.suggestedLanguage = (res && res.suggested_language && res.suggested_language.code)
-            ? res.suggested_language
-            : null;
-          $("pair-pending").classList.add("hidden");
-          $("pair-idle").classList.remove("hidden");
-          clearSessionExpiredBanner();
-          await loadAppState();
-          showToast("Paired with " + ((state.info && state.info.name) || "Quack"), "ok");
+          await completePairing(res);
+        } else if (!rem) {
+          showPairForm();
+          showPairError("Code expired. Request a new code for " + roomName() + ".");
         }
       } catch (err) {
-        if (err.status === 403 || err.status === 410 || err.status === 401) {
-          stopPairPoll();
-          $("pair-pending").classList.add("hidden");
-          $("pair-idle").classList.remove("hidden");
-          showPairError(err.status === 403 ? "Pairing denied on display." : "Pairing request expired.");
+        if (state.pollTimer !== poll) return;
+        if (!rem || [401, 403, 410].includes(err.status)) {
+          showPairForm();
+          showPairError(err.status === 403 ? "Pairing declined on " + roomName() + "."
+            : "Code expired. Request a new code for " + roomName() + ".");
         }
+      } finally {
+        fetching = false;
       }
     };
+    const poll = setInterval(tick, 1000);
+    state.pollTimer = poll;
     tick();
-    state.pollTimer = setInterval(tick, 1500);
   }
 
   function isOwnerDevice() {
-    const role = (state.snapshot && state.snapshot.current_device && state.snapshot.current_device.role)
-      || (state.info && state.info.role)
-      || "owner";
-    return role === "owner";
+    return state.snapshot?.current_device?.role === "owner";
   }
 
   function renderState(data) {
+    const previous = state.snapshot?.current_device;
+    if (previous && (previous.id !== data.current_device?.id || previous.role !== data.current_device?.role)) {
+      $("review").close("cancel");
+      if (state.voiceEraseAction) showVoiceMemoryConfirmation(null);
+    }
     state.snapshot = data;
     const owner = isOwnerDevice();
-    for (const id of ["ai-local-server-card", "ai-voice-card", "ai-system2-card", "auth-providers-card", "youtube-policy-card", "logs-card", "backup-card", "link-invite-section", "form-link-join", "link-shared-albums-section", "btn-voice-memory-erase"]) {
-      const el = $(id);
-      if (el) el.classList.toggle("hidden", !owner);
+    document.querySelectorAll("[data-owner]:not(.tab-panel)").forEach((el) => {
+      el.classList.toggle("hidden", !owner);
+    });
+    if (!owner && $("tab-" + state.page).hasAttribute("data-owner")) {
+      switchTab("settings");
     }
     const roleBadge = $("paired-role-badge");
     if (roleBadge) {
@@ -482,66 +583,139 @@
     }
     const settings = (data.settings && data.settings.settings) || {};
     const focus = (data.focus && data.focus.mode) || settings.focus_mode || "off";
-    $("focus-badge").textContent = focus.replace(/_/g, " ");
-    document.querySelectorAll("[data-focus]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.focus === focus);
-    });
-
-    $("weather-city-current").textContent = settings.weather_location_name || "Automatic";
-    const vol = settings.volume ?? 50;
-    const bright = settings.brightness ?? 75;
-    $("range-volume").value = vol;
-    $("val-volume").textContent = vol + "%";
-    $("range-brightness").value = bright;
-    $("val-brightness").textContent = bright + "%";
+    selectSegment("data-focus", focus);
+    $("weather-current").textContent = $("weather-city-current").textContent = settings.weather_location_name || "Automatic";
+    showLevel("volume", settings.volume ?? 50);
+    showLevel("brightness", settings.brightness ?? 75);
     $("btn-mute").textContent = settings.muted ? "Unmute" : "Mute";
-
-    const rawClock = settings.clock_face || "mint_light";
-    const clockFace = rawClock === "mint_light" ? "minimal" : rawClock;
-    document.querySelectorAll("[data-clock]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.clock === clockFace);
-    });
-    applyAccentPreset(settings.accent || "citrus");
+    $("clock-current").textContent = faceLabel(currentLook().clock_face);
+    if (state.page === "appearance") previewLook();
 
     renderTimers((data.timers && data.timers.timers) || []);
     renderPhotosTab(data.screensaver || {});
+    renderPlayingSound(data.active_sound);
     renderFamily(data.family || {}, (data.screensaver && data.screensaver.albums) || []);
     renderAuthProviders((data.auth && data.auth.providers) || [], settings, data.ai_config || null);
     renderMusicWake(data.music || {}, data.wake || {}, settings.revision);
     renderPairedDevices(data.paired_devices || [], data.current_device || null);
     renderVoiceMemory(data.voice_memory);
     renderLocaleSuggestionChip(settings.locale || null);
+    renderSettingsIndex(data, settings);
+  }
+
+  function credentialRooms() {
+    const peers = state.snapshot?.home_assistant?.flock_peers || [];
+    return [roomName(), ...peers.filter((peer) => peer.secure && peer.name).map((peer) => peer.name)].join(", ");
+  }
+
+  function serviceName(id) {
+    const names = {
+      apple_music: "Apple Music", apple: "Apple Music", youtube_music: "YouTube Music",
+      airplay: "AirPlay", spotify: "Spotify", openai_codex: "ChatGPT", xai_grok: "Grok",
+      xai: "Grok Imagine", gemini: "Gemini", auto: "Auto", local_realtime: "Local voice",
+      local_modular: "Local modular", openai: "OpenAI", local_server: "Local server",
+    };
+    return names[id] || (id ? id.replace(/_/g, " ") : "None");
+  }
+
+  function renderSettingsIndex(data, settings) {
+    const family = data.family || {};
+    const config = data.ai_config || {};
+    $("voice-summary").textContent = settings.home_overrides?.includes("voice_provider") ? "Room only" : "Follows Home";
+    $("voice-mode-summary").textContent = serviceName(settings.voice_provider || "auto");
+    $("image-summary").textContent = serviceName(settings.image_provider || "auto");
+    $("creative-summary").textContent = serviceName(config.system2?.preset || "auto");
+    $("server-summary").textContent = config.local_server?.base_url ? "Saved" : "Set up";
+    $("key-destinations").textContent = "Keys on " + credentialRooms();
+    $("music-current").textContent = serviceName(data.music?.default_provider);
+    $("event-summary").textContent = family.upcoming?.length || "";
+    $("peer-summary").textContent = family.peers?.length || "Add";
+    $("device-summary").textContent = data.paired_devices?.length || "";
+    updateFamilyForm();
+    updateNoteForm();
+  }
+
+  function secondsLeft(timer) {
+    if (timer.paused_remaining_secs != null) return timer.paused_remaining_secs;
+    return Math.max(0, Math.ceil((timer.deadline - Date.now()) / 1000));
+  }
+
+  function timerTitle(timer) {
+    return timer.label || "Timer";
+  }
+
+  function timerSummary(timer) {
+    return timerTitle(timer) + " · " + formatDuration(secondsLeft(timer))
+      + (timer.paused_remaining_secs != null ? " · Paused" : "");
+  }
+
+  function updateTimerValues() {
+    const [first, next] = state.timers;
+    if (!first) return;
+    $("timer-value").textContent = formatDuration(secondsLeft(first));
+    $("timer-next").textContent = next ? timerSummary(next) :
+      (first.paused_remaining_secs != null ? "Paused" : "Running");
+    $("timer-progress").value = secondsLeft(first);
+    for (const timer of state.timers) {
+      if (timer.id === state.timerId) {
+        $("detail-progress").value = secondsLeft(timer);
+        $("detail-time").textContent = formatDuration(secondsLeft(timer));
+      } else {
+        timer.link.textContent = timerSummary(timer);
+      }
+    }
   }
 
   function renderTimers(timers) {
+    clearInterval(state.timerTick);
+    // LocalTimer serializes a deadline for running timers and a frozen count for paused ones.
+    state.timers = timers.map((timer) => ({
+      ...timer,
+      deadline: timer.deadline || Date.parse(timer.fires_at) || Date.now() + 1000 * (timer.remaining_secs ?? timer.duration_secs),
+    })).sort((a, b) => Number(a.paused_remaining_secs != null) - Number(b.paused_remaining_secs != null)
+      || secondsLeft(a) - secondsLeft(b));
+    const [first] = state.timers;
+    $("timer-label").textContent = first ? timerTitle(first) : "Timers";
+    $("timer-progress").classList.toggle("hidden", !first);
+    $("timer-link").textContent = first ? "All timers" : "New timer";
     const root = $("timers-list");
     root.replaceChildren();
-    if (!timers.length) {
-      const p = document.createElement("p");
-      p.className = "muted small m-0";
-      p.textContent = "No active timers.";
-      root.appendChild(p);
+    if (!first) {
+      state.timerId = null;
+      $("timer-value").textContent = "";
+      $("timer-next").textContent = root.textContent = "No active timers";
       return;
     }
-    timers.forEach((t) => {
-      const row = document.createElement("div");
-      row.className = "list-item";
-      const info = document.createElement("div");
-      const title = document.createElement("div");
-      title.textContent = (t.label || "Timer") + " · " + formatDuration(t.remaining_secs ?? t.duration_secs);
-      info.appendChild(title);
-      const btn = document.createElement("button");
-      btn.className = "btn btn-danger btn-sm";
-      btn.type = "button";
-      btn.textContent = "Cancel";
-      btn.addEventListener("click", () => runAction(btn, async () => {
-        await invokeTool("timer.cancel", { id: t.id });
-        await loadAppState();
-        showToast("Timer canceled");
-      }, { errorPrefix: "Cancel timer failed" }));
-      row.append(info, btn);
-      root.appendChild(row);
-    });
+    $("timer-progress").max = Math.max(1, first.duration_secs);
+    const current = state.timers.find((t) => t.id === state.timerId) || first;
+    state.timerId = current.id;
+    const card = $("timer-detail").content.cloneNode(true);
+    card.querySelector("strong").textContent = timerTitle(current);
+    card.querySelector(".pill").textContent = current.paused_remaining_secs != null ? "Paused" : "Running";
+    card.querySelector("progress").max = Math.max(1, current.duration_secs);
+    const cancel = card.querySelector("button");
+    cancel.textContent = "Cancel " + timerTitle(current);
+    cancel.addEventListener("click", () => runAction(cancel, async () => {
+      await invokeTool("timer.cancel", { id: current.id });
+      await loadAppState();
+      showToast(timerTitle(current) + " canceled");
+    }, { errorPrefix: "Cancel timer failed" }));
+    root.appendChild(card);
+    for (const timer of state.timers) {
+      if (timer === current) continue;
+      const link = document.createElement("button");
+      link.className = "card link-row";
+      link.type = "button";
+      link.addEventListener("click", () => {
+        state.timerId = timer.id;
+        renderTimers(state.timers);
+        $("detail-time").focus();
+      });
+      root.appendChild(link);
+      timer.link = link;
+    }
+    updateTimerValues();
+    state.timerTick = setInterval(updateTimerValues, 1000);
   }
 
   // ---- Unified Photos & Albums ----------------------------------------------------------------
@@ -571,29 +745,49 @@
     return selectedAlbums.includes(albumId);
   }
 
-  function setAddAlbumOpen(open, mode) {
-    state.addAlbumOpen = Boolean(open);
-    if (mode) state.addAlbumMode = mode;
-    const drawer = $("add-album-drawer");
-    const toggle = $("btn-toggle-add-album");
-    if (drawer) drawer.classList.toggle("hidden", !state.addAlbumOpen);
-    if (toggle) {
-      toggle.setAttribute("aria-expanded", state.addAlbumOpen ? "true" : "false");
-      toggle.textContent = state.addAlbumOpen ? "Close" : "+ Add Album";
+  function artwork(title, detail, src, icon = "photo", focal = null) {
+    const art = $("artwork").content.cloneNode(true);
+    art.querySelector("strong").textContent = title;
+    art.querySelector(".artwork-detail").textContent = detail;
+    art.querySelector("use").setAttribute("href", "#i-" + icon);
+    if (src) {
+      const img = art.querySelector("img");
+      if (focal) img.style.objectPosition = (100 * focal[0]) + "% " + (100 * focal[1]) + "%";
+      img.onload = () => { img.classList.add("ready"); };
+      img.src = src;
     }
+    return art;
+  }
+
+  function openAddAlbum(mode = "shared") {
+    if (!state.uploading) {
+      clearUploadCover();
+      state.addAlbumMode = mode;
+      setAddAlbumStatus("");
+    }
+    if (state.page !== "add") switchTab("add");
     renderAddAlbumMode();
+  }
+
+  function clearUploadCover() {
+    if (state.uploadCover) URL.revokeObjectURL(state.uploadCover);
+    state.uploadCover = null;
+    $("upload-cover").replaceChildren();
+    $("upload-progress-wrap").classList.add("hidden");
+    $("upload-picker").classList.remove("hidden");
   }
 
   function renderAddAlbumMode() {
     const isShared = state.addAlbumMode === "shared";
+    $("tab-add").querySelector("h2").textContent = isShared ? "Add a shared album" : "Upload photos";
     const sharedForm = $("form-add-album");
     const phonePane = $("pane-phone-upload");
     if (sharedForm) sharedForm.classList.toggle("hidden", !isShared);
     if (phonePane) phonePane.classList.toggle("hidden", isShared);
     document.querySelectorAll("[data-album-mode]").forEach((btn) => {
-      const active = btn.dataset.albumMode === state.addAlbumMode;
-      btn.classList.toggle("active", active);
-      btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.disabled = state.uploading;
+      btn.setAttribute("aria-pressed", String(btn.dataset.albumMode === state.addAlbumMode));
+      btn.classList.toggle("active", btn.dataset.albumMode === state.addAlbumMode);
     });
   }
 
@@ -634,7 +828,7 @@
     await Promise.all(phoneSlugs.map(async (slug) => {
       const prev = state.albumAssetsCache.get(slug);
       const next = await refreshPhoneAlbumAssets(slug);
-      if (!prev || prev.length !== next.length) {
+      if (!prev || prev.length !== next.length || prev[0]?.filename !== next[0]?.filename) {
         updated = true;
       }
     }));
@@ -649,12 +843,10 @@
   function renderPhotosTab(screensaver) {
     const albums = Array.isArray(screensaver.albums) ? screensaver.albums : [];
     const selectedAlbums = Array.isArray(screensaver.selected_albums) ? screensaver.selected_albums : [];
-    const totalPhotos = Number(screensaver.photo_count || 0);
-    const summaryEl = $("photos-summary-line");
-    if (summaryEl) {
-      const activeTag = screensaver.active ? " · Showing now" : "";
-      summaryEl.textContent = totalPhotos + (totalPhotos === 1 ? " photo ready" : " photos ready") + activeTag;
-    }
+    $("frame-controls").classList.toggle("hidden", !albums.length);
+    $("btn-screensaver-start").disabled = !screensaver.photo_count;
+    $("btn-screensaver-next").disabled = !screensaver.active;
+    $("btn-screensaver-stop").disabled = !screensaver.active;
     const syncAllBtn = $("btn-sync-albums");
     if (syncAllBtn) {
       const hasSyncable = albums.some((a) => albumSourceMeta(a).isSyncable);
@@ -692,11 +884,25 @@
     }
   }
 
+  function albumArtwork(album, detail) {
+    const slug = albumSourceMeta(album).slug;
+    const cover = state.albumAssetsCache.get(slug)?.[0];
+    const src = cover?.filename && "/api/photos/thumb?album=" + encodeURIComponent(slug)
+      + "&file=" + encodeURIComponent(cover.filename);
+    const focal = cover && [cover.focal_x ?? .5, cover.focal_y ?? .5];
+    return artwork(album.label || album.id, detail, src, "photo", focal);
+  }
+
   function renderAlbums(albums, selectedAlbums) {
     const root = $("albums-list");
-    if (!root) return;
+    const details = $("album-details");
+    const frame = $("frame-cover");
     root.replaceChildren();
-
+    details.replaceChildren();
+    frame.replaceChildren();
+    if (state.page === "album" && !albums.some((album) => album.id === state.albumId)) {
+      switchTab("photos");
+    }
     if (!albums.length) {
       const empty = document.createElement("div");
       empty.className = "empty-albums";
@@ -705,19 +911,39 @@
       const btn = document.createElement("button");
       btn.className = "btn btn-primary";
       btn.type = "button";
-      btn.textContent = "+ Add Your First Album";
-      btn.addEventListener("click", () => setAddAlbumOpen(true, "shared"));
+      btn.textContent = "Add your first album";
+      btn.addEventListener("click", () => openAddAlbum());
       empty.append(p, btn);
       root.appendChild(empty);
       return;
     }
 
+    const saver = state.snapshot?.screensaver || {};
+    const activeId = saver.active && saver.current_slide?.primary?.album_id;
+    const featured = albums.find((a) => a.id === activeId)
+      || albums.find((a) => isAlbumSelected(a.id, selectedAlbums)) || albums[0];
+    const count = Number(featured.photo_count ?? 0);
+    const status = saver.active ? (saver.paused ? " · Paused" : " · Frame on") : "";
+    frame.appendChild(albumArtwork(featured, roomName() + " · " + count + (count === 1 ? " photo" : " photos") + status));
+
     albums.forEach((a) => {
       const meta = albumSourceMeta(a);
       const enabled = isAlbumSelected(a.id, selectedAlbums);
 
+      const tile = document.createElement("button");
+      tile.type = "button";
+      tile.appendChild(albumArtwork(a, a.last_error ? "Sync issue" : enabled ? "" : "Paused"));
+      tile.addEventListener("click", () => {
+        state.albumId = a.id;
+        state.confirmRemoveAlbumId = null;
+        state.expandedAlbumSlug = null;
+        switchTab("album");
+      });
+      root.appendChild(tile);
+      if (state.albumId !== a.id) return;
+      $("tab-album").querySelector("h2").textContent = a.label || a.id;
       const card = document.createElement("div");
-      card.className = "album-card" + (enabled ? "" : " is-disabled");
+      card.className = "album-card";
 
       // Header row: name + badge + count + enable toggle
       const head = document.createElement("div");
@@ -730,7 +956,7 @@
       titleRow.className = "album-title-row";
       const title = document.createElement("span");
       title.className = "album-title";
-      title.textContent = a.label || a.id;
+      title.textContent = "Show on " + roomName();
       const badge = document.createElement("span");
       badge.className = "pill " + meta.pillClass;
       badge.textContent = meta.label;
@@ -744,18 +970,17 @@
       titleBlock.append(titleRow, countLine);
 
       const toggleLabel = document.createElement("label");
-      toggleLabel.className = "toggle-switch";
+      toggleLabel.className = "check-row";
       toggleLabel.title = enabled ? "Pause album in rotation" : "Enable album in rotation";
       const toggleInput = document.createElement("input");
       toggleInput.type = "checkbox";
+      toggleInput.setAttribute("role", "switch");
       toggleInput.checked = enabled;
       toggleInput.setAttribute("aria-label", "Enable " + (a.label || a.id));
       toggleInput.addEventListener("change", () => {
         toggleAlbumSelection(a.id, toggleInput.checked, albums, selectedAlbums, toggleInput);
       });
-      const toggleTrack = document.createElement("span");
-      toggleTrack.className = "toggle-track";
-      toggleLabel.append(toggleInput, toggleTrack);
+      toggleLabel.append(toggleInput);
 
       head.append(titleBlock, toggleLabel);
       card.appendChild(head);
@@ -800,7 +1025,7 @@
         const syncBtn = document.createElement("button");
         syncBtn.className = "btn btn-secondary btn-sm";
         syncBtn.type = "button";
-        syncBtn.textContent = "Sync Now";
+        syncBtn.textContent = "Sync now";
         syncBtn.addEventListener("click", () => runAction(syncBtn, async () => {
           const res = await invokeTool("screensaver.sync_now", { album_id: a.id });
           await loadAppState();
@@ -819,7 +1044,8 @@
         const addMoreBtn = document.createElement("button");
         addMoreBtn.className = "btn btn-secondary btn-sm";
         addMoreBtn.type = "button";
-        addMoreBtn.textContent = "Add More Photos";
+        addMoreBtn.textContent = "Add photos";
+        addMoreBtn.disabled = state.uploading;
         addMoreBtn.addEventListener("click", () => {
           state.uploadTargetAlbum = { slug: meta.slug, label: a.label || meta.slug };
           $("album-add-more-input").click();
@@ -860,7 +1086,7 @@
         const confirmRow = document.createElement("div");
         confirmRow.className = "album-confirm-row";
         const msg = document.createElement("span");
-        msg.textContent = "Remove \"" + (a.label || a.id) + "\"?";
+        msg.textContent = "Remove " + (a.label || a.id) + " from " + roomName() + "?";
         const btnGroup = document.createElement("div");
         btnGroup.className = "row gap-xs";
 
@@ -876,7 +1102,7 @@
         const okBtn = document.createElement("button");
         okBtn.className = "btn btn-danger btn-sm";
         okBtn.type = "button";
-        okBtn.textContent = "Confirm Remove";
+        okBtn.textContent = "Remove album";
         okBtn.addEventListener("click", () => runAction(okBtn, async () => {
           await invokeTool("screensaver.remove_album", { album_id: a.id });
           if (meta.slug) {
@@ -933,6 +1159,8 @@
             del.type = "button";
             del.textContent = "Remove";
             del.addEventListener("click", () => runAction(del, async () => {
+              if (!await reviewAction("Remove photo?", "This removes the photo from " + (a.label || a.id)
+                + " on " + roomName() + ".", "Remove", true)) return;
               await apiFetch(
                 "/api/photos/upload?album=" + encodeURIComponent(meta.slug) + "&asset_id=" + encodeURIComponent(item.asset_id),
                 { method: "DELETE" }
@@ -949,7 +1177,7 @@
         card.appendChild(drawer);
       }
 
-      root.appendChild(card);
+      details.appendChild(card);
     });
   }
 
@@ -1036,11 +1264,8 @@
   async function preparePhotoForUpload(file) {
     const mime = String(file.type || "").toLowerCase();
     const isHeic = /heic|heif/i.test(mime) || /\.(heic|heif)$/i.test(file.name || "");
-    const isStandardSmall = /^image\/(jpeg|png|webp)$/i.test(mime) && file.size > 0 && file.size <= 2 * 1024 * 1024;
-    if (!isHeic && isStandardSmall) {
-      return { body: await file.arrayBuffer(), contentType: mime };
-    }
-
+    // All files, including small JPEGs, go through canvas so the original EXIF
+    // block cannot cross the network. Never fall back to uploading the source.
     try {
       const src = await decodeImageForCanvas(file);
       try {
@@ -1067,14 +1292,12 @@
         if (blob.size > MAX_UPLOAD_BYTES) {
           blob = await toJpegBlob(0.72);
         }
+        if (blob.size > MAX_UPLOAD_BYTES) throw new Error("Photo exceeds 10 MB after resizing");
         return { body: await blob.arrayBuffer(), contentType: "image/jpeg" };
       } finally {
         src.close();
       }
     } catch (err) {
-      if (!isHeic && /^image\/(jpeg|png|webp)$/i.test(mime) && file.size <= MAX_UPLOAD_BYTES) {
-        return { body: await file.arrayBuffer(), contentType: mime };
-      }
       if (isHeic) {
         throw new Error("Could not convert HEIC photo in this browser");
       }
@@ -1085,20 +1308,39 @@
     }
   }
 
-  async function uploadPhotoFilesToAlbum(files, target, progressUi) {
-    if (!files || !files.length) return;
-    const label = String((target && target.label) || "").trim() || "Family Favorites";
-    const slug = (target && target.slug) ? target.slug : deriveAlbumSlug(label);
-    const wrap = progressUi.wrap;
-    const bar = progressUi.bar;
-    const text = progressUi.text;
-
-    if (wrap) wrap.classList.remove("hidden");
-    if (bar) bar.style.width = "4%";
-    if (text) {
-      text.className = "small m-0 muted";
-      text.textContent = "Checking synced photos…";
+  async function reviewUpload(files, target) {
+    if (!files.length || state.uploading) return;
+    const count = files.length === 1 ? "1 photo" : files.length + " photos";
+    const confirmed = await reviewAction("Send " + count + " to " + roomName() + "?",
+      "Album · " + target.label + "\nLocation metadata will be removed before upload.", "Send photos");
+    if (!confirmed) return;
+    openAddAlbum("phone");
+    state.uploading = true;
+    state.uploadCover = URL.createObjectURL(files[0]);
+    $("upload-cover").replaceChildren(artwork(target.label, "Sending to " + roomName(), state.uploadCover));
+    $("upload-picker").classList.add("hidden");
+    $("upload-progress-wrap").classList.remove("hidden");
+    $("btn-toggle-add-album").textContent = "View upload";
+    renderAddAlbumMode();
+    try {
+      await uploadPhotoFilesToAlbum(files, target);
+    } finally {
+      state.uploading = false;
+      $("btn-toggle-add-album").textContent = "Add album";
+      $("upload-cover").replaceChildren(artwork(target.label, roomName(), state.uploadCover));
+      renderAddAlbumMode();
+      if (state.page !== "add") clearUploadCover();
     }
+  }
+
+  async function uploadPhotoFilesToAlbum(files, target) {
+    const label = target.label;
+    const slug = target.slug || deriveAlbumSlug(label);
+    const bar = $("upload-progress-bar");
+    const text = $("upload-progress");
+    bar.value = 0;
+    text.className = "m-0";
+    text.textContent = "Checking synced photos…";
 
     let existingIds = new Set();
     try {
@@ -1116,12 +1358,9 @@
 
     for (let i = 0; i < total; i++) {
       const file = files[i];
-      const pct = Math.max(8, Math.round(((i + 0.5) / total) * 100));
-      if (bar) bar.style.width = pct + "%";
-      if (text) {
-        text.className = "small m-0 muted";
-        text.textContent = "Uploading " + (i + 1) + " of " + total + "…";
-      }
+      if (!state.paired) return;
+      bar.value = 100 * i / total;
+      text.textContent = "Uploading " + (i + 1) + " of " + total + " photos";
 
       const rawAssetId = (file.name + "-" + file.size + "-" + file.lastModified)
         .replace(/[^A-Za-z0-9._-]/g, "_")
@@ -1152,28 +1391,20 @@
         uploaded++;
       } catch (err) {
         if (err.status === 401) {
-          if (wrap) wrap.classList.add("hidden");
           return;
         }
         failures.push((file.name || ("Photo " + (i + 1))) + ": " + err.message);
       }
     }
 
-    if (bar) bar.style.width = "100%";
+    bar.value = 100;
     const summaryParts = [];
     if (uploaded > 0) summaryParts.push("Uploaded " + uploaded + " of " + total);
     if (skipped > 0) summaryParts.push(skipped + " already synced");
     if (failures.length > 0) summaryParts.push(failures.length + " failed");
 
-    if (text) {
-      if (failures.length > 0) {
-        text.className = "small m-0 error-text";
-        text.textContent = summaryParts.join(" · ") + " (" + failures[0] + ")";
-      } else {
-        text.className = "small m-0 success-text";
-        text.textContent = summaryParts.join(" · ") || "No new photos uploaded.";
-      }
-    }
+    text.className = failures.length ? "m-0 error-text" : "m-0 success-text";
+    text.textContent = summaryParts.join(" · ") + (failures.length ? " (" + failures[0] + ")" : "");
 
     await refreshPhoneAlbumAssets(slug);
     await loadAppState();
@@ -1188,36 +1419,49 @@
 
   // ---- Sounds ---------------------------------------------------------------------------------
 
+  function renderPlayingSound(sound) {
+    $("sound-playing").classList.toggle("hidden", !sound);
+    $("sound-title").textContent = sound?.title || sound?.subject || "Sound";
+    document.querySelectorAll("[data-sound]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.sound === sound?.pack_id));
+    });
+  }
+
   async function searchSounds(triggerBtn) {
     return runAction(triggerBtn, async () => {
       const query = $("sounds-query").value.trim();
       const res = await invokeTool("sounds.search", { query: query || "*", limit: 12 });
+      if (query !== $("sounds-query").value.trim()) return;
       const root = $("sounds-list");
       root.replaceChildren();
-      const hits = (res && (res.matches || res.hits || res.packs || res.results)) || [];
+      const hits = res?.matches || res?.hits || res?.packs || res?.results || [];
       if (!hits.length) {
         const p = document.createElement("p");
-        p.className = "muted small m-0";
-        p.textContent = "No matching sounds.";
+        p.className = "muted";
+        p.textContent = "No matching sounds. Try another name.";
         root.appendChild(p);
         return;
       }
-      hits.forEach((h) => {
-        const row = document.createElement("div");
-        row.className = "list-item";
-        const left = document.createElement("div");
-        left.textContent = h.title || h.subject || h.canonical_id;
+      for (const hit of hits) {
+        const title = hit.title || hit.subject || hit.canonical_id;
         const play = document.createElement("button");
-        play.className = "btn btn-secondary btn-sm";
         play.type = "button";
-        play.textContent = "Play";
+        play.dataset.sound = hit.canonical_id;
+        play.setAttribute("aria-label", "Play " + title);
+        const src = hit.local_cached && "/api/sounds/thumb?id=" + encodeURIComponent(hit.canonical_id);
+        play.appendChild(artwork(title, "", src, "wave"));
         play.addEventListener("click", () => runAction(play, async () => {
-          await invokeTool("sounds.play", { subject: h.subject || h.canonical_id });
-          showToast("Playing " + (h.title || h.subject || h.canonical_id), "ok");
+          const result = await invokeTool("sounds.play", { subject: hit.subject || hit.canonical_id });
+          if (result?.status !== "playing") {
+            showToast("Sound unavailable on " + roomName(), "error");
+            return;
+          }
+          state.snapshot.active_sound = result.presentation;
+          renderPlayingSound(result.presentation);
         }, { errorPrefix: "Play failed" }));
-        row.append(left, play);
-        root.appendChild(row);
-      });
+        root.appendChild(play);
+      }
+      renderPlayingSound(state.snapshot?.active_sound);
     }, { errorPrefix: "Sound search failed" });
   }
 
@@ -1249,9 +1493,13 @@
     }
     const panel = $("codex-device-panel");
     if (panel) panel.classList.add("hidden");
+    codexDeviceCode = "";
+    $("codex-device-code").textContent = "";
   }
 
   async function startProviderDeviceSignIn(opts) {
+    if (state.page !== "accounts") switchTab("accounts");
+    if (!await reviewAction("Sign in with " + opts.label + "?", "Account access on " + credentialRooms() + ".", "Continue")) return;
     stopCodexDevicePolling();
     const myGen = codexPollGen;
     const startCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -1283,6 +1531,7 @@
       }
       $("codex-device-status").textContent = "Waiting for " + opts.label + " sign-in…";
       panel.classList.remove("hidden");
+      panel.scrollIntoView({ block: "center" });
     }
     let intervalMs = Math.max(3, Number(res.interval_secs) || 5) * 1000;
     const pollOnce = async () => {
@@ -1406,6 +1655,7 @@
 
   function applyDiscoveredProbeToControls(probe) {
     lastAiProbeResult = probe;
+    $("server-choices").open = true;
     const pill = $("ai-local-probe-pill");
     const details = $("ai-local-probe-details");
     const chips = $("ai-local-cap-chips");
@@ -1560,8 +1810,10 @@
         });
       };
       const focusProviderCard = (providerId) => {
+        switchTab("accounts");
         const card = document.querySelector('#auth-providers-list [data-provider-id="' + providerId + '"]');
         if (card) {
+          card.open = true;
           if (typeof card.scrollIntoView === "function") {
             card.scrollIntoView({ behavior: "smooth", block: "center" });
           }
@@ -1598,7 +1850,7 @@
       } else if (mode === "local_realtime" && !localRtReady) {
         warnMsg = localConfigured
           ? "Local Realtime voice is not enabled yet. Activate it below to route voice to your local server."
-          : "No Local AI Server URL is configured on this display. Set it in Local AI Server above.";
+          : "No Local AI Server URL is configured on this display. Open Local server to add one.";
         if (localConfigured) {
           actions.push({
             label: "Activate Local Realtime",
@@ -1610,6 +1862,7 @@
             label: "Configure Local Server",
             cls: "btn btn-primary btn-sm",
             onClick: () => {
+              switchTab("server");
               const inp = $("ai-local-url");
               if (inp) {
                 if (typeof inp.scrollIntoView === "function") inp.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1621,7 +1874,7 @@
       } else if (mode === "local_modular" && !localModReady) {
         warnMsg = localConfigured
           ? "Local Modular voice is not enabled yet. Activate it below to route voice through ASR → Brain → TTS."
-          : "No Local AI Server URL is configured on this display. Set it in Local AI Server above.";
+          : "No Local AI Server URL is configured on this display. Open Local server to add one.";
         if (localConfigured) {
           actions.push({
             label: "Activate Local Modular",
@@ -1633,6 +1886,7 @@
             label: "Configure Local Server",
             cls: "btn btn-primary btn-sm",
             onClick: () => {
+              switchTab("server");
               const inp = $("ai-local-url");
               if (inp) {
                 if (typeof inp.scrollIntoView === "function") inp.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1652,6 +1906,7 @@
           label: "Configure Local Server",
           cls: "btn btn-secondary btn-sm",
           onClick: () => {
+            switchTab("server");
             const inp = $("ai-local-url");
             if (inp) {
               if (typeof inp.scrollIntoView === "function") inp.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1769,6 +2024,8 @@
       normalizeAiServerUrl(lastAiProbeResult.base_url) === normalizeAiServerUrl(baseUrl)
     );
     if (applyPreset) {
+      if (!await reviewAction("Use this server?", "Change voice and creative tasks on " + credentialRooms()
+        + " to use " + baseUrl + ".", "Use server")) return;
       const prefersModular = matchingProbe && lastAiProbeResult.capabilities && !lastAiProbeResult.capabilities.realtime && lastAiProbeResult.capabilities.asr && lastAiProbeResult.capabilities.tts;
       payload.apply_preset = prefersModular ? "voice_modular_and_brain" : applyPreset;
       if (matchingProbe && lastAiProbeResult.recommended) {
@@ -1782,7 +2039,7 @@
     });
     if ($("ai-local-key")) $("ai-local-key").value = "";
     await loadAppState();
-    showToast(applyPreset ? "Local server activated for Voice & Brain" : "Local server saved", "ok");
+    showToast(applyPreset ? "Local voice and creative tasks updated" : "Local server saved", "ok");
   }
 
   async function saveSystem2Settings() {
@@ -1830,7 +2087,7 @@
       body: JSON.stringify(payload),
     });
     await loadAppState();
-    showToast("Brain (System 2) hot-reloaded", "ok");
+    showToast("Creative tasks updated", "ok");
   }
 
   if (voiceProviderSelect) {
@@ -1892,6 +2149,8 @@
   const btnClearLocalKey = $("btn-ai-local-key-clear");
   if (btnClearLocalKey) {
     btnClearLocalKey.addEventListener("click", () => runAction(btnClearLocalKey, async () => {
+      if (!await reviewAction("Clear the server key?", "The local server may stop working on "
+        + credentialRooms() + ".", "Clear key", true)) return;
       await apiFetch("/api/ai/local-server", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1912,6 +2171,15 @@
   const btnSaveS2 = $("btn-ai-s2-save");
   if (btnSaveS2) {
     btnSaveS2.addEventListener("click", () => runAction(btnSaveS2, () => saveSystem2Settings(), { errorPrefix: "Save Brain settings failed" }));
+  }
+
+  function updateTaskSummary(key) {
+    const prefix = "ai-s2-ov-" + key;
+    const enabled = $(prefix + "-en").checked;
+    const provider = $(prefix + "-prov");
+    const model = $(prefix + "-model");
+    provider.disabled = model.disabled = !enabled;
+    $("task-" + key).textContent = enabled ? serviceName(provider.value || "auto") : "Default";
   }
 
   function renderAiConfig(aiConfig, settings) {
@@ -1967,8 +2235,8 @@
     }
     if ($("ai-voice-follow-home-hint")) {
       $("ai-voice-follow-home-hint").textContent = followingHome
-        ? "Syncs voice mode across linked SameHome displays"
-        : "Pinned to this display only (ignores Home voice changes)";
+        ? "Uses the voice choice for this Home."
+        : "Changes here affect " + roomName() + " only.";
     }
 
     const vr = aiConfig.voice_runtime || {};
@@ -1978,11 +2246,12 @@
         activePill.textContent = "Needs Setup";
         activePill.className = "pill";
       } else if (vr.active_provider) {
-        activePill.textContent = vr.active_provider.replace(/_/g, " ") + (vr.active_model ? (" · " + vr.active_model) : "");
+        activePill.textContent = serviceName(vr.active_provider);
+        activePill.title = vr.active_model || "";
         activePill.className = "pill pill-sage";
       } else {
         const eff = vr.effective_voice_provider || (settings && settings.voice_provider) || "auto";
-        activePill.textContent = eff.replace(/_/g, " ");
+        activePill.textContent = serviceName(eff);
         activePill.className = "pill";
       }
     }
@@ -2010,6 +2279,7 @@
     bindOv("ai-s2-ov-boards", s2.boards_override);
     bindOv("ai-s2-ov-canvas", s2.canvas_override);
     bindOv("ai-s2-ov-reason", s2.reasoning_override);
+    for (const key of ["boards", "canvas", "reason"]) updateTaskSummary(key);
 
     const s2Pill = $("ai-s2-active-pill");
     if (s2Pill) {
@@ -2049,21 +2319,30 @@
     updateVoiceContextualPanels();
 
     const root = $("auth-providers-list");
+    const openIds = new Set(Array.from(root.querySelectorAll("details[open]"), (el) => el.dataset.providerId));
     root.replaceChildren();
+    const makeGroup = (title) => {
+      const heading = document.createElement("h3");
+      heading.className = "caption";
+      heading.textContent = title;
+      const group = document.createElement("div");
+      group.className = "card link-group";
+      root.append(heading, group);
+      return group;
+    };
+    const accounts = makeGroup("Account sign-in");
+    const keys = makeGroup("API credentials");
     providers.filter((p) => p.id !== "local_server").forEach((p) => {
-      const card = document.createElement("div");
-      card.className = "list-item";
+      const account = p.id === "openai_codex" || p.id === "xai_oauth";
+      const card = document.createElement("details");
+      card.className = "disclosure";
       card.dataset.providerId = p.id;
-      card.style.flexDirection = "column";
-      card.style.alignItems = "stretch";
-
-      const head = document.createElement("div");
-      head.className = "row between wrap gap-xs";
+      card.open = openIds.has(p.id);
+      const head = document.createElement("summary");
+      const title = document.createElement("span");
+      title.textContent = account ? (p.id === "openai_codex" ? "ChatGPT" : "xAI Grok") : p.label;
       const titleWrap = document.createElement("div");
       titleWrap.className = "row gap-xs wrap";
-      const title = document.createElement("div");
-      title.textContent = p.label;
-      titleWrap.appendChild(title);
       (AI_CAPABILITY_LABELS[p.id] || []).forEach((cap) => {
         const chip = document.createElement("span");
         chip.className = "pill";
@@ -2072,9 +2351,9 @@
         titleWrap.appendChild(chip);
       });
       const badge = document.createElement("span");
-      badge.className = "pill " + (p.configured ? "pill-sage" : "");
-      badge.textContent = p.configured ? (p.hint || "Configured") : "Not connected";
-      head.append(titleWrap, badge);
+      badge.className = "value";
+      badge.textContent = p.configured ? (p.hint || "Connected") : account ? "Sign in" : "Add key";
+      head.append(title, badge);
 
       const controls = document.createElement("div");
       controls.className = "row gap-sm wrap mt-xs";
@@ -2113,7 +2392,7 @@
         keyInput.type = "password";
         keyInput.placeholder = "Paste " + p.label + " API key";
         keyInput.autocomplete = "off";
-        keyInput.style.flex = "1";
+        keyInput.setAttribute("aria-label", p.label + " API key");
 
         const saveBtn = document.createElement("button");
         saveBtn.className = "btn btn-primary btn-sm";
@@ -2126,6 +2405,7 @@
             return;
           }
           runAction(saveBtn, async () => {
+            if (!await reviewAction("Save " + p.label + " key?", "API access on " + credentialRooms() + ".", "Save key")) return;
             await apiFetch("/api/auth/provider", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -2145,6 +2425,8 @@
         discBtn.type = "button";
         discBtn.textContent = "Disconnect";
         discBtn.addEventListener("click", () => runAction(discBtn, async () => {
+          if (!await reviewAction("Disconnect " + p.label + "?", "Remove account access on " + credentialRooms() + ".",
+            "Disconnect", true)) return;
           await apiFetch("/api/auth/provider", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -2156,12 +2438,21 @@
         controls.appendChild(discBtn);
       }
 
-      card.append(head, controls);
-      root.appendChild(card);
+      card.append(head, titleWrap, controls);
+      (account ? accounts : keys).appendChild(card);
     });
+    for (const group of [accounts, keys]) {
+      if (!group.childElementCount) {
+        group.previousElementSibling.remove();
+        group.remove();
+      }
+    }
+    if (!root.childElementCount) root.textContent = "No account services available.";
   }
 
   async function startOAuth(provider) {
+    if (!await reviewAction("Connect " + serviceName(provider) + "?",
+      "Account access on " + credentialRooms() + ".", "Continue")) return;
     const redirectUri = window.QuackNative
       ? "quack://oauth/callback"
       : (window.location.origin + "/?oauth_provider=" + encodeURIComponent(provider));
@@ -2183,7 +2474,7 @@
     const owner = isOwnerDevice();
     const defPill = $("music-default-pill");
     if (defPill) {
-      defPill.textContent = music.default_provider || "none";
+      defPill.textContent = serviceName(music.default_provider);
       defPill.className = music.default_provider ? "pill pill-accent" : "pill";
     }
     const qrPanel = $("music-qr-panel");
@@ -2337,28 +2628,16 @@
       currentSettingsRevision = settingsRevision;
     }
     renderMusicServices(music || {});
-    const root = $("music-wake-summary");
-    root.replaceChildren();
-    const mRow = document.createElement("div");
-    mRow.className = "list-item";
-    const mLeft = document.createElement("span");
-    mLeft.textContent = "Default music provider";
-    const mRight = document.createElement("span");
-    mRight.className = "accent-val";
-    mRight.textContent = music.default_provider || "none";
-    mRow.append(mLeft, mRight);
-
-    const wRow = document.createElement("div");
-    wRow.className = "list-item";
-    const wLeft = document.createElement("span");
-    wLeft.textContent = "Active wake words";
-    const wRight = document.createElement("span");
-    wRight.className = "accent-val";
-    wRight.textContent = (wake.active || []).join(", ") || "none";
-    wRow.append(wLeft, wRight);
-
-    root.append(mRow, wRow);
-    renderCustomWakePhrases(wake.custom_phrases || []);
+    const phrases = wake.custom_phrases || [];
+    const active = (wake.active || []).map((id) => {
+      const match = (wake.models || []).find((model) => model.id === id);
+      return match?.label || match?.name || id.replace(/_/g, " ");
+    });
+    const count = phrases.length || active.length;
+    $("wake-summary").textContent = count + (count === 1 ? " phrase" : " phrases");
+    $("wake-count").textContent = count + " of " + (wake.max_active || 4);
+    $("btn-custom-wake-reset").classList.toggle("hidden", !phrases.length);
+    renderCustomWakePhrases(phrases, active);
   }
 
   async function saveCustomWakePhrases(btn, next, okMessage, errPrefix) {
@@ -2384,7 +2663,7 @@
     }
   }
 
-  function renderCustomWakePhrases(phrases) {
+  function renderCustomWakePhrases(phrases, active) {
     currentCustomWakePhrases = Array.isArray(phrases) ? phrases.slice() : [];
     const chips = $("custom-wake-chips");
     if (!chips) return;
@@ -2392,16 +2671,13 @@
     if (currentCustomWakePhrases.length === 0) {
       const empty = document.createElement("span");
       empty.className = "muted small";
-      empty.textContent = "Using built-in wake words (default: Hey Quack)";
+      empty.textContent = active.join(" · ") || "No active phrases";
       chips.append(empty);
       return;
     }
     currentCustomWakePhrases.forEach((phrase, idx) => {
       const chip = document.createElement("span");
-      chip.className = "badge";
-      chip.style.display = "inline-flex";
-      chip.style.alignItems = "center";
-      chip.style.gap = "6px";
+      chip.className = "row between";
       const label = document.createElement("span");
       label.textContent = phrase;
       const rm = document.createElement("button");
@@ -2441,6 +2717,35 @@
       return base + " · " + u.years_count + " yrs";
     }
     return base;
+  }
+
+  function renderInviteMode(mode) {
+    state.inviteMode = mode;
+    selectSegment("data-invite", mode);
+    $("link-invite-section").classList.toggle("hidden", mode !== "create");
+    $("form-link-join").classList.toggle("hidden", mode !== "join");
+  }
+
+  function updateFamilyForm() {
+    const date = $("family-event-date").value;
+    if (date) {
+      const includeYear = $("family-event-year").checked;
+      $("family-date").textContent = new Date(date + "T12:00:00").toLocaleDateString(undefined, {
+        month: "long", day: "numeric", year: includeYear ? "numeric" : undefined,
+      });
+    }
+    const shared = $("family-event-share").checked;
+    const peers = (state.snapshot?.family?.peers || []).filter((p) => p.capabilities?.share_events);
+    $("family-recipients").textContent = shared
+      ? [roomName(), ...peers.map((p) => p.name || "Linked display")].join(", ")
+      : roomName() + " only";
+    $("btn-save-family-event").textContent = shared ? "Save shared event" : "Save on " + roomName();
+  }
+
+  function updateNoteForm() {
+    const peer = $("family-note-peer");
+    $("btn-send-family-note").textContent = peer.value ? "Send to " + peer.selectedOptions[0].textContent : "Send";
+    $("note-counter").textContent = $("family-note-text").value.length + " of 140 characters";
   }
 
   function renderFamily(family, albums) {
@@ -2563,7 +2868,7 @@
     if (!notePeers.length) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "No linked units";
+      opt.textContent = "No linked displays";
       select.appendChild(opt);
       select.disabled = true;
       if (textInput) textInput.disabled = true;
@@ -2593,7 +2898,7 @@
     if (!peers.length) {
       const p = document.createElement("p");
       p.className = "muted small m-0";
-      p.textContent = "No linked units yet.";
+      p.textContent = "No linked displays yet.";
       root.appendChild(p);
       return;
     }
@@ -2637,12 +2942,15 @@
       unlinkBtn.type = "button";
       unlinkBtn.textContent = "Unlink";
       unlinkBtn.addEventListener("click", () => runAction(unlinkBtn, async () => {
+        if (!await reviewAction("Unlink " + (p.name || "display") + "?",
+          "Sharing with " + roomName() + " will stop.", "Unlink", true)) return;
         await apiFetch("/api/link/peer?id=" + encodeURIComponent(p.id), { method: "DELETE" });
         await loadAppState();
         showToast("Unlinked " + (p.name || p.id));
       }, { errorPrefix: "Unlink failed" }));
 
-      actions.append(syncBtn, unlinkBtn);
+      actions.append(syncBtn);
+      if (isOwnerDevice()) actions.append(unlinkBtn);
       head.append(left, actions);
 
       const statusLine = document.createElement("div");
@@ -2665,7 +2973,6 @@
       }
 
       const caps = document.createElement("div");
-      caps.className = "peer-caps";
       const capItems = [
         ["share_events", "Events"],
         ["share_photos", "Photos"],
@@ -2675,10 +2982,12 @@
       if (isSameHome) capItems.push(["sync_media", "Media Handoff"]);
       capItems.forEach(([key, labelText]) => {
         const lbl = document.createElement("label");
-        lbl.className = "switch";
+        lbl.className = "check-row";
         const cb = document.createElement("input");
         cb.type = "checkbox";
+        cb.setAttribute("role", "switch");
         cb.checked = Boolean(p.capabilities && p.capabilities[key]);
+        cb.disabled = !isOwnerDevice();
         cb.addEventListener("change", async () => {
           const patch = { peer_id: p.id };
           patch[key] = cb.checked;
@@ -2700,7 +3009,7 @@
         });
         const span = document.createElement("span");
         span.textContent = labelText;
-        lbl.append(cb, span);
+        lbl.append(span, cb);
         caps.appendChild(lbl);
       });
 
@@ -2733,17 +3042,18 @@
       left.className = "row gap-sm";
       const cb = document.createElement("input");
       cb.type = "checkbox";
+      cb.setAttribute("role", "switch");
       cb.dataset.sharedSlug = slug;
       cb.checked = sharedSet.has(slug);
       const name = document.createElement("span");
       name.textContent = a.label || slug;
-      left.append(cb, name);
 
       const count = document.createElement("span");
       count.className = "pill";
-      count.textContent = (a.photo_count ?? 0) + " photos";
-
-      row.append(left, count);
+      const total = a.photo_count ?? 0;
+      count.textContent = total + (total === 1 ? " photo" : " photos");
+      left.append(name, count);
+      row.append(left, cb);
       root.appendChild(row);
     });
   }
@@ -2764,59 +3074,66 @@
     devices.forEach((d) => {
       const role = d.role || "owner";
       const isSelf = Boolean(currentId && d.id === currentId);
-      const row = document.createElement("div");
-      row.className = "list-item";
-      const left = document.createElement("div");
-      const name = document.createElement("div");
-      name.textContent = (d.device_name || "Device") + (isSelf ? " (This phone)" : "");
-      const meta = document.createElement("div");
-      meta.className = "muted small";
-      meta.textContent = (d.client_kind || "web") + " · " + (role === "owner" ? "Owner" : "Member");
-      left.append(name, meta);
+      const row = document.createElement("details");
+      row.className = "disclosure";
+      const head = document.createElement("summary");
+      const name = document.createElement("span");
+      const display = d.display_label || d.display_name || d.device_name || "Device";
+      name.textContent = display;
+      const meta = document.createElement("small");
+      meta.className = "muted";
+      meta.textContent = isSelf ? (window.QuackNative ? "This phone" : "This browser")
+        : d.client_kind === "ios" ? "iPhone" : "Browser";
+      name.appendChild(meta);
+      const badge = document.createElement("span");
+      badge.className = "value";
+      badge.textContent = role === "owner" ? "Owner" : "Member";
+      head.append(name, badge);
+      const summary = document.createElement("p");
+      summary.className = "small muted";
+      summary.textContent = role === "owner"
+        ? "Can manage " + roomName() + ", accounts and access."
+        : "Can use " + roomName() + " and its room controls.";
 
       const actions = document.createElement("div");
       actions.className = "row gap-xs wrap";
 
-      if (viewerIsOwner && role === "member") {
-        const promote = document.createElement("button");
-        promote.className = "btn btn-secondary btn-sm";
-        promote.type = "button";
-        promote.textContent = "Make Owner";
-        promote.addEventListener("click", () => runAction(promote, async () => {
+      if (viewerIsOwner && !isSelf && (role === "member" || ownerCount > 1)) {
+        const edit = document.createElement("button");
+        const promote = role === "member";
+        const action = promote ? "Make owner" : "Make member";
+        edit.className = "btn btn-secondary";
+        edit.type = "button";
+        edit.textContent = action;
+        edit.addEventListener("click", () => runAction(edit, async () => {
+          const change = promote ? "will be able to manage accounts and access on " : "will lose owner controls on ";
+          if (!await reviewAction(action + "?", display + " " + change + roomName() + ".", action)) return;
           await apiFetch("/api/pair/devices/role", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: d.id, role: "owner" }),
+            body: JSON.stringify({ id: d.id, role: promote ? "owner" : "member" }),
           });
           await loadAppState();
-          showToast("Device promoted to Owner", "ok");
+          showToast("Access updated", "ok");
         }, { errorPrefix: "Role update failed" }));
-        actions.appendChild(promote);
-      } else if (viewerIsOwner && role === "owner" && ownerCount > 1 && !isSelf) {
-        const demote = document.createElement("button");
-        demote.className = "btn btn-ghost btn-sm";
-        demote.type = "button";
-        demote.textContent = "Make Member";
-        demote.addEventListener("click", () => runAction(demote, async () => {
-          await apiFetch("/api/pair/devices/role", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: d.id, role: "member" }),
-          });
-          await loadAppState();
-          showToast("Device set to Member");
-        }, { errorPrefix: "Role update failed" }));
-        actions.appendChild(demote);
+        actions.appendChild(edit);
       }
 
       if (viewerIsOwner || isSelf) {
         const rev = document.createElement("button");
-        rev.className = "btn btn-danger btn-sm";
+        rev.className = "btn btn-danger";
         rev.type = "button";
         rev.textContent = isSelf ? "Unpair" : "Revoke";
         rev.addEventListener("click", () => runAction(rev, async () => {
+          if (!await reviewAction(rev.textContent + " " + display + "?", "Access to " + roomName()
+            + " will end. Pair again to reconnect.", rev.textContent, true)) return;
           const res = await apiFetch("/api/pair/devices?id=" + encodeURIComponent(d.id), { method: "DELETE" });
-          await loadAppState();
+          if (isSelf) {
+            setPairedUi(false);
+            clearSessionExpiredBanner();
+          } else {
+            await loadAppState();
+          }
           if (res && res.pull_token_configured && !isSelf) {
             showToast("Device revoked · Rotate Backup Sync Token if shared");
           } else {
@@ -2826,7 +3143,7 @@
         actions.appendChild(rev);
       }
 
-      row.append(left, actions);
+      row.append(head, summary, actions);
       root.appendChild(row);
     });
   }
@@ -2957,6 +3274,13 @@
     const erasing = !$("voice-memory-confirm").classList.contains("hidden");
     const request = enabled ? memory.private_request : null;
     const privatePending = Boolean(request) && request !== state.decidedVoiceRequest && !erasing;
+    $("tab-memory").querySelector("h2").textContent = privatePending ? "Memory request"
+      : erasing ? state.voiceEraseAction === "forget_me" ? "Forget my voice" : "Erase memory" : "Voice memory";
+    $("voice-overview").classList.toggle("hidden", privatePending || erasing);
+    $("memory-summary").textContent = privatePending ? "Request waiting" : $("voice-memory-status").textContent;
+    $("memory-description").textContent = enabled
+      ? "Quack can recognize enrolled voices and remember tracks played here."
+      : room ? "Only track history is saved in this mode." : "Choose room listening to remember tracks played here.";
     $("voice-memory-actions").classList.toggle("hidden", awaiting || privatePending || erasing);
     $("voice-consent-panel").classList.toggle("hidden", !enabled || !available || privatePending || erasing);
     $("voice-private-panel").classList.toggle("hidden", !privatePending);
@@ -3064,21 +3388,11 @@
     const summary = $("backup-status-summary");
     if (!badge || !summary) return;
 
-    if (status.pull_token_configured) {
-      badge.textContent = "HA Auto-Pull";
-      badge.className = "pill pill-sage";
-    } else if (status.recovery_key_initialized) {
-      badge.textContent = "Key Ready";
-      badge.className = "pill pill-accent";
-    } else {
-      badge.textContent = "Manual";
-      badge.className = "pill";
-    }
-
+    badge.textContent = status.pull_token_configured ? "Token ready" : "Manual";
+    $("key-summary").textContent = status.recovery_key_revealed ? "Already shown" : "One-time reveal";
     const parts = [
       formatBackupTime(status.last_backup_at_unix),
       (status.tracked_files ?? 0) + " files (~" + formatBytes(status.estimated_bytes) + ")",
-      "HA auto-pull: " + (status.pull_token_configured ? "Configured" : "Not configured"),
     ];
     summary.textContent = parts.join(" · ");
 
@@ -3116,6 +3430,8 @@
 
   async function revealRecoveryKey() {
     return runAction($("btn-backup-recovery-key"), async () => {
+      if (!await reviewAction("Reveal recovery key?", "You can only see this key once. Save a copy offline.",
+        "Reveal")) return;
       try {
         const res = await apiFetch("/api/backup/recovery-key", { method: "POST" });
         $("backup-recovery-value").textContent = res.recovery_key || "";
@@ -3138,6 +3454,8 @@
       return;
     }
     return runAction($("btn-backup-rotate-key"), async () => {
+      if (!await reviewAction("Rotate key on " + roomName() + "?",
+        "Keep the old key for earlier backups. Save the new one separately.", "Rotate key", true)) return;
       const res = await apiFetch("/api/backup/recovery-key", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3153,6 +3471,8 @@
 
   async function generateHaPullToken() {
     return runAction($("btn-backup-pull-token"), async () => {
+      if (!await reviewAction("Create token for " + roomName() + "?",
+        "The previous token stops working immediately. Update every schedule that uses it.", "Create token")) return;
       const res = await apiFetch("/api/backup/pull-token", { method: "POST" });
       $("backup-pull-token-value").textContent = res.pull_token || "";
       $("backup-ha-snippet").textContent = buildHaSnippet(res.pull_url, res.pull_token);
@@ -3166,7 +3486,7 @@
     return runAction($("btn-backup-download"), async () => {
       const res = await fetch("/api/backup/latest", { credentials: "same-origin" });
       if (res.status === 401) {
-        handleSessionExpired("Your pairing session expired. Pair again to download backups.");
+        handleSessionExpired();
         return;
       }
       if (!res.ok) {
@@ -3205,6 +3525,12 @@
       return;
     }
 
+    if (!await reviewAction("Restore to " + roomName() + "?", file.name
+      + "\nThis can replace settings, timers, accounts, camera presets and sound packs. Review Kids Mode and allowed channels after restoring.",
+      "Restore", true)) {
+      resultEl.classList.add("hidden");
+      return;
+    }
     setButtonLoading(btn, true);
     resultEl.classList.add("muted");
     resultEl.textContent = "Decrypting and restoring backup…";
@@ -3278,10 +3604,14 @@
     if (!snap) {
       badge.textContent = "Unavailable";
       badge.className = "pill";
+      $("yt-time-left").textContent = $("kids-summary").textContent = "Unavailable";
+      $("yt-remaining").classList.add("hidden");
+      $("btn-yt-policy-save").disabled = true;
       statusLine.textContent = "YouTube policy unavailable.";
       return;
     }
 
+    $("btn-yt-policy-save").disabled = false;
     const room = snap.room || {};
     const status = snap.status || {};
     const allowlist = Array.isArray(snap.household_allowlist) ? snap.household_allowlist : [];
@@ -3319,8 +3649,19 @@
         : ("Kids Mode active · " + usedMins + " min used today");
     }
 
+    const limited = room.kids_mode_enabled && !status.unlocked_for_today && remMins !== null;
+    const left = limited ? remMins + " min left" : badge.textContent;
+    $("yt-time-left").textContent = $("kids-summary").textContent = left;
+    badge.classList.toggle("hidden", badge.textContent === left);
+    $("yt-remaining").classList.toggle("hidden", !limited || !room.daily_limit_mins);
+    $("yt-remaining").max = Math.max(1, (room.daily_limit_mins || 0) * 60);
+    $("yt-remaining").value = remSecs ?? 0;
+    if (limited && !status.blocked_reason) {
+      statusLine.textContent = roomName() + " · " + room.daily_limit_mins + " minutes daily";
+    }
+    $("yt-schedule").textContent = pad(room.bedtime_start_hour ?? 20) + ":00 – " + pad(room.bedtime_end_hour ?? 7) + ":00";
     if (unlockBtn) {
-      unlockBtn.textContent = status.unlocked_for_today ? "Re-Lock Kids Mode" : "Unlock Today";
+      unlockBtn.textContent = status.unlocked_for_today ? "Lock again" : "Unlock today";
     }
 
     const countEl = $("yt-allowlist-count");
@@ -3525,25 +3866,36 @@
       $("unit-name").textContent = info.name || "Quack";
       $("unit-subtitle").textContent = info.friendly_url || "Local Companion";
       $("pair-unit-name").textContent = info.name || "Quack";
-      $("pair-btn-name").textContent = info.name || "Quack";
+      document.querySelectorAll("[data-room]").forEach((el) => { el.textContent = roomName(); });
 
       if (!info.paired) {
         if (state.paired) {
-          handleSessionExpired("Pair this phone again to reconnect to your display.");
+          handleSessionExpired();
         } else {
           setPairedUi(false);
         }
         return;
       }
       const data = await apiFetch("/api/state");
+      if (!state.paired) history.replaceState({ page: "home" }, "");
       setPairedUi(true);
       renderState(data);
+      if (state.pendingLinkCode) {
+        if (isOwnerDevice()) {
+          $("join-invite-code").value = state.pendingLinkCode;
+          switchTab("family");
+        } else {
+          showToast("An owner can link this display.", "error");
+        }
+        state.pendingLinkCode = null;
+      }
       if (state.activeTab === "photos") {
         prefetchPhoneThumbnails((data.screensaver && data.screensaver.albums) || []);
       }
-      loadBackupStatus();
-      loadYouTubePolicy();
-      loadPinnedMusic();
+      if (["backup", "recovery", "nightly"].includes(state.page)) loadBackupStatus();
+      if (state.page === "kids" || state.page === "music") loadYouTubePolicy();
+      if (state.page === "services") loadPinnedMusic();
+      return true;
     } catch (err) {
       if (err.status !== 401) {
         showToast("Sync error: " + err.message, "error");
@@ -3553,46 +3905,120 @@
     }
   }
 
-  function switchTab(rawName) {
-    let name = rawName;
-    let scrollToFamily = false;
-    if (name === "family" || name === "accounts") {
-      scrollToFamily = name === "family";
-      name = "settings";
+  function leavePage(page) {
+    $("tab-" + page).querySelectorAll('input[type="password"]').forEach((field) => { field.value = ""; });
+    if (page === "memory" && state.voiceEraseAction) showVoiceMemoryConfirmation(null);
+    if (page === "accounts") stopCodexDevicePolling();
+    if (page === "recovery") hideRecoveryKeyPanel();
+    if (page === "nightly") {
+      $("backup-ha-token-panel").classList.add("hidden");
+      $("backup-pull-token-value").textContent = "";
+      $("backup-ha-snippet").textContent = "";
     }
+    if (page === "invite") {
+      $("invite-result-panel").classList.add("hidden");
+      $("invite-code-value").textContent = "";
+      $("invite-url-value").textContent = "";
+      $("join-invite-code").value = "";
+    }
+    if (page === "restore") {
+      $("backup-restore-file").value = "";
+      $("backup-restore-filename").textContent = "No file selected";
+      $("backup-restore-result").classList.add("hidden");
+    }
+    if (page === "logs") $("logs-list").replaceChildren();
+  }
+
+  function switchTab(rawName, fromHistory = false) {
+    const page = rawName === "family" ? "invite" : rawName;
+    const panel = $("tab-" + page);
+    if (!panel || !panel.classList.contains("tab-panel")) return;
+    if (panel.hasAttribute("data-owner") && !isOwnerDevice()) {
+      switchTab("settings");
+      return;
+    }
+    const parent = panel.dataset.parent;
+    let name = page;
+    while ($("tab-" + name).dataset.parent) name = $("tab-" + name).dataset.parent;
+    if (state.page !== page) {
+      $("review").close("cancel");
+      leavePage(state.page);
+      $("toast").classList.add("hidden");
+    }
+    if (!fromHistory) {
+      const entry = { page, from: parent && state.page };
+      if (parent) history.pushState(entry, "");
+      else history.replaceState(entry, "");
+    }
+    state.page = page;
     state.activeTab = name;
+    state.lookDraft = null;
+    $("btn-back").classList.toggle("hidden", !parent);
+    document.querySelector(".brand-mark").classList.toggle("hidden", Boolean(parent));
+    if (page === "appearance") previewLook();
+    if (page === "album") renderPhotosTab(state.snapshot?.screensaver || {});
+    if (page === "add") renderAddAlbumMode();
+    else if (!state.uploading) clearUploadCover();
+    if (page === "timers") {
+      state.timerId = null;
+      renderTimers(state.timers);
+    }
     if (name !== "settings" && state.snapshot?.voice_memory) {
       state.snapshot.voice_memory = { ...state.snapshot.voice_memory, private_request: null };
     }
     renderVoiceMemory(state.snapshot?.voice_memory);
     document.querySelectorAll(".tab-panel").forEach((p) => {
-      p.classList.toggle("hidden", p.id !== "tab-" + name);
+      p.classList.toggle("hidden", p !== panel);
     });
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === name);
+      if (b.dataset.tab === name) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
     });
-    if (name !== "settings") {
-      hideRecoveryKeyPanel();
-    }
-    if (name === "photos") {
+    if (page === "invite") renderInviteMode(rawName === "family" ? "join" : "create");
+    if (page === "logs") panel.dispatchEvent(new Event("openlogs"));
+    document.querySelector("main").scrollTop = 0;
+    panel.querySelector(".page-title")?.focus({ preventScroll: true });
+    if (page === "photos") {
       prefetchPhoneThumbnails((state.snapshot && state.snapshot.screensaver && state.snapshot.screensaver.albums) || []);
     } else if (name === "sounds") {
       searchSounds();
-    } else if (name === "settings") {
+    } else if (page === "backup" || page === "recovery" || page === "nightly") {
       loadBackupStatus();
+    } else if (page === "music" || page === "kids") {
       loadYouTubePolicy();
+    } else if (page === "services") {
       loadPinnedMusic();
-      if (scrollToFamily) {
-        const fam = $("family-section");
-        if (fam && typeof fam.scrollIntoView === "function") {
-          fam.scrollIntoView({ behavior: "smooth", block: "start" });
-        }
-      }
     }
   }
 
   function bindEvents() {
     $("pair-device-name").value = defaultDeviceName();
+    for (const node of document.querySelectorAll("[data-task]")) {
+      node.addEventListener("change", () => updateTaskSummary(node.dataset.task));
+    }
+    for (const field of ["ai-local-url", "ai-local-key", "ai-local-lan-http", "ai-local-tailscale", "ai-local-loopback"]) {
+      $(field).addEventListener("input", () => {
+        lastAiProbeResult = null;
+        $("ai-local-probe-details").classList.add("hidden");
+        $("ai-local-probe-pill").textContent = "Not tested";
+        $("server-choices").open = false;
+      });
+    }
+    document.querySelectorAll("[data-page]").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.page));
+    });
+    $("btn-back").addEventListener("click", () => {
+      const parent = $("tab-" + state.page).dataset.parent;
+      if (history.state?.from === parent) history.back();
+      else switchTab(parent);
+    });
+    window.addEventListener("popstate", (event) => {
+      if (state.paired) switchTab(event.state?.page || "home", true);
+    });
+    setInterval(() => {
+      if (state.page === "appearance" && !document.hidden) previewLook();
+    }, 10000);
 
     if (window.QuackNative) {
       $("btn-switch-unit").classList.remove("hidden");
@@ -3622,11 +4048,7 @@
 
     $("btn-refresh").addEventListener("click", () => loadAppState($("btn-refresh")));
     $("btn-pair-request").addEventListener("click", requestTapPairing);
-    $("btn-pair-cancel").addEventListener("click", () => {
-      stopPairPoll();
-      $("pair-pending").classList.add("hidden");
-      $("pair-idle").classList.remove("hidden");
-    });
+    $("btn-pair-cancel").addEventListener("click", showPairForm);
     $("btn-manual-claim").addEventListener("click", () => {
       claimQrCode($("manual-pair-code").value, $("btn-manual-claim"));
     });
@@ -3651,33 +4073,32 @@
       }, { errorPrefix: "Focus update failed" }));
     });
 
-    document.querySelectorAll("[data-clock]").forEach((btn) => {
-      btn.addEventListener("click", () => runAction(btn, async () => {
-        await invokeTool("settings.patch", { clock_face: btn.dataset.clock });
-        await loadAppState();
-      }, { errorPrefix: "Clock face update failed" }));
-    });
-
-    document.querySelectorAll("[data-accent]").forEach((btn) => {
+    document.querySelectorAll("[data-clock], [data-accent]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const accent = btn.dataset.accent;
-        applyAccentPreset(accent);
-        runAction(btn, async () => {
-          await invokeTool("settings.patch", { accent });
-          await loadAppState();
-        }, { errorPrefix: "Accent update failed" });
+        state.lookDraft ||= {};
+        if (btn.dataset.clock) state.lookDraft.clock_face = btn.dataset.clock;
+        if (btn.dataset.accent) state.lookDraft.accent = btn.dataset.accent;
+        previewLook();
       });
     });
+    const applyLook = $("btn-apply-look");
+    applyLook.addEventListener("click", () => runAction(applyLook, async () => {
+      if (state.lookDraft) {
+        await invokeTool("settings.patch", state.lookDraft);
+        await loadAppState();
+      }
+      if (state.page === "appearance") $("btn-back").click();
+    }, { errorPrefix: "Appearance update failed" }));
 
     $("range-volume").addEventListener("input", () => {
-      $("val-volume").textContent = $("range-volume").value + "%";
+      showLevel("volume", $("range-volume").value);
     });
     $("range-volume").addEventListener("change", () => runAction(null, async () => {
       await invokeTool("settings.patch", { volume: Number($("range-volume").value) });
     }, { errorPrefix: "Volume update failed" }));
 
     $("range-brightness").addEventListener("input", () => {
-      $("val-brightness").textContent = $("range-brightness").value + "%";
+      showLevel("brightness", $("range-brightness").value);
     });
     $("range-brightness").addEventListener("change", () => runAction(null, async () => {
       await invokeTool("settings.patch", { brightness: Number($("range-brightness").value) });
@@ -3731,23 +4152,13 @@
     });
 
     // Unified Photos & Albums controls
-    $("btn-toggle-add-album").addEventListener("click", () => {
-      setAddAlbumStatus("");
-      setAddAlbumOpen(!state.addAlbumOpen);
-    });
-    $("btn-cancel-add-album").addEventListener("click", () => {
-      setAddAlbumStatus("");
-      setAddAlbumOpen(false);
-    });
-    $("btn-cancel-phone-album").addEventListener("click", () => {
-      setAddAlbumOpen(false);
-    });
+    $("btn-toggle-add-album").addEventListener("click", () => openAddAlbum());
+    $("btn-return-albums").addEventListener("click", () => switchTab("photos"));
+    $("btn-choose-photos").addEventListener("click", () => $("photo-file-input").click());
 
     document.querySelectorAll("[data-album-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.addAlbumMode = btn.dataset.albumMode;
-        setAddAlbumStatus("");
-        renderAddAlbumMode();
+        openAddAlbum(btn.dataset.albumMode);
       });
     });
 
@@ -3759,6 +4170,7 @@
 
     $("btn-screensaver-next").addEventListener("click", () => runAction($("btn-screensaver-next"), async () => {
       await invokeTool("screensaver.next", {});
+      await loadAppState();
     }, { errorPrefix: "Next photo failed" }));
 
     $("btn-screensaver-stop").addEventListener("click", () => runAction($("btn-screensaver-stop"), async () => {
@@ -3792,6 +4204,10 @@
         return;
       }
 
+      const provider = /(^|\.)photos(\.app\.goo\.gl|\.google\.com)/i.test(rawUrl.replace(/^https?:\/\//, ""))
+        ? "Google Photos" : "Shared album";
+      if (!await reviewAction("Sync to " + roomName() + "?", (rawLabel || provider)
+        + "\nThe photo count will be available after sync.", "Add & sync")) return;
       setButtonLoading(submitBtn, true);
       setAddAlbumStatus("Adding album…");
       try {
@@ -3831,7 +4247,7 @@
           urlInput.value = "";
           labelInput.value = "";
           setAddAlbumStatus("");
-          setAddAlbumOpen(false);
+          if (state.page === "add") $("btn-back").click();
           showToast("Added " + albumLabel + " · " + count + (count === 1 ? " photo" : " photos"), "ok");
         }
       } catch (err) {
@@ -3848,11 +4264,7 @@
       e.target.value = "";
       if (!files.length) return;
       const label = $("phone-album-label").value.trim() || "Family Favorites";
-      await uploadPhotoFilesToAlbum(files, { label }, {
-        wrap: $("upload-progress-wrap"),
-        bar: $("upload-progress-bar"),
-        text: $("upload-progress"),
-      });
+      await reviewUpload(files, { label });
     });
 
     $("album-add-more-input").addEventListener("change", async (e) => {
@@ -3860,23 +4272,26 @@
       e.target.value = "";
       const target = state.uploadTargetAlbum;
       state.uploadTargetAlbum = null;
-      if (!files.length || !target) return;
-      await uploadPhotoFilesToAlbum(files, target, {
-        wrap: $("album-upload-banner"),
-        bar: $("album-upload-bar"),
-        text: $("album-upload-text"),
-      });
+      if (target) await reviewUpload(files, target);
     });
 
-    // Family & Linked Units
+    // Family & linked displays
+    const today = new Date();
+    $("family-event-date").value = [today.getFullYear(), pad(today.getMonth() + 1), pad(today.getDate())].join("-");
+    for (const field of ["family-event-date", "family-event-year", "family-event-share"]) {
+      $(field).addEventListener("change", updateFamilyForm);
+    }
+    $("family-note-peer").addEventListener("change", updateNoteForm);
+    $("family-note-text").addEventListener("input", updateNoteForm);
+    document.querySelectorAll("[data-invite]").forEach((btn) => {
+      btn.addEventListener("click", () => renderInviteMode(btn.dataset.invite));
+    });
     $("form-add-family-event").addEventListener("submit", async (e) => {
       e.preventDefault();
       const title = $("family-event-title").value.trim();
       const kind = $("family-event-kind").value;
-      const month = Number($("family-event-month").value);
-      const day = Number($("family-event-day").value);
-      const yearRaw = $("family-event-year").value.trim();
-      const year = yearRaw ? Number(yearRaw) : null;
+      const [selectedYear, month, day] = $("family-event-date").value.split("-").map(Number);
+      const year = $("family-event-year").checked ? selectedYear : null;
       const share = $("family-event-share").checked;
       await runAction($("btn-save-family-event"), async () => {
         await apiFetch("/api/family/events", {
@@ -3893,9 +4308,7 @@
           }),
         });
         $("family-event-title").value = "";
-        $("family-event-month").value = "";
-        $("family-event-day").value = "";
-        $("family-event-year").value = "";
+        $("family-event-year").checked = false;
         await loadAppState();
         showToast("Event saved", "ok");
       }, { errorPrefix: "Save failed" });
@@ -3913,6 +4326,7 @@
           body: JSON.stringify({ peer_id: peerId, text }),
         });
         $("family-note-text").value = "";
+        updateNoteForm();
         showToast("Note sent", "ok");
       }, { errorPrefix: "Send failed" });
     });
@@ -4006,6 +4420,8 @@
     });
     $("btn-sounds-close").addEventListener("click", () => runAction($("btn-sounds-close"), async () => {
       await invokeTool("sounds.close", {});
+      state.snapshot.active_sound = null;
+      renderPlayingSound(null);
       showToast("Sound stopped");
     }, { errorPrefix: "Stop sound failed" }));
 
@@ -4029,7 +4445,10 @@
     });
     $("btn-voice-consent-cancel").addEventListener("click", () => changeVoiceMemory("cancel"));
     $("btn-voice-memory-room").addEventListener("click", () => changeVoiceMemory("room"));
-    $("btn-voice-memory-personal").addEventListener("click", () => changeVoiceMemory("enable"));
+    $("btn-voice-memory-personal").addEventListener("click", async () => {
+      if (await reviewAction("Enable personal learning?", "People who enroll will add a voiceprint on "
+        + roomName() + ". Saving a request needs separate permission.", "Enable")) changeVoiceMemory("enable");
+    });
     $("btn-voice-memory-pause").addEventListener("click", () => changeVoiceMemory("pause"));
     $("btn-voice-memory-erase").addEventListener("click", () => showVoiceMemoryConfirmation("erase"));
     $("btn-voice-memory-forget-me").addEventListener("click", () => showVoiceMemoryConfirmation("forget_me"));
@@ -4038,29 +4457,20 @@
       if (state.voiceEraseAction) changeVoiceMemory(state.voiceEraseAction);
     });
 
-    // YouTube & Kids Mode (Owner-only)
-    for (const id of [
-      "yt-calm-browse",
-      "yt-kids-mode",
-      "yt-block-external",
-      "yt-count-audio-only",
-      "yt-allow-music-bedtime",
-    ]) {
-      const toggle = $(id);
-      if (toggle) {
-        toggle.addEventListener("change", () => saveYouTubeRoomPolicy(null, "YouTube policy updated"));
-      }
-    }
+    // Room controls stay a draft until Apply. Exceptions have their own confirmation.
     const ytSaveBtn = $("btn-yt-policy-save");
     if (ytSaveBtn) {
       ytSaveBtn.addEventListener("click", () => saveYouTubeRoomPolicy(ytSaveBtn, "YouTube room schedule saved"));
     }
     const ytUnlockBtn = $("btn-yt-unlock-today");
     if (ytUnlockBtn) {
-      ytUnlockBtn.addEventListener("click", () => {
+      ytUnlockBtn.addEventListener("click", async () => {
         const alreadyUnlocked = Boolean(
           state.youtubePolicy && state.youtubePolicy.status && state.youtubePolicy.status.unlocked_for_today
         );
+        const action = alreadyUnlocked ? "Lock again" : "Unlock today";
+        if (!await reviewAction(action + " on " + roomName() + "?",
+          alreadyUnlocked ? "Restore the usual Kids Mode limits." : "Temporarily lift today’s viewing limits.", action)) return;
         updateYouTubePolicy(
           { unlock_today: !alreadyUnlocked },
           ytUnlockBtn,
@@ -4070,7 +4480,9 @@
     }
     const ytResetBtn = $("btn-yt-reset-today");
     if (ytResetBtn) {
-      ytResetBtn.addEventListener("click", () => {
+      ytResetBtn.addEventListener("click", async () => {
+        if (!await reviewAction("Reset time used on " + roomName() + "?",
+          "Today’s watch time will go back to zero.", "Reset time", true)) return;
         updateYouTubePolicy({ reset_used_today: true }, ytResetBtn, "Reset today's watch timer");
       });
     }
@@ -4110,6 +4522,8 @@
     $("btn-backup-copy-snippet").addEventListener("click", () => {
       copyText($("backup-ha-snippet").textContent, "HA Snippet");
     });
+    $("btn-choose-backup").addEventListener("click", () => $("backup-restore-file").click());
+    $("btn-restore-cancel").addEventListener("click", () => $("btn-back").click());
     $("backup-restore-file").addEventListener("change", (e) => {
       const f = e.target.files && e.target.files[0];
       $("backup-restore-filename").textContent = f ? (f.name + " (" + formatBytes(f.size) + ")") : "No file selected";
@@ -4170,7 +4584,9 @@
       });
     }
     if (cwReset) {
-      cwReset.addEventListener("click", () => {
+      cwReset.addEventListener("click", async () => {
+        if (!await reviewAction("Restore default phrase?", "Remove all custom phrases on " + roomName() + ".",
+          "Restore", true)) return;
         saveCustomWakePhrases(cwReset, [], "Restored default wake words", "Reset wake phrases failed");
       });
     }
@@ -4178,6 +4594,7 @@
     // Owner Logs & Traces viewer in Settings
     let logsSearchTimer = null;
     let logsExpandedId = null;
+    let logsRequest = 0;
 
     function formatLogTime(iso) {
       if (!iso) return "";
@@ -4194,17 +4611,18 @@
       const listEl = $("logs-list");
       const badgeEl = $("logs-summary-badge");
       if (!listEl) return;
-      const items = (data && Array.isArray(data.items)) ? data.items : [];
+      const items = Array.isArray(data?.items) ? data.items.slice() : [];
+      items.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
       const errs = (data && data.counts && data.counts.by_severity && data.counts.by_severity.error) || 0;
       const warns = (data && data.counts && data.counts.by_severity && data.counts.by_severity.warn) || 0;
       if (badgeEl) {
         const total = (data && data.total_matched != null) ? data.total_matched : items.length;
         const countLabel = (data && data.truncated) || total > items.length
           ? (items.length + " of " + total + " shown")
-          : (total + " shown");
+          : (total + (total === 1 ? " event" : " events"));
         const parts = [countLabel];
-        if (errs > 0) parts.push(errs + " err");
-        if (warns > 0) parts.push(warns + " warn");
+        if (errs > 0) parts.push(errs + (errs === 1 ? " error" : " errors"));
+        if (warns > 0) parts.push(warns + (warns === 1 ? " warning" : " warnings"));
         badgeEl.textContent = parts.join(" · ");
       }
       listEl.textContent = "";
@@ -4269,7 +4687,7 @@
           sevTag.textContent = item.severity;
           tags.appendChild(sevTag);
         }
-        main.appendChild(tags);
+
         btn.appendChild(main);
         row.appendChild(btn);
 
@@ -4299,24 +4717,26 @@
             addMeta(k, item.details[k]);
           }
         }
-        detail.appendChild(meta);
+        detail.append(tags, meta);
 
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
         copyBtn.className = "btn btn-secondary btn-sm";
-        copyBtn.textContent = "Copy JSON";
-        copyBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          const text = JSON.stringify(item, null, 2);
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(text).then(() => showToast("Copied entry JSON", "ok")).catch(() => {});
+        copyBtn.textContent = "Review before copying";
+        copyBtn.addEventListener("click", async () => {
+          if (await reviewAction("Copy diagnostic details?", "The event from " + roomName()
+            + " may include private information. Check it before sharing.", "Copy JSON")) {
+            copyText(JSON.stringify(item, null, 2), "Event");
           }
         });
         detail.appendChild(copyBtn);
         row.appendChild(detail);
 
+        btn.setAttribute("aria-expanded", String(logsExpandedId === item.id));
         btn.addEventListener("click", () => {
           const willOpen = detail.classList.contains("hidden");
+          listEl.querySelectorAll(".log-row-btn").forEach((el) => el.setAttribute("aria-expanded", "false"));
+          btn.setAttribute("aria-expanded", String(willOpen));
           listEl.querySelectorAll(".log-detail-panel").forEach((el) => el.classList.add("hidden"));
           if (willOpen) {
             detail.classList.remove("hidden");
@@ -4331,7 +4751,9 @@
     }
 
     async function loadDeviceLogs() {
-      if (!state.paired || !isOwnerDevice()) return;
+      if (!state.paired || state.page !== "logs" || !isOwnerDevice()) return;
+      const request = ++logsRequest;
+      selectSegment("data-severity", $("logs-filter-severity").value);
       const sev = ($("logs-filter-severity") && $("logs-filter-severity").value) || "all";
       const kind = ($("logs-filter-type") && $("logs-filter-type").value) || "all";
       const tf = ($("logs-filter-timeframe") && $("logs-filter-timeframe").value) || "24h";
@@ -4340,8 +4762,10 @@
       if (q) params.set("q", q);
       try {
         const data = await apiFetch("/api/logs?" + params.toString());
-        renderDeviceLogs(data);
+        if (state.page === "logs" && request === logsRequest) renderDeviceLogs(data);
       } catch (err) {
+        if (state.page !== "logs" || request !== logsRequest) return;
+        $("logs-summary-badge").textContent = "Unavailable";
         const listEl = $("logs-list");
         if (listEl) {
           listEl.textContent = "";
@@ -4354,6 +4778,12 @@
       }
     }
 
+    document.querySelectorAll("[data-severity]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("logs-filter-severity").value = btn.dataset.severity;
+        loadDeviceLogs();
+      });
+    });
     for (const id of ["logs-filter-severity", "logs-filter-type", "logs-filter-timeframe"]) {
       const el = $(id);
       if (el) el.addEventListener("change", loadDeviceLogs);
@@ -4367,11 +4797,7 @@
     }
     const logsRefreshBtn = $("btn-logs-refresh");
     if (logsRefreshBtn) logsRefreshBtn.addEventListener("click", loadDeviceLogs);
-    document.querySelectorAll('.tab-btn[data-tab="settings"]').forEach((b) => {
-      b.addEventListener("click", () => {
-        if (state.paired && isOwnerDevice()) loadDeviceLogs();
-      });
-    });
+    $("tab-logs").addEventListener("openlogs", loadDeviceLogs);
   }
 
   async function init() {
@@ -4388,14 +4814,6 @@
     if (pairCode) {
       url.searchParams.delete("pair");
       history.replaceState(null, "", url.pathname + (url.search ? url.search : "") + url.hash);
-      await loadAppState();
-      await claimQrCode(pairCode);
-      if (state.paired && state.pendingLinkCode) {
-        $("join-invite-code").value = state.pendingLinkCode;
-        state.pendingLinkCode = null;
-        switchTab("family");
-      }
-      return;
     }
 
     const oauthCode = url.searchParams.get("code");
@@ -4422,11 +4840,11 @@
       }
     }
 
-    await loadAppState();
-    if (state.paired && state.pendingLinkCode) {
-      $("join-invite-code").value = state.pendingLinkCode;
-      state.pendingLinkCode = null;
-      switchTab("family");
+    if (pairCode) {
+      await claimQrCode(pairCode);
+      if (!state.paired) await loadAppState();
+    } else {
+      await loadAppState();
     }
 
     // Quietly refresh /api/state every 10s (and on tab focus) so MCP or iOS Companion changes
@@ -4434,12 +4852,16 @@
     let quietRefreshInFlight = false;
     async function refreshStateQuietly() {
       if (!state.paired || document.hidden || quietRefreshInFlight) return;
-      const active = document.activeElement;
-      if (active && /^(INPUT|TEXTAREA|SELECT)$/i.test(active.tagName)) return;
+      const snapshot = state.snapshot;
       quietRefreshInFlight = true;
       try {
-        const data = await apiFetch("/api/state", { _skipAuthReset: true });
-        renderState(data);
+        const data = await apiFetch("/api/state");
+        if (!state.paired || state.snapshot !== snapshot) return;
+        // Keep drafts intact while still honoring changes to access during a review.
+        const editing = $("review").open || document.activeElement?.matches("input, textarea, select")
+          || ["accounts", "server", "creative", "voice", "shared-albums", "speakers"].includes(state.page);
+        if (!editing || data.current_device?.id !== snapshot?.current_device?.id
+            || data.current_device?.role !== snapshot?.current_device?.role) renderState(data);
       } catch (_err) {
         // Silent background poll: keep current view until explicit user action or next tick.
       } finally {

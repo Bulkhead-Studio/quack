@@ -13,30 +13,39 @@ fn apps_use_the_citrus_shell_and_bento_tiles() {
     let screen = &display.screen;
     Screen::set_still(screen, true);
     Screen::set_state(screen, "home");
+    Screen::set_ha_configured(screen, true);
+    Screen::set_cameras_available(screen, true);
     Screen::set_page(screen, "apps");
-    let pixels = Screen::window(screen).take_snapshot().unwrap();
-    let corner = pixels.as_slice()[1];
-    assert_eq!([corner.r, corner.g, corner.b], [36, 33, 30], "Citrus shell");
-    let header_ink = pixels
-        .as_slice()
-        .chunks_exact(pixels.width() as usize)
-        .take(62)
-        .flat_map(|row| &row[20..240])
-        .filter(|p| p.r > 220 && p.g > 220 && p.b > 220)
-        .count();
-    assert!(
-        header_ink > 120,
-        "Apps title and Back must be visible in the status row"
-    );
-    let butter = pixels
-        .as_slice()
-        .iter()
-        .filter(|p| [p.r, p.g, p.b] == [255, 218, 135])
-        .count();
-    assert!(
-        butter > 90_000,
-        "two full-size butter tiles: {butter} pixels"
-    );
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        display.fb_window().unwrap().set_size(slint::PhysicalSize::new(width, height));
+        let pixels = Screen::window(screen).take_snapshot().unwrap();
+        let corner = pixels.as_slice()[1];
+        assert_eq!([corner.r, corner.g, corner.b], [36, 33, 30], "Citrus shell");
+        let header_ink = pixels
+            .as_slice()
+            .chunks_exact(pixels.width() as usize)
+            .take(62)
+            .flat_map(|row| &row[20..240])
+            .filter(|p| p.r > 220 && p.g > 220 && p.b > 220)
+            .count();
+        assert!(
+            header_ink > 120,
+            "Apps title and Back must be visible in the status row"
+        );
+        // Color is how people recognize the apps across orientations. Check the
+        // full backgrounds, not just a few accent pixels in icons or labels.
+        for (rgb, minimum) in [
+            ([255, 218, 135], 145_000),
+            ([250, 255, 219], 145_000),
+            ([99, 215, 239], 145_000),
+            ([255, 129, 0], 72_000),
+            ([255, 249, 220], 72_000),
+            ([158, 230, 255], 72_000),
+        ] {
+            let count = pixels.as_slice().iter().filter(|p| [p.r, p.g, p.b] == rgb).count();
+            assert!(count >= minimum, "{width}×{height} missing drawer fill {rgb:?} ({count})");
+        }
+    }
 }
 
 use quack::ui::{
@@ -76,7 +85,10 @@ fn capture(screen: &impl Screen, name: &str, size: (u32, u32)) -> SharedPixelBuf
     let pixels = Screen::window(screen).take_snapshot().unwrap();
     assert_eq!((pixels.width(), pixels.height()), size, "{name}");
     let expected_shell = match name {
+        "music-cover" | "music-lyrics" => None,
         "apps-night" => Some([0, 0, 0]),
+        "cameras-choose" | "cameras-views" => Some([7, 6, 6]),
+        "cameras-remove" => None,
         "apps-alabaster" => Some([235, 231, 220]),
         "sound-stage" | "sound-stage-controls" | "sound-stage-shell-he"
         | "video" | "cameras-expanded" | "climate" => None,
@@ -87,10 +99,37 @@ fn capture(screen: &impl Screen, name: &str, size: (u32, u32)) -> SharedPixelBuf
         assert_eq!([corner.r, corner.g, corner.b], expected, "{name} shell");
     }
     let role_coverage = match name {
-        "music-lyrics" | "music-cover" => Some(([45, 41, 37], 100_000)),
-        "weather" => Some(([99, 215, 239], 150_000)),
-        "smart-home" => Some(([255, 218, 135], 100_000)),
-        "sounds-home" => Some(([255, 218, 135], 30_000)),
+        "music-lyrics" | "music-cover" => {
+            let tint = pixels.as_slice().iter().filter(|p| p.b.saturating_sub(p.r) > 14 && p.b <= 100).count();
+            assert!(tint > 100_000, "{name} should carry the blue artwork tint");
+            None
+        }
+        "weather" => {
+            let sky = pixels.as_slice().iter().filter(|p| p.b.saturating_sub(p.r) > 50 && p.g > p.r).count();
+            let sun = pixels.as_slice().iter().filter(|p| [p.r, p.g, p.b] == [255, 223, 142]).count();
+            assert!(sky > 150_000 && sun > 18_000, "sunny weather needs a sky and sun, got {sky} / {sun}");
+            None
+        },
+        "smart-home" => {
+            let warm = pixels
+                .as_slice()
+                .iter()
+                .filter(|p| p.r > 218 && p.g > 160 && p.r > p.g && p.g.saturating_sub(p.b) > 45)
+                .count();
+            assert!(warm > 150_000, "the active lamp must read as warm at a distance");
+            None
+        }
+        "sounds-home" => {
+            // Keep Play prominent against the photo, with the three library
+            // actions sharing one quiet surface underneath.
+            let dock = pixels.as_slice().chunks_exact(size.0 as usize)
+                .skip(size.1 as usize - 125)
+                .flatten()
+                .filter(|p| [p.r, p.g, p.b] == [45, 41, 37])
+                .count();
+            assert!(dock > 50_000, "{name} needs a continuous library dock, got {dock}");
+            Some(([255, 218, 135], 5_000))
+        }
         "sound-stage-controls" => Some(([255, 218, 135], 16_000)),
         "cameras-split" => Some(([255, 218, 135], 9_000)),
         _ => None,
@@ -271,40 +310,57 @@ fn weather(w: &impl Screen, size: (u32, u32)) {
     });
     w.set_page("weather");
     capture(w, "weather", size);
-    // The forecast switch precedes the clock and talk key, or just the key in portrait.
-    let switch_x = size.0 as f32 - if size.0 > size.1 { 290.0 } else { 164.0 };
-    tap(w.window(), switch_x, 44.0);
+    let find = |role: &str, label: &str| {
+        let (tree, _) = w.qa_ui_tree();
+        tree["elements"].as_array().unwrap().iter()
+            .find(|el| el["role"] == role && el["label"] == label).cloned()
+    };
+    let press = |label: &str| {
+        let el = find("Button", label).unwrap_or_else(|| panic!("missing {label}"));
+        tap(w.window(), el["center"][0].as_f64().unwrap() as f32, el["center"][1].as_f64().unwrap() as f32);
+    };
+    assert!(find("Button", "Hourly").is_some());
+    press("5 days");
     capture(w, "weather-daily", size);
-    tap(w.window(), size.0 as f32 * 0.12, size.1 as f32 * 0.89);
-    let detail = capture(w, "weather-day-limited", size);
-    assert!(
-        detail
-            .as_slice()
-            .iter()
-            .any(|p| [p.r, p.g, p.b] == [158, 230, 255]),
-        "day detail rain card"
-    );
-    tap(w.window(), 48.0, 36.0);
-    tap(w.window(), size.0 as f32 * 0.69, size.1 as f32 * 0.89);
+    press("Daily forecast, Today");
+    capture(w, "weather-day-limited", size);
+    assert!(find("Text", "Hourly data unavailable").is_some());
+    assert!(find("Text", "20%").is_some() && find("Text", "06:32 – 16:41").is_some());
+    assert!(find("Text", "UV 5").is_none());
+    press("Back to Weather");
+    press("Daily forecast, Tue");
     let populated = capture(w, "weather-day-shell", size);
-    let (top, bottom) = if size.0 == 800 { (683, 957) } else { (452, 611) };
-    for x in [24, size.0-25] {
-        for y in [top, bottom] {
-            let p = populated.as_slice()[(y*size.0+x) as usize];
-            assert_eq!([p.r,p.g,p.b], [36,33,30], "hourly strip corner ({x},{y})");
+    assert!(find("Text", "UV 5").is_some() && find("Text", "Hourly data unavailable").is_none());
+    let hour = find("Text", "Hourly forecast, 07:00").expect("selected day hourly strip");
+    let bounds = &hour["bounds"];
+    let x = bounds[0].as_f64().unwrap().round() as u32;
+    let y = bounds[1].as_f64().unwrap().round() as u32;
+    let h = bounds[3].as_f64().unwrap().round() as u32;
+    assert!(h >= 112 && y + h < size.1);
+    let rgb = |x, y| {
+        let p = populated.as_slice()[(y * size.0 + x) as usize];
+        [p.r, p.g, p.b]
+    };
+    // The hourly strip is one rounded surface. Inspect its open edge and both outer corners.
+    for side in [x, size.0 - 1 - x] {
+        for row in [y, y + h - 1] {
+            assert_eq!(rgb(side, row), [36, 33, 30], "hourly strip corner ({side},{row})");
         }
     }
-    let edge = populated.as_slice()[(top*size.0+50) as usize];
-    assert_eq!([edge.r,edge.g,edge.b], [255,249,220]);
-    let has_uv_card = |pixels: &SharedPixelBuffer<Rgba8Pixel>| pixels.as_slice().iter()
-        .any(|p| [p.r, p.g, p.b] == [250, 255, 219]);
-    assert!(has_uv_card(&populated) && !has_uv_card(&detail), "UV belongs to the selected day");
+    assert_eq!(rgb(size.0 - x - 64, y + 4), [45, 41, 37]);
 }
 
 #[cfg(target_os = "linux")]
 fn cameras(w: &impl Screen, size: (u32, u32)) {
-    use quack::cameras::{CameraWallTile, CameraWallView};
-    use quack_agent::cameras::CameraStatus;
+    use quack::cameras::{CameraChoiceView, CameraWallTile, CameraWallView};
+    use quack_agent::cameras::{CameraLayout, CameraPreset, CameraStatus};
+    let press = |label: &str| {
+        let (tree, _) = w.qa_ui_tree();
+        let el = tree["elements"].as_array().unwrap().iter()
+            .find(|el| el["role"] == "Button" && el["label"] == label)
+            .unwrap_or_else(|| panic!("missing camera button {label}"));
+        tap(w.window(), el["center"][0].as_f64().unwrap() as f32, el["center"][1].as_f64().unwrap() as f32);
+    };
     let tiles = || {
         [
             ("nursery", "Nursery", "youtube/airplay-cover.png"),
@@ -329,10 +385,27 @@ fn cameras(w: &impl Screen, size: (u32, u32)) {
     };
     let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let observed = actions.clone();
-    w.on_camera_action(move |action, slot, _| observed.borrow_mut().push((action, slot)));
+    let ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = ids.clone();
+    w.on_camera_action(move |action, slot, id| {
+        if !id.is_empty() { seen.borrow_mut().push((action.clone(), slot, id)); }
+        observed.borrow_mut().push((action, slot));
+    });
     w.set_camera_wall(&wall(Vec::from(tiles()), 2));
     w.set_page("cameras");
     capture(w, "cameras-split", size);
+    press("Entrance · Muted");
+    assert!(actions.borrow().contains(&("solo".into(), 1)));
+    let mut mix = wall(Vec::from(tiles()), 2);
+    mix.tiles[1].unmuted = true;
+    w.set_camera_wall(&mix);
+    capture(w, "cameras-mix", size);
+    press("Keep on");
+    assert!(actions.borrow().contains(&("monitor".into(), 0)));
+    mix.constant_monitor = false;
+    w.set_camera_wall(&mix);
+    capture(w, "cameras-dim", size);
+    w.set_camera_wall(&wall(Vec::from(tiles()), 2));
     let (x, y) = if size.0 > size.1 {
         (0.75, 0.5)
     } else {
@@ -355,7 +428,12 @@ fn cameras(w: &impl Screen, size: (u32, u32)) {
     let overview = capture(w, "cameras-single", size);
     tap(w.window(), center.0, center.1);
     let fit = w.window().take_snapshot().unwrap();
-    assert!(fit.as_bytes() == expanded.as_bytes(), "both paths should show the same full frame");
+    // The return label changes with the path. The fitted picture stays identical.
+    let below_label = (size.0 * 112 * 4) as usize;
+    assert!(
+        fit.as_bytes()[below_label..] == expanded.as_bytes()[below_label..],
+        "both paths should show the same full frame"
+    );
     assert!(fit.as_bytes() != overview.as_bytes(), "the camera header must disappear");
     tap(w.window(), center.0, center.1);
     let restored = w.window().take_snapshot().unwrap();
@@ -370,8 +448,59 @@ fn cameras(w: &impl Screen, size: (u32, u32)) {
         tile.unmuted = false;
         grid.push(tile);
     }
-    w.set_camera_wall(&wall(grid, 4));
+    let mut view = wall(grid, 4);
+    w.set_camera_wall(&view);
     capture(w, "cameras-four", size);
+    view.layout = 3;
+    w.set_camera_wall(&view);
+    capture(w, "cameras-three", size);
+    view.layout = 4;
+    view.tiles[1].status = CameraStatus::Asleep;
+    view.tiles[2].status = CameraStatus::Connecting;
+    view.tiles[3].status = CameraStatus::Snapshot;
+    w.set_camera_wall(&view);
+    capture(w, "cameras-wait", size);
+    press("Entrance");
+    assert!(actions.borrow().contains(&("retry".into(), 1)));
+
+    let mut covered = SharedPixelBuffer::new(120, 80);
+    covered.make_mut_slice().fill(Rgba8Pixel { r: 255, g: 0, b: 251, a: 255 });
+    let no_stale_frame = |pixels: &SharedPixelBuffer<Rgba8Pixel>| {
+        assert!(!pixels.as_slice().iter().any(|p| p.r > 248 && p.g < 8 && p.b > 245),
+            "the covered camera exposed its buffered frame");
+    };
+    view.tiles[0].status = CameraStatus::Snapshot;
+    view.tiles[1].status = CameraStatus::Offline;
+    view.tiles[1].retry_seconds = 8;
+    view.tiles[2].status = CameraStatus::ShutterClosed;
+    view.tiles[2].frame = Some(covered);
+    view.choices = view.tiles.iter().map(|tile| CameraChoiceView {
+        id: tile.id.clone(), name: tile.name.clone(), room: String::new(), show_room_header: false,
+        badge: String::new(), status: tile.status, thumbnail: tile.frame.clone(),
+    }).collect();
+    view.tiles.pop();
+    view.presets = vec![CameraPreset {
+        id: "two".into(), name: "Nursery + Entrance".into(), layout: CameraLayout::TwoUp,
+        slots: vec!["nursery".into(), "entrance".into()], unmuted: vec!["nursery".into()],
+    }];
+    w.set_camera_wall(&view);
+    no_stale_frame(&capture(w, "cameras-errors", size));
+    press("Garden");
+    no_stale_frame(&capture(w, "cameras-choose", size));
+    press("Tile 2");
+    press("Choose Living room");
+    assert!(ids.borrow().contains(&("select".into(), 1, "living".into())));
+    press("Sources");
+    press("Saved views");
+    capture(w, "cameras-views", size);
+    press("Remove Nursery + Entrance");
+    capture(w, "cameras-remove", size);
+    press("Cancel");
+    assert!(!ids.borrow().iter().any(|(action, _, _)| action == "preset_delete"));
+    press("Remove Nursery + Entrance");
+    press("Remove");
+    assert_eq!(ids.borrow().last(), Some(&("preset_delete".into(), 0, "two".into())));
+    press("Done");
 }
 
 fn sound_packs() -> [SoundPackTileView; 6] {
@@ -454,7 +583,7 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
     assert_eq!(w.sounds_visible_count(), 3);
     let (open, opened) = std::sync::mpsc::channel();
     w.on_sounds_pack_opened(move |id| open.send(id).unwrap());
-    // All sounds occupies the leading tile in the bottom row in either orientation.
+    // All sounds is the leading key on the shared dock in either orientation.
     tap(w.window(), 140.0, size.1 as f32 - 112.0);
     capture(w, "sounds", size);
     slint::platform::update_timers_and_animations();
@@ -482,9 +611,9 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
     let pending_y = first_y + (3 / cols) as f32 * (card_h + gap);
     let filled = |fraction: f32| {
         let x = (pending_x + fraction * (card_w - 100.0)).round() as usize;
-        let y = (pending_y + 37.0).round() as usize;
+        let y = (pending_y + card_h / 2.0 - 35.0).round() as usize;
         let p = library.as_slice()[y * w_px + x];
-        [p.r, p.g, p.b] == [38, 51, 55]
+        [p.r, p.g, p.b] == [99, 215, 239]
     };
     assert!(filled(0.25) && !filled(-0.25), "RTL progress starts at the right edge {size:?}");
     tap(w.window(), pending_x, pending_y);
@@ -579,20 +708,27 @@ fn render_apps(w: &impl Screen, size: (u32, u32)) {
     w.set_youtube_browse(&videos, "All");
     w.set_page("youtube");
     let browse = capture(w, "youtube", size);
-    let grid_top = 144u32;
+    let grid_top = 190u32;
+    let card_w = (size.0 - 48 - 16) / 2;
     let card_h = if size.0 > size.1 {
         (size.1 - grid_top - 24 - 16) / 2
     } else {
-        let card_w = (size.0 - 48 - 16) / 2;
-        ((card_w * 9 + 8) / 16) + 92
+        (card_w * 82 + 50) / 100
     };
-    let row_end = grid_top + card_h;
-    let footer = browse.as_slice()[((row_end - 82) * size.0 + 90) as usize];
-    assert_eq!(
-        [footer.r, footer.g, footer.b],
-        [45, 41, 37],
-        "YouTube footer begins below its photo"
-    );
+    // The title and channel now sit on a dark gradient over the photo.
+    // Verify both text baselines, including the narrower two-line portrait title.
+    let row_end = (grid_top + card_h) as usize;
+    let text_ink = |top: usize, end: usize| {
+        browse.as_slice().chunks_exact(size.0 as usize)
+            .take(end).skip(top)
+            .flat_map(|row| &row[46..card_w as usize])
+            .filter(|p| p.r > 225 && p.g > 225 && p.b > 225)
+            .count()
+    };
+    assert!(text_ink(row_end - 123, row_end - 48) > 300, "YouTube title must be visible");
+    assert!(text_ink(row_end - 48, row_end - 18) > 100, "YouTube channel must be visible");
+    let footer = browse.as_slice()[(row_end - 12) * size.0 as usize + 90];
+    assert!(footer.r < 90 && footer.g < 90 && footer.b < 90, "darken the photo under the labels");
     w.set_youtube_playback(
         true,
         packs[2].thumb.clone(),
@@ -690,6 +826,15 @@ slint::slint! {
         in-out property <string> undone;
         if root.page == "sounds-framed": QuackSoundsLibrary { packs: root.packs; pack-framing: root.framing; still: true; }
         if root.page == "launcher": QuackAppsLauncher { clock: "07:24"; ha-configured: true; cameras-available: true; still: true; }
+        in property <bool> test-lock-permission;
+        in-out property <bool> reviewing-lock;
+        in-out property <string> lock-event;
+        if root.page == "lock-test": QuackMintHomeApp {
+            clock: "07:24"; connection: "ready"; still: true; devices: root.devices;
+            locks-controllable: root.test-lock-permission;
+            confirm-open <=> root.reviewing-lock;
+            lock-confirmed(id, locked) => { root.lock-event = (locked ? "lock " : "unlock ") + id; }
+        }
         if root.page == "smart-home-scene": QuackMintHomeApp {
             clock: "07:24"; connection: "ready"; still: true; devices: root.devices;
             scenes: [{id:"dinner",name:"Dinner",active:true},{id:"movie",name:"Movie"},{id:"night",name:"Goodnight"},{id:"off",name:"All off"}];
@@ -756,6 +901,56 @@ fn night_and_reduced_motion_freeze_casa_and_mirror() {
         slint::platform::update_timers_and_animations();
         let settled = fixture.window().take_snapshot().unwrap();
         assert!(shifted.as_bytes() == settled.as_bytes(), "Casa must finish on frame one (night={night})");
+    }
+}
+
+#[test]
+fn lock_dialog_requires_permission_and_a_current_explicit_confirmation() {
+    use slint::{ComponentHandle, ModelRc};
+    let display = quack::ui::platform_fb::install().unwrap();
+    let fixture = AppInputFixture::new().unwrap();
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    fixture.set_page("lock-test".into());
+    fixture.set_devices(ModelRc::from(&[MintDevice {
+        id: "entry".into(),
+        name: "Front Door".into(),
+        room: "Hallway".into(),
+        kind: "lock".into(),
+        available: true,
+        on: true,
+        level: -1,
+        ..Default::default()
+    }][..]));
+    for (orientation, width, height) in [("landscape", 1280, 800), ("portrait", 800, 1280)] {
+        display.set_size(slint::PhysicalSize::new(width, height));
+        fixture.set_test_lock_permission(false);
+        fixture.set_lock_event("".into());
+        fixture.window().take_snapshot().unwrap();
+        let door = || tap(fixture.window(), 155.0, 287.0);
+        let confirm = || tap(fixture.window(), width as f32 / 2.0 + 100.0, height as f32 / 2.0 + 120.0);
+        door();
+        assert!(!fixture.get_reviewing_lock());
+        fixture.set_test_lock_permission(true);
+        door();
+        let pixels = fixture.window().take_snapshot().unwrap();
+        assert!(fixture.get_reviewing_lock());
+        image::save_buffer(
+            dir.join(format!("house-{orientation}-lock.png")),
+            pixels.as_bytes(), width, height, image::ColorType::Rgba8,
+        ).unwrap();
+        fixture.set_test_lock_permission(false);
+        slint::platform::update_timers_and_animations();
+        assert!(!fixture.get_reviewing_lock());
+        confirm();
+        assert_eq!(fixture.get_lock_event().as_str(), "");
+        fixture.set_test_lock_permission(true);
+        door();
+        fixture.window().take_snapshot().unwrap();
+        assert!(fixture.get_reviewing_lock());
+        confirm();
+        assert_eq!(fixture.get_lock_event().as_str(), "unlock entry");
+        assert!(!fixture.get_reviewing_lock());
     }
 }
 
@@ -909,7 +1104,7 @@ fn native_app_bound_inputs() {
         fixture.window().take_snapshot().unwrap();
         tap(fixture.window(), 36.0, 39.0);
         assert_eq!(fixture.get_undone().as_str(), "dismiss");
-        tap(fixture.window(), 100.0, 39.0);
+        tap(fixture.window(), 178.0, 52.0);
         assert_eq!(fixture.get_undone().as_str(), "play");
         for name in [
             "launcher",
@@ -942,25 +1137,24 @@ fn native_app_bound_inputs() {
                 let receipt = format!("scene-{orientation}");
                 fixture.set_receipt(receipt.as_str().into());
                 fixture.set_undone("".into());
-                tap(fixture.window(), width as f32 - 75.0, 102.0);
+                tap(fixture.window(), width as f32 / 2.0 + 263.0, height as f32 - 174.0);
                 assert_eq!(fixture.get_undone().as_str(), receipt);
             }
             if name == "weather-day" {
-                for rgb in [
-                    [158, 230, 255],
-                    [255, 218, 135],
-                    [255, 249, 220],
-                    [250, 255, 219],
-                ] {
-                    assert!(
-                        pixels
-                            .as_slice()
-                            .iter()
-                            .filter(|p| [p.r, p.g, p.b] == rgb)
-                            .count()
-                            > 7000,
-                        "{orientation} metric {rgb:?}"
-                    );
+                let top = height - if width == 800 { 310 } else { 176 };
+                // The four readings have independent rounded panels and a legible text value.
+                for n in 0..4 {
+                    let (cols, h) = if width == 800 { (2, 137) } else { (4, 152) };
+                    let cell = (width - 48 - (cols - 1) * 12) / cols;
+                    let x = 24 + n % cols * (cell + 12);
+                    let y = top + n / cols * (h + 12);
+                    let area = pixels.as_slice().chunks_exact(width as usize)
+                        .skip(y as usize).take(h as usize)
+                        .flat_map(|row| &row[x as usize..(x + cell) as usize]);
+                    assert!(area.clone().filter(|p| [p.r,p.g,p.b] == [45,41,37]).count() > 7000,
+                        "{orientation}: metric {n} missing surface");
+                    assert!(area.filter(|p| p.r > 180 && p.b > 150).count() > 180,
+                        "{orientation}: metric {n} missing reading");
                 }
             }
         }

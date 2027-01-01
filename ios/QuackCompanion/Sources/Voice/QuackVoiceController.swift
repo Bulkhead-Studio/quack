@@ -319,15 +319,14 @@ final class QuackVoiceController {
     }
 
     func undoToolBadge(_ badge: VoiceToolBadge) async {
-        guard let undoPrompt = badge.undoPrompt, !badge.isUndone else { return }
-        if let idx = toolBadges.firstIndex(where: { $0.id == badge.id }) {
-            toolBadges[idx].isUndone = true
-            toolBadges[idx].timerEndDate = nil
-        }
+        guard badge.canRequestUndo(in: toolBadges, at: .now),
+              let undoPrompt = badge.undoPrompt, let index = toolBadges.firstIndex(of: badge) else { return }
+        toolBadges[index].isUndone = true
+        toolBadges[index].timerEndDate = nil
         haptics.playCancel()
         syncLiveActivity()
         if isDemoMode {
-            outputCaption = "Undone: \(badge.displayLabel)."
+            outputCaption = badge.timerEndDate == nil ? "Undone" : "\(badge.displayLabel) timer canceled."
             return
         }
         await sendText(undoPrompt)
@@ -376,6 +375,11 @@ final class QuackVoiceController {
             return
         }
         backend?.interrupt()
+    }
+
+    func dismissNotice() {
+        if phase == .error { stop() }
+        errorMessage = nil
     }
 
     func stop() {
@@ -438,7 +442,7 @@ final class QuackVoiceController {
         stopCameraVision()
         micLevel = 0
         outputLevel = 0
-        errorMessage = "Microphone stopped responding. Tap Talk to try again."
+        errorMessage = "The microphone stopped responding."
         phase = .error
         haptics.playToolDone(succeeded: false)
         syncLiveActivity(urgent: true)

@@ -12,6 +12,28 @@ public enum QuackVoicePhase: String, Codable, Hashable, Sendable {
     case speaking
     case error
 
+    public var stageLabel: String {
+        switch self {
+        case .idle: "Ready"
+        case .connecting: "Connecting"
+        case .listening: "Listening"
+        case .thinking: "Thinking"
+        case .speaking: "Speaking"
+        case .error: "Couldn’t connect"
+        }
+    }
+
+    public var actionLabel: String {
+        switch self {
+        case .idle: "Start talking"
+        case .connecting: "Cancel connection"
+        case .listening: "Stop listening"
+        case .thinking: "Stop request"
+        case .speaking: "Interrupt"
+        case .error: "Try again"
+        }
+    }
+
     public var isActive: Bool {
         switch self {
         case .connecting, .listening, .thinking, .speaking:
@@ -194,6 +216,18 @@ public struct VoiceToolBadge: Hashable, Sendable, Identifiable {
             return timerLabel
         }
         return tool.replacingOccurrences(of: ".", with: " ").capitalized
+    }
+
+    /// A request such as "undo the last change" belongs to just one card.
+    /// Check the live list at release as well as when drawing the action.
+    public func canRequestUndo(in badges: [Self], at now: Date) -> Bool {
+        guard isCompleted, succeeded, !isUndone, let undoPrompt, !undoPrompt.isEmpty else { return false }
+        if let timerEndDate, timerEndDate <= now { return false }
+        let unnamedTimer = tool == "timer.set" && (timerLabel ?? "").isEmpty
+        return badges.last { other in
+            guard other.isCompleted && other.succeeded else { return false }
+            return unnamedTimer ? other.tool == tool : other.undoPrompt == undoPrompt
+        } == self
     }
 
     /// Deterministic 1-tap undo instruction for reversible home, sound, media, and timer actions.

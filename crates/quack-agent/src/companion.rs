@@ -551,6 +551,11 @@ impl CompanionServerHandle {
         sync_ai_auth_flock(&self.state).await;
     }
 
+    /// The name advertised to nearby phones can differ from the media receiver name.
+    pub fn display_name(&self) -> &str {
+        &self.state.config.friendly_name
+    }
+
     pub fn snapshot(&self) -> CompanionUiSnapshot {
         self.state.snapshot()
     }
@@ -2350,6 +2355,7 @@ async fn dispatch_request(
         }
         ("GET", "/api/photos/synced") => handle_photos_synced(state, req).await,
         ("GET", "/api/photos/thumb") => handle_photos_thumb(state, req).await,
+        ("GET", "/api/sounds/thumb") => handle_sound_thumb(state, req).await,
         ("POST", "/api/photos/upload") => handle_photos_upload(state, req).await,
         ("POST", "/api/photos/metadata") => handle_photos_metadata(state, req).await,
         ("POST", "/api/photos/focal") => handle_photos_focal(state, req).await,
@@ -3007,6 +3013,10 @@ async fn handle_get_state(
             "screensaver": screensaver.output,
             "timers": timers.output,
             "music": music.output,
+            "active_sound": rt.ctx.sounds.active().map(|sound| json!({
+                "pack_id": sound.pack_id,
+                "title": sound.title,
+            })),
             "wake": wake.output,
             "auth": auth,
             "ai_config": ai_config_val,
@@ -3461,6 +3471,50 @@ fn remove_contained_photo_pair(album_dir: &Path, filename: &str) {
     if let Some(meta_canon) = resolve_contained_album_file(album_dir, &meta_name) {
         let _ = std::fs::remove_file(meta_canon);
     }
+}
+
+/// Only serve indexed artwork from the installed pack. The browser supplies a catalog ID,
+/// never a filename. Browsing an evicted pack must not fetch or rehydrate it.
+async fn handle_sound_thumb(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
+    let Some(id) = parse_query(&req.query).remove("id") else {
+        return HttpResponse::json("400 Bad Request", json!({"error": "missing sound ID"}));
+    };
+    let runtime = state.runtime.clone();
+    let found = tokio::task::spawn_blocking(move || {
+        const LIMIT: u64 = 1024 * 1024;
+        let record = runtime.ctx.pack_index.get(&id).ok()??;
+        let root = runtime.ctx.sounds_pipeline.installed_dir().canonicalize().ok()?;
+        let pack = Path::new(record.local_path.as_ref()?).canonicalize().ok()?;
+        let thumb = Path::new(record.thumb_path.as_ref()?).canonicalize().ok()?;
+        if pack.parent() != Some(root.as_path()) || !thumb.starts_with(&pack) || !thumb.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(thumb).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > LIMIT {
+            return None;
+        }
+        crate::screensaver::validate_image_dimensions(&bytes).ok()?;
+        let content_type = match image::guess_format(&bytes).ok()? {
+            image::ImageFormat::Jpeg => "image/jpeg",
+            image::ImageFormat::Png => "image/png",
+            image::ImageFormat::WebP => "image/webp",
+            _ => return None,
+        };
+        Some(HttpResponse {
+            status: "200 OK",
+            content_type,
+            body: bytes,
+            is_api: false,
+            is_html: false,
+            set_cookie: None,
+            extra_headers: vec![("Cache-Control".into(), "private, no-cache".into())],
+        })
+    })
+    .await;
+    found.ok().flatten().unwrap_or_else(|| {
+        HttpResponse::json("404 Not Found", json!({"error": "sound cover unavailable"}))
+    })
 }
 
 async fn handle_photos_thumb(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
@@ -9757,6 +9811,43 @@ mod tests {
         assert_eq!(mdns_fqdn("Kitchen"), expected);
         assert_eq!(mdns_fqdn(&format!("kitchen.{MDNS_TLD}.")), expected);
         assert_eq!(mdns_fqdn("my_room!"), format!("my-room.{MDNS_TLD}"));
+    }
+
+    #[tokio::test]
+    async fn companion_sound_covers_are_paired_local_and_scoped_to_the_indexed_pack() {
+        let dir = tempdir().unwrap();
+        let (rt, handle, dirty) = spawn_test_server(dir.path()).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{}/api/sounds/thumb?id=duck", handle.local_addr());
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+        let token = pair_via_qr(&handle, &client).await;
+        let pack = rt.ctx.sounds_pipeline.installed_dir().join("duck");
+        std::fs::create_dir_all(&pack).unwrap();
+        let thumb = pack.join("thumb.png");
+        let png = make_png_bytes(16, 12);
+        std::fs::write(&thumb, &png).unwrap();
+        let index = |path: &Path| {
+            rt.ctx.pack_index.mark_rehydrated(
+                "duck", pack.to_str().unwrap(), path.to_str(), png.len() as u64, 0,
+            ).unwrap();
+        };
+        index(&thumb);
+        dirty.store(false, Ordering::Release);
+        let fetch = || client.get(&url).bearer_auth(&token).send();
+        let response = fetch().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "image/png");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), png.as_slice());
+        assert!(rt.ctx.sounds.active().is_none());
+        assert!(!dirty.load(Ordering::Acquire));
+        let outside = dir.path().join("other.png");
+        std::fs::write(&outside, &png).unwrap();
+        index(&outside);
+        assert_eq!(fetch().await.unwrap().status(), 404);
+        std::fs::write(&thumb, b"unavailable").unwrap();
+        index(&thumb);
+        assert_eq!(fetch().await.unwrap().status(), 404);
+        handle.shutdown();
     }
 
     #[tokio::test]

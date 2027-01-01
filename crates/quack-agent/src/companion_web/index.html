@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#000000">
+  <meta name="theme-color" content="#24211e">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Quack Companion</title>
@@ -17,61 +17,91 @@
   <script defer src="/app.js"></script>
 </head>
 <body>
+  <svg class="symbols" aria-hidden="true" width="0" height="0">
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 4l-8 8 8 8"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 5v6h-6M20 11a8.5 8.5 0 1 0-1.7 6"/></symbol>
+    <symbol id="i-display" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v3m-4 0h8"/></symbol>
+    <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2 8a15 15 0 0 1 20 0M5.5 12a10 10 0 0 1 13 0M9 16a5 5 0 0 1 6 0M12 20h.01"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4L19 5"/></symbol>
+    <symbol id="i-wave" viewBox="0 0 24 24"><path d="M3 10v4m4.5-8v12M12 3v18m4.5-13v8m4.5-6v4"/></symbol>
+    <symbol id="i-photo" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m4 17 4-4 4 3 4-5 5 5"/></symbol>
+    <symbol id="i-music" viewBox="0 0 24 24"><path d="M9 17V6l11-2v11M9 10l11-2"/><ellipse cx="6" cy="18" rx="3" ry="2.5"/><ellipse cx="17" cy="16" rx="3" ry="2.5"/></symbol>
+    <symbol id="i-events" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18M8 14h1m3 0h1m3 0h1m-9 3h1m3 0h1"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8m-8 4h8m-8 4h4"/></symbol>
+    <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M9 8 7 10a5 5 0 0 0 7 7l2-2M15 16l2-2a5 5 0 0 0-7-7L8 9" transform="rotate(90 12 12) scale(1.25) translate(-2.4 -2.4)"/></symbol>
+    <symbol id="i-backup" viewBox="0 0 24 24"><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4M12 3v13m-5-5 5 5 5-5"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 2 2.8 7.2L22 12l-7.2 2.8L12 22l-2.8-7.2L2 12l7.2-2.8z"/></symbol>
+  </svg>
   <header class="topbar">
+    <img class="brand-mark" src="/icon.svg" width="28" height="28" alt="">
+    <button id="btn-back" class="icon-btn hidden" type="button" aria-label="Back"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg></button>
     <div class="brand">
-      <img class="brand-mark" src="/icon.svg" width="28" height="28" alt="" aria-hidden="true">
       <span class="status-dot" id="status-dot" aria-hidden="true"></span>
-      <div class="brand-text">
-        <h1 id="unit-name">Quack</h1>
-        <p id="unit-subtitle" class="muted small m-0">Local Companion</p>
-      </div>
+      <h1 id="unit-name">Quack</h1>
+      <span id="unit-subtitle" class="sr-only"></span>
     </div>
     <div class="topbar-actions">
-      <button id="btn-switch-unit" class="btn btn-ghost btn-sm hidden" type="button">Switch Unit</button>
-      <button id="btn-refresh" class="btn btn-ghost btn-sm hidden" type="button">Refresh</button>
+      <button id="btn-switch-unit" class="btn btn-ghost btn-sm hidden" type="button">Switch</button>
+      <button id="btn-refresh" class="icon-btn hidden" type="button" aria-label="Refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
     </div>
   </header>
 
   <main class="container">
-    <section id="session-expired-banner" class="alert-banner alert-warn hidden" role="alert">
-      <div class="alert-body">
-        <strong>Session expired</strong>
-        <span id="session-expired-message">Pair this phone again to reconnect to your display.</span>
-      </div>
-    </section>
-
-    <section id="pairing-gate" class="card gate-card">
-      <div class="gate-badge">Local Pairing</div>
-      <h2 id="pair-heading" class="gate-title">Connect to <span id="pair-unit-name">Quack</span></h2>
-      <p class="muted" id="pair-description">
-        Pair directly over your local Wi-Fi. No cloud account required.
-      </p>
-
+    <section id="pairing-gate">
       <div id="pair-idle">
-        <div class="field">
-          <label for="pair-device-name">This device name</label>
-          <input id="pair-device-name" type="text" maxlength="48" placeholder="My Phone">
+        <div id="pair-intro">
+          <h2 class="page-title">Connect to <span id="pair-unit-name">Quack</span></h2>
+          <div class="intro">
+            <svg class="icon" aria-hidden="true"><use href="#i-wifi"/></svg>
+            <h3>Pair on this Wi-Fi</h3>
+            <p>Keep <span data-room></span> in view. You’ll confirm the request on its screen.</p>
+          </div>
         </div>
-        <button id="btn-pair-request" class="btn btn-primary btn-block" type="button">
-          Pair with <span id="pair-btn-name">Quack</span>
-        </button>
-
+        <div id="session-expired-banner" class="hidden" role="alert">
+          <h2 class="page-title">Reconnect</h2>
+          <div class="intro">
+            <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>
+            <h3>Your session expired</h3>
+            <p>Pair this browser again to control <span data-room></span>.</p>
+          </div>
+        </div>
+        <div class="card">
+          <div class="field">
+            <label for="pair-device-name">Device name</label>
+            <input id="pair-device-name" type="text" maxlength="48" placeholder="My phone">
+          </div>
+          <button id="btn-pair-request" class="btn btn-primary btn-block" type="button">Request pairing code</button>
+        </div>
         <details class="manual-pair">
-          <summary class="muted small">Have a QR pairing code?</summary>
+          <summary>Use a QR pairing code</summary>
           <div class="row gap-sm mt-sm">
-            <input id="manual-pair-code" type="text" placeholder="Paste code" autocomplete="off">
-            <button id="btn-manual-claim" class="btn btn-secondary" type="button">Claim</button>
+            <input id="manual-pair-code" type="text" aria-label="QR pairing code" placeholder="Paste code" autocomplete="off">
+            <button id="btn-manual-claim" class="btn btn-secondary" type="button">Pair</button>
           </div>
         </details>
       </div>
 
       <div id="pair-pending" class="hidden">
-        <p class="muted small">Confirm this code on the display screen:</p>
-        <div id="pair-code-display" class="pair-code">--- ---</div>
-        <p class="muted small" id="pair-countdown">Waiting for tap approval…</p>
-        <button id="btn-pair-cancel" class="btn btn-ghost btn-block mt-sm" type="button">Cancel</button>
+        <h2 class="page-title" tabindex="-1">Pair <span data-room></span></h2>
+        <div class="intro">
+          <svg class="icon" aria-hidden="true"><use href="#i-display"/></svg>
+          <h3>Check both screens</h3>
+          <p>Match the six digits, then tap Approve on the display.</p>
+        </div>
+        <div id="pair-code-display" class="split-flap pair-code" dir="ltr" aria-hidden="true"><span></span> <span></span></div>
+        <span id="pair-code-description" class="sr-only" dir="ltr" role="status"></span>
+        <div class="card">
+          <div class="card-head">
+            <strong>Waiting for approval</strong>
+            <span class="pill" id="pair-countdown"></span>
+          </div>
+          <progress id="pair-progress" aria-label="Time left to approve"></progress>
+        </div>
+        <button id="btn-pair-cancel" class="btn btn-secondary btn-block" type="button">Cancel pairing</button>
       </div>
-
       <p id="pair-error" class="alert-banner alert-error hidden mt-sm" role="alert"></p>
     </section>
 
@@ -86,22 +116,23 @@
 
       <!-- HOME TAB -->
       <section id="tab-home" class="tab-panel">
+        <h2 class="page-title" tabindex="-1">Room controls</h2>
+        <button class="card timer-summary" type="button" data-page="timers">
+          <span class="timer-line">
+            <svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>
+            <strong id="timer-label">Timers</strong>
+            <span class="timer-number" id="timer-value"></span>
+          </span>
+          <progress id="timer-progress" aria-label="Time left" class="hidden"></progress>
+          <span class="timer-line">
+            <span class="muted small" id="timer-next"></span>
+            <span class="pill" id="timer-link">New timer</span>
+          </span>
+        </button>
         <div class="card">
           <div class="card-head">
-            <h2>Focus</h2>
-            <span class="pill" id="focus-badge">Off</span>
-          </div>
-          <div class="segmented" id="focus-controls">
-            <button class="seg-btn" data-focus="off" type="button">Off</button>
-            <button class="seg-btn" data-focus="do_not_disturb" type="button">Do Not Disturb</button>
-            <button class="seg-btn" data-focus="sleep" type="button">Sleep</button>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Display &amp; Audio</h2>
-            <button id="btn-mute" class="btn btn-ghost btn-sm" type="button">Mute</button>
+            <h2>Sound &amp; display</h2>
+            <button id="btn-mute" class="btn btn-secondary btn-sm" type="button">Mute</button>
           </div>
           <div class="slider-group">
             <label for="range-volume">Volume <span id="val-volume" class="accent-val">50%</span></label>
@@ -111,268 +142,264 @@
             <label for="range-brightness">Brightness <span id="val-brightness" class="accent-val">75%</span></label>
             <input id="range-brightness" type="range" min="5" max="100" value="75">
           </div>
-          <div class="mt-md">
-            <span class="label-text">Clock Face</span>
-            <div class="segmented mt-xs" id="clock-controls">
-              <button class="seg-btn" data-clock="minimal" type="button">Minimal</button>
-              <button class="seg-btn" data-clock="flip" type="button">Flip</button>
-              <button class="seg-btn" data-clock="analog" type="button">Analog</button>
-              <button class="seg-btn" data-clock="night" type="button">Night</button>
-            </div>
-          </div>
-          <div class="mt-md">
-            <span class="label-text">Accent</span>
-            <div class="accent-swatches mt-xs" id="accent-controls" role="group" aria-label="Accent">
-              <button class="accent-swatch active" data-accent="ivory" type="button" title="Ivory" aria-label="Ivory" aria-pressed="true">
-                <span class="swatch-dot" style="--swatch:#efe9df"></span>
-                <span class="swatch-label">Ivory</span>
-              </button>
-              <button class="accent-swatch" data-accent="sage" type="button" title="Sage" aria-label="Sage" aria-pressed="false">
-                <span class="swatch-dot" style="--swatch:#7cc4a0"></span>
-                <span class="swatch-label">Sage</span>
-              </button>
-              <button class="accent-swatch" data-accent="glacier" type="button" title="Glacier" aria-label="Glacier" aria-pressed="false">
-                <span class="swatch-dot" style="--swatch:#84b8e8"></span>
-                <span class="swatch-label">Glacier</span>
-              </button>
-              <button class="accent-swatch" data-accent="amber" type="button" title="Amber" aria-label="Amber" aria-pressed="false">
-                <span class="swatch-dot" style="--swatch:#dfb46c"></span>
-                <span class="swatch-label">Amber</span>
-              </button>
-              <button class="accent-swatch" data-accent="terracotta" type="button" title="Terracotta" aria-label="Terracotta" aria-pressed="false">
-                <span class="swatch-dot" style="--swatch:#e0866c"></span>
-                <span class="swatch-label">Terracotta</span>
-              </button>
-            </div>
-          </div>
         </div>
-
-        <form id="weather-city-form" class="card stack-sm">
-          <div class="card-head">
-            <h2>Weather</h2>
-            <span id="weather-city-current" class="muted small"></span>
-          </div>
-          <div class="field mb-0">
-            <label for="weather-city">Home city</label>
-            <input id="weather-city" type="text" maxlength="100" autocomplete="address-level2" placeholder="Enter city name" required>
-          </div>
-          <div class="row gap-sm wrap">
-            <button id="btn-weather-save" class="btn btn-primary" type="submit">Set Home City</button>
-            <button id="btn-weather-auto" class="btn btn-secondary" type="submit" name="automatic" formnovalidate>Use Automatic</button>
-          </div>
-          <p id="weather-city-status" class="small m-0 hidden" role="status"></p>
-        </form>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Timers</h2>
-            <div class="row gap-xs">
-              <button class="btn btn-secondary btn-sm" data-timer-secs="60" type="button">+1m</button>
-              <button class="btn btn-secondary btn-sm" data-timer-secs="300" type="button">+5m</button>
-              <button class="btn btn-secondary btn-sm" data-timer-secs="600" type="button">+10m</button>
-            </div>
-          </div>
-          <div id="timers-list" class="stack-sm">
-            <p class="muted small m-0">No active timers.</p>
-          </div>
+        <div class="segmented" id="focus-controls" role="group" aria-label="Focus">
+          <button class="seg-btn" data-focus="off" type="button">Off</button>
+          <button class="seg-btn" data-focus="do_not_disturb" type="button">Do not disturb</button>
+          <button class="seg-btn" data-focus="sleep" type="button">Sleep</button>
+        </div>
+        <div class="card link-group">
+          <button type="button" class="link-row" data-page="appearance">
+            <svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> Clock &amp; accent <span class="value" id="clock-current"></span>
+          </button>
+          <button type="button" class="link-row" data-page="weather">
+            <svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg> Weather <span class="value" id="weather-current"></span>
+          </button>
         </div>
       </section>
 
-      <!-- PHOTOS TAB (UNIFIED ALBUMS EXPERIENCE) -->
+      <section id="tab-timers" class="tab-panel hidden" data-parent="home">
+        <h2 class="page-title" tabindex="-1">Timers</h2>
+        <template id="timer-detail">
+          <div class="card timer-detail">
+            <div class="timer-line"><strong></strong><span class="pill"></span></div>
+            <div id="detail-time" tabindex="-1"></div>
+            <progress id="detail-progress" aria-label="Time left"></progress>
+            <button type="button" class="btn btn-danger btn-block mt-md"></button>
+          </div>
+        </template>
+        <div id="timers-list" class="stack-sm"></div>
+        <h3 class="caption">Start a new timer</h3>
+        <div class="equal-actions">
+          <button class="btn btn-secondary" data-timer-secs="60" type="button">1 min</button>
+          <button class="btn btn-secondary" data-timer-secs="300" type="button">5 min</button>
+          <button class="btn btn-secondary" data-timer-secs="600" type="button">10 min</button>
+        </div>
+      </section>
+
+      <section id="tab-appearance" class="tab-panel hidden" data-parent="home">
+        <h2 class="page-title" tabindex="-1">Clock &amp; accent</h2>
+        <div id="clock-preview" class="card" role="img">
+          <div class="split-flap digital-clock" dir="ltr"><span id="clock-hours"></span><span id="clock-minutes"></span></div>
+          <div class="analog-clock"><i></i><i></i></div>
+        </div>
+        <div class="segmented" id="clock-controls" role="group" aria-label="Clock face">
+          <button class="seg-btn" data-clock="flip" type="button">Flip</button>
+          <button class="seg-btn" data-clock="mint_light" type="button">Minimal</button>
+          <button class="seg-btn" data-clock="analog" type="button">Analog</button>
+          <button class="seg-btn" data-clock="night" type="button">Night</button>
+        </div>
+        <h3 class="caption">Palette</h3>
+        <div class="segmented" role="group" aria-label="Palette">
+          <button class="seg-btn" data-accent="citrus" type="button">Citrus</button>
+          <button class="seg-btn" data-accent="alabaster" type="button">Alabaster</button>
+          <button class="seg-btn" data-accent="lagoon" type="button">Lagoon</button>
+        </div>
+        <h3 class="caption">Classic accents</h3>
+        <div class="accent-swatches" id="accent-controls" role="group" aria-label="Accent">
+          <button type="button" class="accent-swatch" data-accent="ivory" style="--swatch:#efe9df">Ivory</button>
+          <button type="button" class="accent-swatch" data-accent="sage" style="--swatch:#7cc4a0">Sage</button>
+          <button type="button" class="accent-swatch" data-accent="glacier" style="--swatch:#84b8e8">Glacier</button>
+          <button type="button" class="accent-swatch" data-accent="amber" style="--swatch:#dfb46c">Amber</button>
+          <button type="button" class="accent-swatch" data-accent="terracotta" style="--swatch:#e0866c">Terracotta</button>
+        </div>
+        <button type="button" id="btn-apply-look" class="btn btn-primary btn-block mt-md">Apply to <span data-room></span></button>
+      </section>
+
+      <section id="tab-weather" class="tab-panel hidden" data-parent="home">
+        <h2 class="page-title" tabindex="-1">Weather location</h2>
+        <form id="weather-city-form" class="card stack-sm">
+          <div class="card-head">
+            <h2>Home city</h2>
+            <span id="weather-city-current" class="muted small"></span>
+          </div>
+          <div class="field mb-0">
+            <label for="weather-city">City</label>
+            <input id="weather-city" type="text" maxlength="100" autocomplete="address-level2" placeholder="Enter city name" required>
+          </div>
+          <div class="row gap-sm wrap">
+            <button id="btn-weather-save" class="btn btn-primary" type="submit">Save city</button>
+            <button id="btn-weather-auto" class="btn btn-secondary" type="submit" name="automatic" formnovalidate>Use automatic</button>
+          </div>
+          <p id="weather-city-status" class="small m-0 hidden" role="status"></p>
+        </form>
+      </section>
+
+      <template id="artwork">
+        <span class="artwork">
+          <svg class="icon" aria-hidden="true"><use href="#i-photo"/></svg>
+          <img alt="" loading="lazy">
+          <span class="artwork-caption"><strong></strong><span class="artwork-detail"></span></span>
+        </span>
+      </template>
+
       <section id="tab-photos" class="tab-panel hidden">
+        <h2 class="page-title" tabindex="-1">Photos</h2>
+        <div id="frame-cover"></div>
+        <div class="equal-actions mb-sm" id="frame-controls">
+          <button id="btn-screensaver-start" class="btn btn-primary" type="button">Show frame</button>
+          <button id="btn-screensaver-next" class="btn btn-secondary" type="button">Next</button>
+          <button id="btn-screensaver-stop" class="btn btn-secondary" type="button">Stop</button>
+        </div>
+        <div class="card-head mt-md">
+          <h3>Albums</h3>
+          <div class="row wrap gap-xs">
+            <button id="btn-sync-albums" class="btn btn-ghost btn-sm hidden" type="button">Sync all</button>
+            <button id="btn-toggle-add-album" class="btn btn-secondary btn-sm" type="button">Add album</button>
+          </div>
+        </div>
+        <div id="albums-list" class="artwork-grid"></div>
+      </section>
+
+      <section id="tab-album" class="tab-panel hidden" data-parent="photos">
+        <h2 class="page-title" tabindex="-1">Album</h2>
+        <input id="album-add-more-input" type="file" accept="image/*" multiple hidden>
+        <div id="album-details"></div>
+      </section>
+
+      <section id="tab-add" class="tab-panel hidden" data-parent="photos">
+        <h2 class="page-title" tabindex="-1">Add a shared album</h2>
+        <div class="segmented" id="add-album-mode" role="group" aria-label="Album source">
+          <button class="seg-btn" data-album-mode="shared" type="button">Shared link</button>
+          <button class="seg-btn" data-album-mode="phone" type="button">From phone</button>
+        </div>
+        <form id="form-add-album">
+          <div class="intro">
+            <svg class="icon" aria-hidden="true"><use href="#i-photo"/></svg>
+            <h3>Import from a link</h3>
+            <p>Paste an iCloud or Google Photos album link.</p>
+          </div>
+          <div class="card">
+            <div class="field">
+              <label for="shared-album-url">Shared link or iCloud token</label>
+              <input id="shared-album-url" type="text" maxlength="2048" autocomplete="off" autocorrect="off"
+                autocapitalize="none" spellcheck="false" placeholder="Paste link" required>
+            </div>
+            <div class="field mb-0">
+              <label for="shared-album-label">Album name</label>
+              <input id="shared-album-label" type="text" maxlength="64" placeholder="Optional">
+            </div>
+          </div>
+          <button id="btn-add-shared-submit" class="btn btn-primary btn-block" type="submit">Review album</button>
+          <p class="muted small">For iCloud, turn on Public Website. For Google Photos, choose Share → Create link.</p>
+          <div id="add-album-status" class="alert-banner hidden" role="status"></div>
+        </form>
+
+        <div id="pane-phone-upload" class="hidden">
+          <div id="upload-picker">
         <div id="ios-photokit-bar" class="card hidden">
           <div class="card-head">
-            <h2>iPhone Photo Library</h2>
-            <span class="pill pill-accent">iOS Native</span>
+            <h2>iPhone Photos</h2>
           </div>
-          <p class="muted small m-0">Sync an Apple Photos album straight to this display with delta de-duplication.</p>
+          <p class="muted small m-0">Only new photos are sent to <span data-room></span>.</p>
           <div class="row gap-sm mt-sm wrap">
             <button id="btn-ios-album" class="btn btn-primary" type="button">Sync iPhone Photos</button>
             <button id="btn-ios-picks" class="btn btn-secondary" type="button">Pick Photos</button>
           </div>
         </div>
-
-        <div class="card frame-bar-card">
-          <div class="row between wrap gap-sm">
-            <div>
-              <h2 class="frame-bar-title">Photo Frame</h2>
-              <p id="photos-summary-line" class="muted small m-0">0 photos ready</p>
-            </div>
-            <div class="row gap-xs wrap">
-              <button id="btn-screensaver-start" class="btn btn-primary btn-sm" type="button">Show Frame</button>
-              <button id="btn-screensaver-next" class="btn btn-secondary btn-sm" type="button">Next</button>
-              <button id="btn-screensaver-stop" class="btn btn-ghost btn-sm" type="button">Stop</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Albums</h2>
-            <div class="row gap-xs">
-              <button id="btn-sync-albums" class="btn btn-ghost btn-sm hidden" type="button">Sync All</button>
-              <button id="btn-toggle-add-album" class="btn btn-primary btn-sm" type="button" aria-expanded="false" aria-controls="add-album-drawer">+ Add Album</button>
-            </div>
-          </div>
-
-          <div id="add-album-drawer" class="add-album-drawer hidden">
-            <div class="segmented mb-sm" id="add-album-mode" role="tablist" aria-label="Album source">
-              <button class="seg-btn active" data-album-mode="shared" type="button" role="tab" aria-selected="true">iCloud / Shared Link</button>
-              <button class="seg-btn" data-album-mode="phone" type="button" role="tab" aria-selected="false">From This Phone</button>
-            </div>
-
-            <!-- Choice 1: iCloud / Shared Link -->
-            <form id="form-add-album" class="stack-sm">
-              <div class="field mb-0">
-                <label for="shared-album-url">Shared album link or iCloud token</label>
-                <input
-                  id="shared-album-url"
-                  type="text"
-                  maxlength="2048"
-                  autocomplete="off"
-                  autocorrect="off"
-                  autocapitalize="none"
-                  spellcheck="false"
-                  placeholder="https://www.icloud.com/sharedalbum/#… or https://photos.app.goo.gl/…"
-                  required
-                >
-              </div>
-              <div class="field mb-0">
-                <label for="shared-album-label">Album name <span class="muted">(optional)</span></label>
-                <input id="shared-album-label" type="text" maxlength="64" placeholder="e.g. Family Favorites">
-              </div>
-              <p class="muted small m-0">iCloud: use a Shared Album with Public Website turned on. Google Photos: use Share &rarr; Create link.</p>
-              <div class="row gap-sm wrap">
-                <button id="btn-add-shared-submit" class="btn btn-primary" type="submit">Add &amp; Sync Album</button>
-                <button id="btn-cancel-add-album" class="btn btn-ghost" type="button">Cancel</button>
-              </div>
-              <div id="add-album-status" class="alert-banner hidden" role="status"></div>
-            </form>
-
-            <!-- Choice 2: From This Phone -->
-            <div id="pane-phone-upload" class="stack-sm hidden">
-              <div class="field mb-0">
+            <div class="card">
+              <div class="field">
                 <label for="phone-album-label">Album name</label>
-                <input id="phone-album-label" type="text" maxlength="64" value="Family Favorites" placeholder="e.g. Summer Trip, חופשה, Отпуск">
+                <input id="phone-album-label" type="text" maxlength="64" value="Family Favorites">
               </div>
-              <p class="muted small m-0">Photos are resized on your phone (including iPhone HEIC) and EXIF/GPS metadata is stripped on device.</p>
-              <div class="row gap-sm wrap">
-                <label id="lbl-choose-photos" class="btn btn-primary file-btn" for="photo-file-input">Choose Photos</label>
-                <input id="photo-file-input" type="file" accept="image/*" multiple class="sr-only">
-                <button id="btn-cancel-phone-album" class="btn btn-ghost" type="button">Cancel</button>
-              </div>
-              <div id="upload-progress-wrap" class="upload-progress-wrap hidden">
-                <div class="progress-track"><div id="upload-progress-bar" class="progress-fill" style="width:0%"></div></div>
-                <p id="upload-progress" class="small m-0" role="status"></p>
-              </div>
+              <button id="btn-choose-photos" class="btn btn-primary btn-block" type="button">Choose photos</button>
+              <input id="photo-file-input" type="file" accept="image/*" multiple hidden>
             </div>
+            <p class="muted small">Review the album and destination before sending.</p>
           </div>
-
-          <input id="album-add-more-input" type="file" accept="image/*" multiple class="sr-only">
-          <div id="album-upload-banner" class="upload-progress-wrap hidden mb-sm">
-            <div class="progress-track"><div id="album-upload-bar" class="progress-fill" style="width:0%"></div></div>
-            <p id="album-upload-text" class="small m-0" role="status"></p>
+          <div id="upload-progress-wrap" class="hidden">
+            <div id="upload-cover"></div>
+            <div class="card">
+              <p id="upload-progress" class="m-0" role="status"></p>
+              <progress id="upload-progress-bar" class="mt-md" max="100" value="0" aria-label="Upload progress"></progress>
+              <p class="muted small mb-0">Location metadata is removed before upload.</p>
+            </div>
+            <button id="btn-return-albums" class="btn btn-secondary btn-block" type="button">Return to albums</button>
           </div>
-
-          <div id="albums-list" class="stack-md"></div>
         </div>
       </section>
 
-      <!-- SOUNDS TAB -->
       <section id="tab-sounds" class="tab-panel hidden">
-        <div class="card">
-          <div class="card-head">
-            <h2>Sounds Library</h2>
-            <button id="btn-sounds-close" class="btn btn-ghost btn-sm" type="button">Stop Sound</button>
+        <h2 class="page-title" tabindex="-1">Sounds</h2>
+        <div class="row gap-sm">
+          <input id="sounds-query" type="search" aria-label="Search sounds" placeholder="Search sounds">
+          <button id="btn-sounds-search" class="btn btn-secondary" type="button">Find</button>
+        </div>
+        <div id="sounds-list" class="artwork-grid mt-md"></div>
+        <div class="card now-playing mt-md hidden" id="sound-playing">
+          <svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg>
+          <div role="status">
+            <strong id="sound-title"></strong>
+            <p class="muted small m-0">On <span data-room></span></p>
           </div>
-          <div class="row gap-sm">
-            <input id="sounds-query" type="search" placeholder="Search sounds (duck, rain, train)…">
-            <button id="btn-sounds-search" class="btn btn-secondary" type="button">Find</button>
-          </div>
-          <div id="sounds-list" class="stack-sm mt-sm"></div>
+          <button id="btn-sounds-close" class="btn btn-secondary" type="button">Stop</button>
         </div>
       </section>
 
-      <!-- SETTINGS TAB (AI, FAMILY & LINKED UNITS, VOICE MEMORY, DEVICES, BACKUP) -->
       <section id="tab-settings" class="tab-panel hidden">
-        <!-- CARD 1: LOCAL AI SERVER (ORIN / CUSTOM OPENAI-COMPATIBLE) -->
-        <div class="card" id="ai-local-server-card">
-          <div class="card-head">
-            <h2>Local AI Server</h2>
-            <span class="pill" id="ai-local-probe-pill">Not configured</span>
-          </div>
-          <p class="muted small m-0 mb-sm">
-            Point to a local OpenAI-compatible server (e.g. Jetson Orin, vLLM, or llama.cpp). Discovers Realtime, ASR, Chat, and TTS models automatically.
-          </p>
-          <div class="stack-sm">
-            <div class="row gap-sm wrap">
-              <input id="ai-local-url" type="url" placeholder="http://192.0.2.50:8080" autocomplete="off" style="flex:1; min-width:200px;" aria-label="Local AI server base URL">
-              <button class="btn btn-secondary btn-sm" type="button" id="btn-ai-local-probe">Test &amp; Discover</button>
-            </div>
-            <div class="row gap-sm wrap">
-              <input id="ai-local-key" type="password" placeholder="Optional Bearer API key" autocomplete="off" style="flex:1; min-width:180px;" aria-label="Local AI server optional API key">
-              <span class="muted small hidden" id="ai-local-key-hint"></span>
-              <button class="btn btn-ghost btn-sm hidden" type="button" id="btn-ai-local-key-clear">Clear key</button>
-            </div>
-            <div class="row gap-sm wrap">
-              <label class="row gap-xs small muted"><input type="checkbox" id="ai-local-lan-http" checked> Allow LAN HTTP</label>
-              <label class="row gap-xs small muted"><input type="checkbox" id="ai-local-tailscale" checked> Allow Tailscale</label>
-              <label class="row gap-xs small muted"><input type="checkbox" id="ai-local-loopback"> Allow Loopback</label>
-            </div>
-            <div id="ai-local-probe-details" class="backup-section stack-xs hidden">
-              <div class="row gap-xs wrap" id="ai-local-cap-chips"></div>
-              <div class="muted small" id="ai-local-probe-summary"></div>
-            </div>
-            <div class="row gap-sm wrap">
-              <button class="btn btn-secondary btn-sm" type="button" id="btn-ai-local-save">Save Server</button>
-              <button class="btn btn-primary btn-sm" type="button" id="btn-ai-local-use-all">Use for Voice &amp; Brain</button>
-            </div>
-          </div>
+        <h2 class="page-title" tabindex="-1">Settings</h2>
+        <div class="card link-group">
+          <button type="button" class="link-row" data-page="voice" data-owner>
+            <svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg> Voice &amp; AI <span class="value" id="voice-summary"></span>
+          </button>
+          <button type="button" class="link-row" data-page="music">
+            <svg class="icon" aria-hidden="true"><use href="#i-music"/></svg> Music &amp; YouTube
+          </button>
+          <button type="button" class="link-row" data-page="wake">
+            <svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> Wake phrases <span class="value" id="wake-summary"></span>
+          </button>
         </div>
+        <h3 class="caption">Household</h3>
+        <div class="card link-group">
+          <button type="button" class="link-row" data-page="events">
+            <svg class="icon" aria-hidden="true"><use href="#i-events"/></svg> Family events <span class="value" id="event-summary"></span>
+          </button>
+          <button type="button" class="link-row" data-page="notes">
+            <svg class="icon" aria-hidden="true"><use href="#i-display"/></svg> Notes &amp; linked displays
+          </button>
+          <button type="button" class="link-row" data-page="memory">
+            <svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg> Voice memory <span class="value" id="memory-summary"></span>
+          </button>
+        </div>
+        <h3 class="caption">Manage</h3>
+        <div class="card link-group">
+          <button type="button" class="link-row" data-page="devices">
+            <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg> Devices &amp; access <span class="value" id="device-summary"></span>
+          </button>
+          <button type="button" class="link-row" data-page="support" data-owner>
+            <svg class="icon" aria-hidden="true"><use href="#i-note"/></svg> Logs &amp; backup
+          </button>
+        </div>
+      </section>
 
-        <!-- CARD 2: VOICE · REAL-TIME TALK (SYSTEM 1) -->
+      <section id="tab-voice" class="tab-panel hidden" data-parent="settings" data-owner>
+        <h2 class="page-title" tabindex="-1">Voice &amp; AI</h2>
         <div class="card" id="ai-voice-card">
           <div class="card-head">
-            <h2>Voice · Real-Time Talk</h2>
-            <div class="row gap-xs wrap">
-              <span class="pill pill-sage" id="ai-voice-scope-pill">Follows Home</span>
-              <span class="pill" id="ai-voice-active-pill">Auto</span>
-            </div>
+            <strong id="ai-voice-active-pill">Voice</strong>
+            <span class="pill" id="ai-voice-scope-pill"></span>
           </div>
-          <p class="muted small m-0 mb-sm">
-            System 1 live conversation engine. Follows Home AI by default, or turn off Follow Home AI for a room-only override.
-          </p>
           <div id="ai-voice-cooldown-banner" class="muted small hidden mb-sm"></div>
           <div id="ai-voice-unconfigured-banner" class="album-error hidden mb-sm stack-xs" role="alert">
             <div id="ai-voice-unconfigured-text"></div>
             <div id="ai-voice-unconfigured-actions" class="row gap-xs wrap"></div>
           </div>
-          <div class="stack-sm hidden" id="image-provider-controls">
-            <div class="row gap-sm wrap">
-              <label class="muted small" for="image-provider-select">Images</label>
-              <select id="image-provider-select" aria-describedby="image-provider-info" style="flex:1; min-width:210px;">
-                <option value="auto">Auto</option>
-                <option value="gemini">Gemini</option>
-                <option value="openai">OpenAI Images</option>
-                <option value="xai">Grok Imagine</option>
-              </select>
-            </div>
-            <p class="muted small" id="image-provider-info"></p>
-          </div>
           <div class="stack-sm" id="voice-provider-controls">
-            <div class="row between wrap gap-xs" id="ai-voice-follow-home-row">
-              <label class="row gap-xs small">
-                <input type="checkbox" id="ai-voice-follow-home" checked>
-                <span>Follow Home AI</span>
+            <div id="ai-voice-follow-home-row">
+              <label class="check-row" for="ai-voice-follow-home">
+                Follow Home AI
+                <input type="checkbox" role="switch" id="ai-voice-follow-home" checked>
               </label>
-              <span class="muted small" id="ai-voice-follow-home-hint">Syncs voice mode across linked SameHome displays</span>
+              <span class="muted small" id="ai-voice-follow-home-hint"></span>
             </div>
+            <details class="disclosure">
+              <summary>Voice service<span id="voice-mode-summary" class="value"></span></summary>
             <div class="row gap-sm wrap">
-              <label class="muted small" for="voice-provider-select">Voice Mode:</label>
-              <select id="voice-provider-select" aria-label="Live voice provider" style="flex:1; min-width:210px;">
+              <label class="muted small" for="voice-provider-select">Voice service</label>
+              <select id="voice-provider-select" aria-label="Live voice provider">
                 <option value="auto">Auto (Local → Grok → ChatGPT → Gemini)</option>
                 <option value="local_realtime">Local Realtime (WS /v1/realtime)</option>
-                <option value="local_modular">Local Modular (ASR → Brain → TTS)</option>
+                <option value="local_modular">Local modular</option>
                 <option value="openai_codex">ChatGPT Live only</option>
                 <option value="xai_grok">xAI Grok Live only</option>
                 <option value="gemini">Gemini Live only</option>
@@ -383,14 +410,14 @@
             <div id="ai-voice-realtime-panel" class="backup-section stack-sm hidden">
               <div class="row between wrap gap-xs">
                 <span class="label-text">Local Realtime WebSocket</span>
-                <label class="row gap-xs small muted"><input type="checkbox" id="ai-rt-use-shared" checked> Use Local Server above</label>
+                <label class="check-row">Use local server<input type="checkbox" role="switch" id="ai-rt-use-shared" checked></label>
               </div>
               <div id="ai-rt-custom-url-wrap" class="row gap-sm hidden">
-                <input id="ai-rt-url" type="url" placeholder="ws://192.0.2.50:8080/v1/realtime" autocomplete="off" style="flex:1;" aria-label="Custom Realtime WS URL">
+                <input id="ai-rt-url" type="url" placeholder="ws://192.0.2.50:8080/v1/realtime" autocomplete="off" aria-label="Custom Realtime WS URL">
               </div>
               <div class="row gap-sm wrap">
                 <label class="muted small" for="ai-rt-model">Model:</label>
-                <input id="ai-rt-model" type="text" list="ai-models-realtime-list" placeholder="orin-voice-trilingual" style="flex:1; min-width:160px;">
+                <input id="ai-rt-model" type="text" list="ai-models-realtime-list" placeholder="orin-voice-trilingual">
                 <label class="muted small" for="ai-rt-voice">Voice:</label>
                 <select id="ai-rt-voice" aria-label="Local Realtime voice">
                   <option value="serena">Serena</option>
@@ -414,22 +441,22 @@
             <!-- Local Modular Pipeline contextual controls -->
             <div id="ai-voice-modular-panel" class="backup-section stack-sm hidden">
               <div class="row between wrap gap-xs">
-                <span class="label-text">Modular Voice Pipeline (ASR → Brain → TTS)</span>
-                <label class="row gap-xs small muted"><input type="checkbox" id="ai-mod-use-shared" checked> Use same local server</label>
+                <span class="label-text">Speech, reasoning &amp; playback</span>
+                <label class="check-row">Use same local server<input type="checkbox" role="switch" id="ai-mod-use-shared" checked></label>
               </div>
               <div class="row gap-sm wrap">
                 <label class="muted small" for="ai-mod-asr-model" style="min-width:56px;">ASR:</label>
-                <input id="ai-mod-asr-model" type="text" list="ai-models-asr-list" placeholder="whisper-large-v3-turbo-trilingual" style="flex:1; min-width:160px;">
-                <input id="ai-mod-asr-url" class="ai-mod-stage-url hidden" type="url" placeholder="ASR base URL" style="flex:1; min-width:160px;">
+                <input id="ai-mod-asr-model" type="text" list="ai-models-asr-list" placeholder="whisper-large-v3-turbo-trilingual">
+                <input id="ai-mod-asr-url" class="ai-mod-stage-url hidden" type="url" placeholder="ASR base URL">
               </div>
               <div class="row gap-sm wrap">
                 <label class="muted small" for="ai-mod-llm-model" style="min-width:56px;">Brain:</label>
-                <input id="ai-mod-llm-model" type="text" list="ai-models-chat-list" placeholder="qwen4-35b-a3b" style="flex:1; min-width:160px;">
-                <input id="ai-mod-llm-url" class="ai-mod-stage-url hidden" type="url" placeholder="LLM base URL" style="flex:1; min-width:160px;">
+                <input id="ai-mod-llm-model" type="text" list="ai-models-chat-list" placeholder="qwen4-35b-a3b">
+                <input id="ai-mod-llm-url" class="ai-mod-stage-url hidden" type="url" placeholder="LLM base URL">
               </div>
               <div class="row gap-sm wrap">
                 <label class="muted small" for="ai-mod-tts-model" style="min-width:56px;">TTS:</label>
-                <input id="ai-mod-tts-model" type="text" list="ai-models-tts-list" placeholder="qwen3-tts-trilingual" style="flex:1; min-width:140px;">
+                <input id="ai-mod-tts-model" type="text" list="ai-models-tts-list" placeholder="qwen3-tts-trilingual">
                 <select id="ai-mod-tts-voice" aria-label="Modular TTS voice">
                   <option value="serena">Serena</option>
                   <option value="ryan">Ryan</option>
@@ -441,7 +468,7 @@
                   <option value="instructions">Tone: Instructions</option>
                   <option value="off">Tone: Off</option>
                 </select>
-                <input id="ai-mod-tts-url" class="ai-mod-stage-url hidden" type="url" placeholder="TTS base URL" style="flex:1; min-width:160px;">
+                <input id="ai-mod-tts-url" class="ai-mod-stage-url hidden" type="url" placeholder="TTS base URL">
               </div>
               <div class="row gap-sm wrap">
                 <label class="muted small" for="ai-mod-silence">VAD Silence:</label>
@@ -493,22 +520,90 @@
                 </select>
               </div>
             </div>
+            </details>
           </div>
         </div>
+        <h3 class="caption">Separate choices</h3>
+        <div class="card link-group">
+          <details class="disclosure hidden" id="image-provider-controls">
+            <summary>Images<span id="image-summary" class="value"></span></summary>
+            <div class="row gap-sm wrap">
+              <label class="muted small" for="image-provider-select">Images</label>
+              <select id="image-provider-select" aria-describedby="image-provider-info">
+                <option value="auto">Auto</option>
+                <option value="gemini">Gemini</option>
+                <option value="openai">OpenAI Images</option>
+                <option value="xai">Grok Imagine</option>
+              </select>
+            </div>
+            <p class="muted small" id="image-provider-info"></p>
+          </details>
+          <button type="button" class="link-row" data-page="creative">
+            <svg class="icon" aria-hidden="true"><use href="#i-star"/></svg> Creative tasks <span class="value" id="creative-summary"></span>
+          </button>
+        </div>
+        <h3 class="caption">Connections</h3>
+        <div class="card link-group">
+          <button type="button" class="link-row" data-page="server">
+            <svg class="icon" aria-hidden="true"><use href="#i-wifi"/></svg> Local server <span class="value" id="server-summary"></span>
+          </button>
+          <button type="button" class="link-row" data-page="accounts">
+            <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg> Accounts &amp; keys
+          </button>
+        </div>
+      </section>
 
-        <!-- CARD 3: BRAIN · DEEP TASKS (SYSTEM 2) -->
+      <section id="tab-server" class="tab-panel hidden" data-parent="voice" data-owner>
+        <h2 class="page-title" tabindex="-1">Local server</h2>
+        <div class="intro">
+          <svg class="icon" aria-hidden="true"><use href="#i-wifi"/></svg>
+          <h3>Test the connection</h3>
+          <p>Review the available models before choosing which services use this server.</p>
+        </div>
+        <div id="ai-local-server-card" class="card">
+          <div class="field">
+            <label for="ai-local-url">Server address</label>
+              <input id="ai-local-url" type="url" placeholder="http://192.0.2.50:8080" autocomplete="off" aria-label="Local AI server base URL">
+          </div>
+          <div class="field mb-0">
+            <label for="ai-local-key">Optional API key</label>
+              <input id="ai-local-key" type="password" placeholder="Enter key" autocomplete="off" aria-label="Local AI server optional API key">
+              <span class="muted small hidden" id="ai-local-key-hint"></span>
+              <button class="btn btn-ghost btn-sm hidden" type="button" id="btn-ai-local-key-clear">Clear key</button>
+          </div>
+        </div>
+        <details class="card disclosure">
+          <summary>Network options</summary>
+          <div class="stack-sm">
+              <label class="check-row">Allow LAN HTTP<input type="checkbox" role="switch" id="ai-local-lan-http" checked></label>
+              <label class="check-row">Allow Tailscale<input type="checkbox" role="switch" id="ai-local-tailscale" checked></label>
+              <label class="check-row">Allow loopback<input type="checkbox" role="switch" id="ai-local-loopback"></label>
+          </div>
+        </details>
+        <button class="btn btn-primary btn-block" type="button" id="btn-ai-local-probe">Test connection</button>
+        <details class="card disclosure mt-md" id="server-choices">
+          <summary>Save or use this server <span class="pill" id="ai-local-probe-pill">Not configured</span></summary>
+            <div id="ai-local-probe-details" class="backup-section stack-xs hidden">
+              <div class="row gap-xs wrap" id="ai-local-cap-chips"></div>
+              <div class="muted small" id="ai-local-probe-summary"></div>
+            </div>
+          <div class="stack-sm mt-sm">
+            <button class="btn btn-secondary btn-block" type="button" id="btn-ai-local-save">Save server</button>
+            <button class="btn btn-primary btn-block" type="button" id="btn-ai-local-use-all">Use for voice &amp; creative tasks</button>
+          </div>
+        </details>
+      </section>
+
+      <section id="tab-creative" class="tab-panel hidden" data-parent="voice" data-owner>
+        <h2 class="page-title" tabindex="-1">Creative tasks</h2>
         <div class="card" id="ai-system2-card">
           <div class="card-head">
-            <h2>Brain · Deep Tasks (System 2)</h2>
+            <strong>Default service</strong>
             <span class="pill" id="ai-s2-active-pill">Auto</span>
           </div>
-          <p class="muted small m-0 mb-sm">
-            Powers Boards, Creative Canvas, Repair, Sound Packs, and History Cleanup. Hot-reloads live with zero restart.
-          </p>
-          <div class="stack-sm">
-            <div class="row gap-sm wrap">
-              <label class="muted small" for="ai-s2-preset">Engine:</label>
-              <select id="ai-s2-preset" aria-label="System 2 engine preset" style="flex:1; min-width:170px;">
+          <div class="field">
+            <label for="ai-s2-preset">Engine</label>
+              <select id="ai-s2-preset" aria-label="Creative task engine preset">
                 <option value="auto">Auto (Local Server → Cloud)</option>
                 <option value="local_server">Local Server (OpenAI-Compatible)</option>
                 <option value="gemini">Google Gemini</option>
@@ -517,16 +612,21 @@
                 <option value="openrouter">OpenRouter</option>
                 <option value="custom_openai">Custom OpenAI-Compatible URL</option>
               </select>
-              <input id="ai-s2-model" type="text" list="ai-models-chat-list" placeholder="Model (auto default)" style="flex:1; min-width:150px;" aria-label="System 2 model">
-            </div>
+          </div>
+          <div class="field mb-0">
+            <label for="ai-s2-model">Model</label>
+              <input id="ai-s2-model" type="text" list="ai-models-chat-list" placeholder="Automatic" aria-label="Creative task model">
+          </div>
             <div id="ai-s2-custom-url-wrap" class="row gap-sm wrap hidden">
-              <input id="ai-s2-custom-url" type="url" placeholder="http://192.0.2.50:8080/v1" autocomplete="off" style="flex:1;" aria-label="Custom System 2 base URL">
+              <input id="ai-s2-custom-url" type="url" placeholder="http://192.0.2.50:8080/v1" autocomplete="off" aria-label="Custom Creative task base URL">
             </div>
-            <details id="ai-s2-roles-details" class="backup-section">
-              <summary class="small muted" style="cursor:pointer;">Per-Role Overrides (Boards, Canvas, Reasoning)</summary>
-              <div class="stack-sm mt-xs">
-                <div class="row gap-xs wrap">
-                  <label class="row gap-xs small" style="min-width:130px;"><input type="checkbox" id="ai-s2-ov-boards-en"> Boards &amp; Cleanup</label>
+        </div>
+        <h3 class="caption">Task overrides</h3>
+        <div class="card link-group">
+          <details class="disclosure" data-task="boards">
+            <summary>Boards &amp; cleanup<span id="task-boards" class="value"></span></summary>
+            <div class="stack-sm">
+              <label class="check-row" for="ai-s2-ov-boards-en">Use a separate service<input type="checkbox" role="switch" id="ai-s2-ov-boards-en"></label>
                   <select id="ai-s2-ov-boards-prov" aria-label="Boards provider">
                     <option value="">Inherit</option>
                     <option value="local_server">Local Server</option>
@@ -535,10 +635,13 @@
                     <option value="anthropic">Anthropic</option>
                     <option value="openrouter">OpenRouter</option>
                   </select>
-                  <input id="ai-s2-ov-boards-model" type="text" list="ai-models-chat-list" placeholder="Model override" style="flex:1; min-width:120px;">
-                </div>
-                <div class="row gap-xs wrap">
-                  <label class="row gap-xs small" style="min-width:130px;"><input type="checkbox" id="ai-s2-ov-canvas-en"> Canvas &amp; Repair</label>
+                  <input id="ai-s2-ov-boards-model" type="text" list="ai-models-chat-list" placeholder="Model (optional)" aria-label="Boards &amp; cleanup model">
+            </div>
+          </details>
+          <details class="disclosure" data-task="canvas">
+            <summary>Canvas &amp; repair<span id="task-canvas" class="value"></span></summary>
+            <div class="stack-sm">
+              <label class="check-row" for="ai-s2-ov-canvas-en">Use a separate service<input type="checkbox" role="switch" id="ai-s2-ov-canvas-en"></label>
                   <select id="ai-s2-ov-canvas-prov" aria-label="Canvas provider">
                     <option value="">Inherit</option>
                     <option value="local_server">Local Server</option>
@@ -547,10 +650,13 @@
                     <option value="anthropic">Anthropic</option>
                     <option value="openrouter">OpenRouter</option>
                   </select>
-                  <input id="ai-s2-ov-canvas-model" type="text" list="ai-models-chat-list" placeholder="Model override" style="flex:1; min-width:120px;">
-                </div>
-                <div class="row gap-xs wrap">
-                  <label class="row gap-xs small" style="min-width:130px;"><input type="checkbox" id="ai-s2-ov-reason-en"> Sounds &amp; Reasoning</label>
+                  <input id="ai-s2-ov-canvas-model" type="text" list="ai-models-chat-list" placeholder="Model (optional)" aria-label="Canvas &amp; repair model">
+            </div>
+          </details>
+          <details class="disclosure" data-task="reason">
+            <summary>Sounds &amp; reasoning<span id="task-reason" class="value"></span></summary>
+            <div class="stack-sm">
+              <label class="check-row" for="ai-s2-ov-reason-en">Use a separate service<input type="checkbox" role="switch" id="ai-s2-ov-reason-en"></label>
                   <select id="ai-s2-ov-reason-prov" aria-label="Reasoning provider">
                     <option value="">Inherit</option>
                     <option value="local_server">Local Server</option>
@@ -559,26 +665,23 @@
                     <option value="anthropic">Anthropic</option>
                     <option value="openrouter">OpenRouter</option>
                   </select>
-                  <input id="ai-s2-ov-reason-model" type="text" list="ai-models-chat-list" placeholder="Model override" style="flex:1; min-width:120px;">
-                </div>
-              </div>
-            </details>
-            <div class="row gap-sm">
-              <button class="btn btn-primary btn-sm" type="button" id="btn-ai-s2-save">Save Brain Settings</button>
+                  <input id="ai-s2-ov-reason-model" type="text" list="ai-models-chat-list" placeholder="Model (optional)" aria-label="Sounds &amp; reasoning model">
             </div>
-          </div>
+          </details>
+        </div>
+        <p class="muted small">Each task follows the default unless you choose another service.</p>
+        <button class="btn btn-primary btn-block" type="button" id="btn-ai-s2-save">Apply to <span data-room></span></button>
           <datalist id="ai-models-realtime-list"></datalist>
           <datalist id="ai-models-asr-list"></datalist>
           <datalist id="ai-models-chat-list"></datalist>
           <datalist id="ai-models-tts-list"></datalist>
-        </div>
+      </section>
 
-        <!-- CARD 4: CLOUD ACCOUNTS & API KEYS -->
-        <div class="card" id="auth-providers-card">
-          <div class="card-head">
-            <h2>Cloud Accounts &amp; API Keys</h2>
-            <span class="muted small">Keys stay on your unit</span>
-          </div>
+      <section id="tab-accounts" class="tab-panel hidden" data-parent="voice" data-owner>
+        <h2 class="page-title" tabindex="-1">Accounts &amp; keys</h2>
+        <div class="card status-line" id="auth-providers-card">
+          <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg> <strong id="key-destinations"></strong>
+        </div>
           <div id="codex-device-panel" class="backup-section stack-sm hidden mb-sm">
             <div class="label-text" id="codex-device-title">Finish Sign in with ChatGPT</div>
             <div class="code-box" id="codex-device-code"></div>
@@ -591,13 +694,43 @@
               <span class="muted small" id="codex-device-status">Waiting for sign-in…</span>
             </div>
           </div>
-          <div id="auth-providers-list" class="stack-sm"></div>
-        </div>
+        <div id="auth-providers-list"></div>
+      </section>
 
+      <section id="tab-music" class="tab-panel hidden" data-parent="settings">
+        <h2 class="page-title" tabindex="-1">Music &amp; YouTube</h2>
+        <div class="card">
+          <div class="card-head">
+            <svg class="icon" aria-hidden="true"><use href="#i-music"/></svg>
+            <strong id="music-current">Music</strong>
+            <span class="pill">Default</span>
+          </div>
+          <div class="small muted" data-room></div>
+        </div>
+        <div class="card link-group">
+          <button type="button" class="link-row" data-page="services">
+            <svg class="icon" aria-hidden="true"><use href="#i-music"/></svg> Music services
+          </button>
+          <button type="button" class="link-row" data-page="speakers" data-owner>
+            <svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg> Speaker preferences
+          </button>
+        </div>
+        <div data-owner>
+        <h3 class="caption">Video</h3>
+        <div class="card link-group">
+          <button type="button" class="link-row" data-page="kids">
+            <svg class="icon" aria-hidden="true"><use href="#i-display"/></svg> YouTube &amp; Kids Mode <span class="value" id="kids-summary"></span>
+          </button>
+        </div>
+        </div>
+      </section>
+
+      <section id="tab-services" class="tab-panel hidden" data-parent="music">
+        <h2 class="page-title" tabindex="-1">Music services</h2>
         <div class="card" id="music-services-card">
           <div class="card-head">
-            <h2>Music Services</h2>
-            <span id="music-default-pill" class="pill">none</span>
+            <strong>Default service</strong>
+            <span id="music-default-pill" class="pill">None</span>
           </div>
           <div id="music-qr-panel" class="backup-section stack-sm hidden">
             <div class="label-text" id="music-qr-title">Link Music Account</div>
@@ -605,56 +738,48 @@
             <p class="muted small m-0" id="music-qr-url"></p>
           </div>
           <div id="music-services-list" class="stack-sm"></div>
-          <div id="music-speaker-section" class="backup-section stack-sm mt-sm hidden">
-            <div class="label-text">Speaker Music Routing</div>
-            <div id="music-speaker-bindings" class="stack-sm"></div>
-            <div class="row wrap gap-xs">
-              <input id="speaker-pref-id" type="text" placeholder="Speaker ID (e.g. spk-alex)" maxlength="64">
-              <input id="speaker-pref-provider" type="text" placeholder="Provider (spotify/youtube_music)" maxlength="48">
-              <input id="speaker-pref-account" type="text" placeholder="Account (optional)" maxlength="64">
-              <button id="btn-speaker-pref-save" class="btn btn-secondary btn-sm" type="button">Bind</button>
-            </div>
-          </div>
         </div>
-
-        <div class="card hidden" id="youtube-policy-card">
-          <div class="card-head">
-            <h2>YouTube &amp; Kids Mode</h2>
-            <span id="yt-policy-badge" class="pill">Standard</span>
-          </div>
-          <div class="row between wrap gap-sm mb-sm">
-            <p id="yt-policy-status-line" class="muted small m-0" role="status">Checking YouTube policy…</p>
-            <div class="row gap-xs wrap">
-              <button id="btn-yt-unlock-today" class="btn btn-secondary btn-sm" type="button">Unlock Today</button>
-              <button id="btn-yt-reset-today" class="btn btn-ghost btn-sm" type="button">Reset Used</button>
+        <details class="card disclosure" data-owner>
+          <summary>Morning favorites <span class="value" id="pinned-music-usage"></span></summary>
+            <div id="pinned-music-progress" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Pinned audio storage usage">
+              <div id="pinned-music-bar" class="progress-fill" style="width:0%"></div>
             </div>
-          </div>
+            <div id="pinned-music-list" class="stack-sm">
+              <p class="muted small m-0">No pinned morning favorites yet.</p>
+            </div>
+        </details>
+      </section>
 
-          <div class="stack-sm">
-            <label class="check-row" for="yt-calm-browse">
-              <span>Calm Browse <span class="muted small">(hide Shorts &amp; distractions)</span></span>
-              <input id="yt-calm-browse" type="checkbox">
-            </label>
-            <label class="check-row" for="yt-kids-mode">
-              <span>Kids Mode <span class="muted small">(allowlisted channels &amp; screen-time limits)</span></span>
-              <input id="yt-kids-mode" type="checkbox">
-            </label>
-            <label class="check-row" for="yt-block-external">
-              <span>Block External Casting in Kids Mode</span>
-              <input id="yt-block-external" type="checkbox" checked>
-            </label>
-            <label class="check-row" for="yt-count-audio-only">
-              <span>Audio-Only Counts Toward Daily Limit</span>
-              <input id="yt-count-audio-only" type="checkbox">
-            </label>
-            <label class="check-row" for="yt-allow-music-bedtime">
-              <span>Allow Music During Bedtime</span>
-              <input id="yt-allow-music-bedtime" type="checkbox">
-            </label>
-          </div>
+      <section id="tab-speakers" class="tab-panel hidden" data-parent="music" data-owner>
+        <h2 class="page-title" tabindex="-1">Speaker preferences</h2>
+        <div id="music-speaker-section" class="card stack-sm">
+          <div id="music-speaker-bindings" class="stack-sm"></div>
+          <label for="speaker-pref-id">Speaker ID</label>
+          <input id="speaker-pref-id" type="text" maxlength="64">
+          <label for="speaker-pref-provider">Service</label>
+          <input id="speaker-pref-provider" type="text" placeholder="spotify or youtube_music" maxlength="48">
+          <label for="speaker-pref-account">Account</label>
+          <input id="speaker-pref-account" type="text" placeholder="Optional" maxlength="64">
+          <button id="btn-speaker-pref-save" class="btn btn-primary" type="button">Save preference</button>
+        </div>
+      </section>
 
-          <div class="backup-section mt-md stack-sm">
-            <div class="label-text">Room Schedule &amp; Daily Limit</div>
+      <section id="tab-kids" class="tab-panel hidden" data-parent="music" data-owner>
+        <h2 class="page-title" tabindex="-1">Kids Mode</h2>
+        <div id="youtube-policy-card">
+          <div class="card">
+            <div class="card-head">
+              <strong class="large-value" id="yt-time-left">Checking…</strong>
+              <span class="pill" id="yt-policy-badge"></span>
+            </div>
+            <progress class="mb-sm" id="yt-remaining" aria-label="Time remaining today"></progress>
+            <p id="yt-policy-status-line" class="muted small m-0" role="status"></p>
+          </div>
+          <div class="card link-group">
+            <label class="check-row" for="yt-kids-mode">Kids Mode<input id="yt-kids-mode" type="checkbox" role="switch"></label>
+            <label class="check-row" for="yt-calm-browse">Calm Browse<input id="yt-calm-browse" type="checkbox" role="switch"></label>
+            <details class="disclosure">
+              <summary>Schedule &amp; limit<span id="yt-schedule" class="value"></span></summary>
             <div class="grid-3">
               <div class="field mb-0">
                 <label for="yt-daily-limit">Daily Limit (min)</label>
@@ -669,16 +794,25 @@
                 <input id="yt-bedtime-end" type="number" min="0" max="23" value="7">
               </div>
             </div>
-            <div class="row gap-sm wrap">
-              <button id="btn-yt-policy-save" class="btn btn-primary btn-sm" type="button">Save Room Schedule</button>
-            </div>
-          </div>
-
-          <div class="backup-section mt-md stack-sm">
-            <div class="row between gap-sm">
-              <span class="label-text">Curated Channel Allowlist</span>
-              <span id="yt-allowlist-count" class="muted small">0 channels</span>
-            </div>
+            </details>
+            <details class="disclosure">
+              <summary>Casting &amp; audio</summary>
+            <label class="check-row" for="yt-block-external">
+              <span>Block External Casting in Kids Mode</span>
+              <input id="yt-block-external" type="checkbox" role="switch" checked>
+            </label>
+            <label class="check-row" for="yt-count-audio-only">
+              <span>Audio-Only Counts Toward Daily Limit</span>
+              <input id="yt-count-audio-only" type="checkbox" role="switch">
+            </label>
+            <label class="check-row" for="yt-allow-music-bedtime">
+              <span>Allow Music During Bedtime</span>
+              <input id="yt-allow-music-bedtime" type="checkbox" role="switch">
+            </label>
+            </details>
+            <details class="disclosure">
+              <summary>Allowed channels<span id="yt-allowlist-count" class="value"></span></summary>
+              <p class="muted small">Allowed channels are shared across the household.</p>
             <div id="yt-allowlist-list" class="stack-sm">
               <p class="muted small m-0">No allowlisted channels yet.</p>
             </div>
@@ -689,92 +823,150 @@
               </div>
               <button id="btn-yt-allowlist-add" class="btn btn-secondary btn-sm" type="submit">+ Add Channel</button>
             </form>
+            </details>
           </div>
-
-          <div class="backup-section mt-md stack-sm">
-            <div class="row between gap-sm">
-              <span class="label-text">Pinned Morning Favorites</span>
-              <span id="pinned-music-usage" class="muted small">0.0 / 80 MB</span>
+          <button id="btn-yt-policy-save" class="btn btn-primary btn-block" type="button">Apply to <span data-room></span></button>
+          <details class="card disclosure mt-md">
+            <summary>Review today’s exceptions</summary>
+            <div class="equal-actions">
+              <button id="btn-yt-unlock-today" class="btn btn-secondary" type="button">Unlock today</button>
+              <button id="btn-yt-reset-today" class="btn btn-secondary" type="button">Reset time used</button>
             </div>
-            <div id="pinned-music-progress" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Pinned audio storage usage">
-              <div id="pinned-music-bar" class="progress-fill" style="width:0%"></div>
-            </div>
-            <div id="pinned-music-list" class="stack-sm">
-              <p class="muted small m-0">No pinned morning favorites yet.</p>
-            </div>
-          </div>
+          </details>
         </div>
+      </section>
 
+      <section id="tab-wake" class="tab-panel hidden" data-parent="settings">
+        <h2 class="page-title" tabindex="-1">Wake phrases</h2>
         <div class="card">
           <div class="card-head">
-            <h2>Music &amp; Wake Words</h2>
+            <strong data-room></strong>
+            <span class="pill" id="wake-count"></span>
           </div>
-          <div id="music-wake-summary" class="stack-sm"></div>
-          <div id="custom-wake-section" class="backup-section stack-sm mt-sm">
-            <div class="label-text">Custom Wake Phrases (Instant · Any Language)</div>
-            <p class="muted small m-0">Type up to 4 wake phrases in any language (English, עברית, Русский) — active immediately with zero training.</p>
-            <div id="custom-wake-chips" class="row wrap gap-xs"></div>
-            <div class="row wrap gap-xs">
-              <input id="custom-wake-input" type="text" placeholder="e.g. Hey Quack, Computer, שלום קוואק, Привет Квак" maxlength="48">
-              <button id="btn-custom-wake-add" class="btn btn-secondary btn-sm" type="button">Add</button>
-              <button id="btn-custom-wake-reset" class="btn btn-ghost btn-sm" type="button">Use Default</button>
-            </div>
-          </div>
+          <div id="custom-wake-chips" class="stack-sm"></div>
         </div>
-
-        <section class="card" id="voice-memory-card" aria-labelledby="voice-memory-heading">
-          <div class="card-head">
-            <h2 id="voice-memory-heading">Voice Memory</h2>
-            <span id="voice-memory-status" class="muted small" role="status">Checking…</span>
+        <div class="card">
+          <div class="field">
+            <label for="custom-wake-input">New phrase</label>
+            <input id="custom-wake-input" type="text" placeholder="Enter a phrase" maxlength="48">
           </div>
-          <div class="stack-sm">
-            <p class="muted small m-0"><strong>Room listening</strong> remembers tracks played in the room. Quack can use that history to vary what it plays. It saves no voiceprints or request text.</p>
-            <p class="muted small m-0"><strong>Personal voice learning</strong> adds voiceprints for people who choose to join. Your phone can approve saving request text locally and recalling it with the active voice provider.</p>
-            <p class="muted small m-0">Pausing keeps what’s saved on this display. Voiceprints and voice memory stay on this display and are excluded from shared device backups.</p>
-            <div id="voice-memory-actions" class="stack-sm">
-              <div class="row wrap gap-sm">
-                <button id="btn-voice-memory-room" class="btn btn-secondary btn-sm" type="button" disabled>Room listening only</button>
-                <button id="btn-voice-memory-personal" class="btn btn-secondary btn-sm" type="button" disabled>Personal voice learning</button>
-                <button id="btn-voice-memory-pause" class="btn btn-secondary btn-sm hidden" type="button">Pause</button>
+          <p class="muted small">New phrases become active immediately on <span data-room></span>.</p>
+          <button id="btn-custom-wake-add" class="btn btn-primary btn-block" type="button">Add phrase</button>
+        </div>
+        <button id="btn-custom-wake-reset" class="btn btn-ghost btn-block" type="button">Restore default phrase</button>
+      </section>
+
+      <section id="tab-memory" class="tab-panel hidden" data-parent="settings">
+        <h2 class="page-title" tabindex="-1">Voice memory</h2>
+        <div id="voice-memory-card">
+          <div id="voice-overview">
+            <div class="card">
+              <div class="card-head">
+                <svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg>
+                <strong id="voice-memory-status" role="status">Checking…</strong>
+                <span class="pill" data-room></span>
               </div>
-              <p id="voice-memory-unavailable" class="muted small m-0 hidden">Personal voice learning is unavailable on this display.</p>
-              <div class="row wrap gap-sm">
-                <button id="btn-voice-memory-forget-me" class="btn btn-ghost btn-sm" type="button" aria-controls="voice-memory-confirm" aria-expanded="false" disabled>Forget me…</button>
-                <button id="btn-voice-memory-erase" class="btn btn-ghost btn-sm" type="button" aria-controls="voice-memory-confirm" aria-expanded="false" disabled>Erase all voice memory…</button>
-              </div>
+              <p class="muted small m-0" id="memory-description"></p>
             </div>
-            <div id="voice-consent-panel" class="backup-section stack-sm hidden">
+            <div id="voice-memory-actions" class="stack-sm">
+              <div class="card stack-sm">
+                <button id="btn-voice-memory-room" class="btn btn-secondary" type="button" disabled>Room listening only</button>
+                <button id="btn-voice-memory-personal" class="btn btn-secondary" type="button" disabled>Review personal learning</button>
+                <button id="btn-voice-memory-pause" class="btn btn-secondary hidden" type="button">Pause</button>
+                <p id="voice-memory-unavailable" class="muted small m-0 hidden">Personal voice learning is unavailable on this display.</p>
+              </div>
+              <details class="card disclosure">
+                <summary>Review saved information</summary>
+                <p class="muted small">Pausing keeps saved information on this display. Voiceprints and memories stay here and are excluded from shared backups.</p>
+                <div class="stack-sm">
+                  <button id="btn-voice-memory-forget-me" class="btn btn-secondary" type="button" aria-controls="voice-memory-confirm" aria-expanded="false" disabled>Forget my voice</button>
+                  <button id="btn-voice-memory-erase" data-owner class="btn btn-danger" type="button" aria-controls="voice-memory-confirm" aria-expanded="false" disabled>Erase voice memory…</button>
+                </div>
+              </details>
+            </div>
+            <h3 class="caption">Personal learning</h3>
+            <p class="muted small">Enrolling adds a voiceprint to <span data-room></span>. A separate permission is needed to save a request and recall memories with the active service.</p>
+            <div id="voice-consent-panel" class="card stack-sm hidden">
               <p id="voice-consent-status" class="muted small m-0" role="status"></p>
               <div class="row wrap gap-sm">
-                <button id="btn-voice-consent" class="btn btn-secondary btn-sm" type="button">Learn my voice</button>
+                <button id="btn-voice-consent" class="btn btn-secondary btn-block" type="button">Learn my voice</button>
                 <button id="btn-voice-consent-cancel" class="btn btn-ghost btn-sm hidden" type="button">Cancel voice learning</button>
               </div>
             </div>
-            <div id="voice-private-panel" class="backup-section stack-sm hidden">
-              <p class="small m-0" role="status">Allow Quack to save what you said and use personal memories in the room. This request expires.</p>
-              <div class="row wrap gap-sm">
-                <button id="btn-voice-private-allow" class="btn btn-secondary btn-sm" type="button">Allow memory for this request</button>
-                <button id="btn-voice-private-deny" class="btn btn-ghost btn-sm" type="button">Don't allow</button>
-              </div>
+          </div>
+          <div id="voice-private-panel" class="hidden">
+            <div class="intro">
+              <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>
+              <h3>Allow this request?</h3>
+              <p role="status">Quack can save what you said on <span data-room></span> and use your memories with the active voice service for this request.</p>
             </div>
-            <div id="voice-memory-confirm" class="backup-section stack-sm hidden">
-              <p id="voice-memory-erase-warning" class="small m-0">Erase all voiceprints, personal notes, and room listening history from this display and turn voice memory off?</p>
-              <p id="voice-memory-forget-warning" class="small m-0 hidden">Remove the learned voice, personal notebook, and pending permissions linked to this phone? Shared room listening history is kept.</p>
-              <div class="row wrap gap-sm">
-                <button id="btn-voice-memory-cancel" class="btn btn-secondary btn-sm" type="button">Cancel</button>
-                <button id="btn-voice-memory-confirm" class="btn btn-danger btn-sm" type="button">Erase and turn off</button>
-              </div>
+            <div class="card status-line"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Only this request · Time limited</div>
+            <div class="stack-sm">
+              <button id="btn-voice-private-deny" class="btn btn-secondary btn-block" type="button">Don’t allow</button>
+              <button id="btn-voice-private-allow" class="btn btn-secondary btn-block" type="button">Allow once</button>
             </div>
           </div>
-        </section>
-
-        <!-- FAMILY & LINKED UNITS SECTION -->
-        <div id="family-section" class="card">
-          <div class="card-head">
-            <h2>Birthdays &amp; Family Events</h2>
-            <span class="pill" id="family-events-count">0 upcoming</span>
+          <div id="voice-memory-confirm" class="stack-sm hidden">
+            <div id="voice-memory-erase-warning">
+              <div class="intro">
+                <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>
+                <h3>Erase memory on <span data-room></span>?</h3>
+                <p>Voice memory will turn off on this display. These items will be deleted permanently.</p>
+              </div>
+              <div class="card">
+                <div class="status-line"><svg class="icon" aria-hidden="true"><use href="#i-person"/></svg>Voiceprints</div>
+                <div class="status-line"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Personal notes</div>
+                <div class="status-line"><svg class="icon" aria-hidden="true"><use href="#i-wave"/></svg>Room listening history</div>
+              </div>
+            </div>
+            <p id="voice-memory-forget-warning" class="muted hidden">Remove the learned voice, personal notebook and pending permissions linked to this device on <span data-room></span>?</p>
+            <button id="btn-voice-memory-cancel" class="btn btn-primary btn-block" type="button">Cancel</button>
+            <button id="btn-voice-memory-confirm" class="btn btn-danger btn-block" type="button">Erase and turn off</button>
           </div>
+        </div>
+      </section>
 
+      <section id="tab-events" class="tab-panel hidden" data-parent="settings">
+        <h2 class="page-title" tabindex="-1">Family events</h2>
+        <form id="form-add-family-event">
+          <div class="card" id="family-section">
+            <div class="card-head">
+              <svg class="icon" aria-hidden="true"><use href="#i-events"/></svg>
+              <strong id="family-date"></strong>
+            </div>
+            <div class="field">
+              <label for="family-event-date">Date · repeats yearly</label>
+              <input id="family-event-date" type="date" min="1850-01-01" max="2200-12-31" required>
+            </div>
+            <div class="field">
+              <label for="family-event-title">Title</label>
+              <input id="family-event-title" type="text" maxlength="120" required>
+            </div>
+            <div class="field">
+              <label for="family-event-kind">Event type</label>
+                  <select id="family-event-kind">
+                    <option value="birthday">Birthday</option>
+                    <option value="anniversary">Anniversary</option>
+                    <option value="holiday">Holiday</option>
+                    <option value="milestone">Milestone</option>
+                    <option value="event">Event</option>
+                  </select>
+            </div>
+            <label class="check-row" for="family-event-year">
+              Include year<input id="family-event-year" type="checkbox" role="switch">
+            </label>
+          </div>
+          <h3 class="caption">Sharing</h3>
+          <div class="card">
+            <label class="check-row" for="family-event-share">
+              Share with linked displays<input id="family-event-share" type="checkbox" role="switch" checked>
+            </label>
+            <p id="family-recipients" class="muted small m-0"></p>
+          </div>
+          <button id="btn-save-family-event" class="btn btn-primary btn-block" type="submit">Save event</button>
+        </form>
+        <details class="card disclosure mt-md">
+          <summary>Upcoming events<span id="family-events-count" class="value"></span></summary>
           <div id="ios-eventkit-bar" class="backup-section mb-sm hidden">
             <div class="row between wrap gap-sm">
               <div>
@@ -790,83 +982,67 @@
           <div id="family-events-list" class="stack-sm">
             <p class="muted small m-0">No upcoming birthdays or family events yet.</p>
           </div>
+        </details>
+      </section>
 
-          <details class="backup-section mt-md">
-            <summary class="ha-summary">+ Add Birthday or Event</summary>
-            <form id="form-add-family-event" class="stack-sm mt-sm">
-              <div class="grid-2">
-                <div class="field mb-0">
-                  <label for="family-event-title">Title</label>
-                  <input id="family-event-title" type="text" maxlength="120" placeholder="Alex's Birthday" required>
-                </div>
-                <div class="field mb-0">
-                  <label for="family-event-kind">Kind</label>
-                  <select id="family-event-kind">
-                    <option value="birthday">Birthday</option>
-                    <option value="anniversary">Anniversary</option>
-                    <option value="holiday">Holiday</option>
-                    <option value="milestone">Milestone</option>
-                    <option value="event">Event</option>
-                  </select>
-                </div>
-              </div>
-              <div class="grid-3">
-                <div class="field mb-0">
-                  <label for="family-event-month">Month</label>
-                  <input id="family-event-month" type="number" min="1" max="12" placeholder="1-12" required>
-                </div>
-                <div class="field mb-0">
-                  <label for="family-event-day">Day</label>
-                  <input id="family-event-day" type="number" min="1" max="31" placeholder="1-31" required>
-                </div>
-                <div class="field mb-0">
-                  <label for="family-event-year">Year (opt)</label>
-                  <input id="family-event-year" type="number" min="1850" max="2200" placeholder="1990">
-                </div>
-              </div>
-              <label class="switch">
-                <input id="family-event-share" type="checkbox" checked>
-                <span>Share with linked units/homes</span>
-              </label>
-              <button id="btn-save-family-event" class="btn btn-primary btn-sm" type="submit">Save Event</button>
-            </form>
-          </details>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Family Notes &amp; Linked Units</h2>
-            <button id="btn-link-sync-all" class="btn btn-ghost btn-sm" type="button">Sync All</button>
-          </div>
-          <div id="family-notes-list" class="stack-sm">
-            <p class="muted small m-0">No active family notes.</p>
-          </div>
-          <form id="form-send-family-note" class="backup-section mt-md stack-sm">
-            <span class="label-text">Send Note to a Linked Unit</span>
-            <p id="family-note-helper" class="muted small m-0">Link another unit below to send calm family notes.</p>
+      <section id="tab-notes" class="tab-panel hidden" data-parent="settings">
+        <h2 class="page-title" tabindex="-1">Family notes</h2>
+        <form id="form-send-family-note" class="card">
+          <div class="field">
+            <label for="family-note-peer">Send to</label>
             <select id="family-note-peer"></select>
-            <div class="row gap-sm">
-              <input id="family-note-text" type="text" maxlength="140" placeholder="Short note (max 140 chars)…" required>
-              <button id="btn-send-family-note" class="btn btn-secondary" type="submit">Send</button>
-            </div>
-          </form>
-
-          <div class="backup-section mt-md">
-            <div class="label-text mb-xs">Linked Units</div>
-            <div id="linked-peers-list" class="stack-sm">
-              <p class="muted small m-0">No linked units yet.</p>
-            </div>
           </div>
+          <p id="family-note-helper" class="muted small m-0">Link a display and enable notes to send a message.</p>
+          <div class="field">
+            <label for="family-note-text">Message</label>
+            <textarea id="family-note-text" rows="3" maxlength="140" required></textarea>
+            <span class="muted small" id="note-counter">0 of 140 characters</span>
+          </div>
+          <button id="btn-send-family-note" class="btn btn-primary btn-block" type="submit">Send</button>
+        </form>
+        <div class="card link-group">
+          <button type="button" class="link-row" data-page="linked">
+            <svg class="icon" aria-hidden="true"><use href="#i-display"/></svg> Linked displays <span class="value" id="peer-summary"></span>
+          </button>
+          <button type="button" class="link-row" data-page="shared-albums" data-owner>
+            <svg class="icon" aria-hidden="true"><use href="#i-photo"/></svg> Shared family albums
+          </button>
+        </div>
+        <div id="family-notes-list" class="stack-sm"></div>
+      </section>
 
-          <div id="link-invite-section" class="backup-section mt-md">
-            <span class="label-text">Create Single-Use Invite</span>
-            <div class="row gap-sm mt-xs wrap">
+      <section id="tab-linked" class="tab-panel hidden" data-parent="notes">
+        <h2 class="page-title" tabindex="-1">Linked displays</h2>
+        <div class="card">
+          <div id="linked-peers-list" class="stack-sm"></div>
+          <button id="btn-link-sync-all" class="btn btn-secondary btn-block mt-md" type="button">Sync all</button>
+        </div>
+        <button type="button" class="btn btn-primary btn-block" data-page="invite" data-owner>Link a display</button>
+      </section>
+
+      <section id="tab-invite" class="tab-panel hidden" data-parent="linked" data-owner>
+        <h2 class="page-title" tabindex="-1">Link a display</h2>
+        <div class="segmented" role="group" aria-label="Link method">
+          <button type="button" class="seg-btn" data-invite="create">Create invite</button>
+          <button type="button" class="seg-btn" data-invite="join">Join with code</button>
+        </div>
+        <div id="link-invite-section">
+          <div class="intro">
+            <svg class="icon" aria-hidden="true"><use href="#i-display"/></svg>
+            <h3>Invite a display</h3>
+            <p>This single-use invite expires in five minutes.</p>
+          </div>
+          <div class="card">
+            <div class="field">
+              <label for="invite-scope">Connection</label>
               <select id="invite-scope" class="flex-1">
                 <option value="same_home">Same Home</option>
                 <option value="family_home">Linked Home</option>
               </select>
-              <button id="btn-create-invite" class="btn btn-secondary" type="button">Create Invite</button>
             </div>
+            <div class="row between"><span>From</span><span class="muted" data-room></span></div>
+          </div>
+          <button id="btn-create-invite" class="btn btn-primary btn-block" type="button">Create invite</button>
             <div id="invite-result-panel" class="backup-secret-box hidden mt-sm">
               <div class="muted small">Single-use invite code · expires in 5m</div>
               <code id="invite-code-value" class="secret-code"></code>
@@ -876,52 +1052,81 @@
                 <button id="btn-copy-invite-url" class="btn btn-primary btn-sm hidden" type="button">Copy Invite URL</button>
               </div>
             </div>
-          </div>
-
-          <form id="form-link-join" class="backup-section mt-md stack-sm">
-            <span class="label-text">Link Another Unit</span>
-            <input id="join-peer-url" type="text" placeholder="Unit URL (https://… or LAN address)" required>
-            <div class="grid-2">
-              <input id="join-invite-code" type="text" placeholder="Invite Code" autocomplete="off" required>
-              <input id="join-peer-name" type="text" maxlength="48" placeholder="Friendly Name (optional)">
-            </div>
-            <div class="row gap-sm wrap">
+        </div>
+        <form id="form-link-join" class="card stack-sm hidden">
+          <label for="join-peer-url">Display address</label>
+          <input id="join-peer-url" type="text" placeholder="HTTPS or local address" required>
+          <label for="join-invite-code">Invite code</label>
+          <input id="join-invite-code" type="text" autocomplete="off" required>
+          <label for="join-peer-name">Display name</label>
+          <input id="join-peer-name" type="text" maxlength="48" placeholder="Optional">
+          <label for="join-scope">Connection</label>
               <select id="join-scope" class="flex-1">
                 <option value="same_home">Same Home</option>
                 <option value="family_home">Linked Home</option>
               </select>
-              <button id="btn-link-join-submit" class="btn btn-primary" type="submit">Link Unit</button>
-            </div>
-          </form>
+          <button id="btn-link-join-submit" class="btn btn-primary btn-block" type="submit">Link display</button>
+        </form>
+      </section>
 
-          <div id="link-shared-albums-section" class="backup-section mt-md">
+      <section id="tab-shared-albums" class="tab-panel hidden" data-parent="notes" data-owner>
+        <h2 class="page-title" tabindex="-1">Shared family albums</h2>
+          <div id="link-shared-albums-section" class="card">
             <div class="row between gap-sm mb-xs">
-              <span class="label-text">Shared Family Albums (&ldquo;On This Day&rdquo;)</span>
+              <span class="label-text">On This Day</span>
               <button id="btn-save-shared-albums" class="btn btn-secondary btn-sm" type="button">Save</button>
             </div>
             <div id="shared-albums-list" class="stack-sm">
               <p class="muted small m-0">Add a Phone photo album in Photos first to share it.</p>
             </div>
           </div>
-        </div>
+      </section>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>Paired Devices</h2>
-            <span class="pill" id="paired-role-badge"></span>
-          </div>
-          <div id="paired-devices-list" class="stack-sm"></div>
+      <section id="tab-devices" class="tab-panel hidden" data-parent="settings">
+        <h2 class="page-title" tabindex="-1">Devices &amp; access</h2>
+        <div class="card-head">
+          <h3 class="caption">Paired with <span data-room></span></h3>
+          <span id="paired-role-badge" class="pill"></span>
         </div>
+        <div id="paired-devices-list" class="card link-group"></div>
+        <p class="muted small">Open a device to review its access.</p>
+      </section>
 
+      <section id="tab-support" class="tab-panel hidden" data-parent="settings" data-owner>
+        <h2 class="page-title" tabindex="-1">Logs &amp; backup</h2>
+        <div class="card link-group">
+          <button type="button" class="link-row" data-page="logs">
+            <svg class="icon" aria-hidden="true"><use href="#i-note"/></svg> Activity Log
+          </button>
+          <button type="button" class="link-row" data-page="backup">
+            <svg class="icon" aria-hidden="true"><use href="#i-backup"/></svg> Backup &amp; restore
+          </button>
+        </div>
+      </section>
+
+      <section id="tab-logs" class="tab-panel hidden" data-parent="support" data-owner>
+        <h2 class="page-title" tabindex="-1">Activity Log</h2>
         <div class="card" id="logs-card">
           <div class="card-head">
-            <h2>Logs &amp; Traces</h2>
-            <span class="pill" id="logs-summary-badge">24h</span>
+            <strong data-room></strong>
+            <select id="logs-filter-timeframe" aria-label="Filter by timeframe">
+              <option value="15m">Last 15m</option>
+              <option value="1h">Last 1h</option>
+              <option value="6h">Last 6h</option>
+              <option value="24h" selected>Last 24h</option>
+              <option value="7d">Last 7d</option>
+              <option value="all">All time</option>
+            </select>
           </div>
-          <p class="muted small m-0 mb-sm">
-            Daemon logs, voice turn traces, and wake events on this display. Tap any row for full details.
-          </p>
-          <div class="logs-filters mb-sm">
+          <p id="logs-summary-badge" role="status" class="muted small">Loading…</p>
+          <div class="segmented" aria-label="Severity" role="group">
+            <button class="seg-btn" type="button" data-severity="all">All</button>
+            <button class="seg-btn" type="button" data-severity="warn">Warnings</button>
+            <button class="seg-btn" type="button" data-severity="error">Errors</button>
+          </div>
+          <details class="disclosure">
+            <summary>More filters</summary>
+            <div class="logs-filters">
             <select id="logs-filter-severity" aria-label="Filter by severity">
               <option value="all">All severities</option>
               <option value="error">Errors only</option>
@@ -936,44 +1141,49 @@
               <option value="trace">Voice traces</option>
               <option value="wake">Wake events</option>
             </select>
-            <select id="logs-filter-timeframe" aria-label="Filter by timeframe">
-              <option value="15m">Last 15m</option>
-              <option value="1h">Last 1h</option>
-              <option value="6h">Last 6h</option>
-              <option value="24h" selected>Last 24h</option>
-              <option value="7d">Last 7d</option>
-              <option value="all">All time</option>
-            </select>
-          </div>
+            </div>
           <div class="row gap-sm mb-sm">
-            <input id="logs-filter-search" type="search" placeholder="Search events, providers, models…" aria-label="Search logs" style="flex:1;">
+            <input id="logs-filter-search" type="search" placeholder="Search events, providers, models…" aria-label="Search logs">
             <button id="btn-logs-refresh" class="btn btn-secondary btn-sm" type="button">Refresh</button>
           </div>
+          </details>
+        </div>
           <div id="logs-list" class="logs-list" aria-live="polite">
             <p class="muted small m-0">Tap Refresh to load recent logs and traces.</p>
           </div>
+      </section>
+
+      <section id="tab-backup" class="tab-panel hidden" data-parent="support" data-owner>
+        <h2 class="page-title" tabindex="-1">Backup &amp; restore</h2>
+        <div id="backup-card">
+          <div class="intro">
+            <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>
+            <h3><span data-room></span> backup</h3>
+            <p>Keep your recovery key separate from the downloaded file.</p>
+          </div>
+          <button id="btn-backup-download" class="btn btn-primary btn-block" type="button">Download encrypted backup</button>
+          <p id="backup-status-summary" class="muted small">Checking backup status…</p>
         </div>
+        <div class="card link-group">
+          <button type="button" class="link-row" data-page="recovery">
+            <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg> Recovery key <span class="value" id="key-summary"></span>
+          </button>
+          <button type="button" class="link-row" data-page="nightly">
+            <svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg> Nightly backup <span class="value" id="backup-ha-badge"></span>
+          </button>
+          <button type="button" class="link-row" data-page="restore">
+            <svg class="icon" aria-hidden="true"><use href="#i-backup"/></svg> Restore from a file
+          </button>
+        </div>
+      </section>
 
-        <div class="card" id="backup-card">
-          <div class="card-head">
-            <h2>Backup &amp; Restore</h2>
-            <span class="pill" id="backup-ha-badge">Manual</span>
-          </div>
-          <div class="row between wrap gap-sm">
-            <p id="backup-status-summary" class="muted small m-0">Checking backup status…</p>
-            <button id="btn-backup-download" class="btn btn-ghost btn-sm" type="button">Download Now</button>
-          </div>
-
-          <div class="backup-section mt-md">
-            <div class="row between wrap gap-sm">
-              <div>
-                <div class="label-text">Emergency Recovery Key</div>
-                <p id="backup-recovery-hint" class="muted small m-0">Shown once to save offline. Required to decrypt backups on a new display.</p>
-              </div>
-              <button id="btn-backup-recovery-key" class="btn btn-secondary btn-sm" type="button">Show / Save Key Once</button>
-            </div>
+      <section id="tab-recovery" class="tab-panel hidden" data-parent="backup" data-owner>
+        <h2 class="page-title" tabindex="-1">Recovery key</h2>
+        <div class="card">
+          <p id="backup-recovery-hint" class="muted small m-0">Save the key offline. You’ll need it to restore a backup.</p>
+          <button id="btn-backup-recovery-key" class="btn btn-secondary btn-block mt-md" type="button">Reveal once</button>
             <div id="backup-recovery-panel" class="backup-secret-box hidden mt-sm">
-              <div class="muted small">One-time reveal: save this key somewhere safe now. It will not be shown again over HTTP.</div>
+              <div class="muted small">Save this key somewhere safe now. You can only see it once.</div>
               <code id="backup-recovery-value" class="secret-code"></code>
               <div class="row gap-xs wrap mt-xs">
                 <button id="btn-backup-copy-key" class="btn btn-secondary btn-sm" type="button">Copy Key</button>
@@ -991,54 +1201,70 @@
                 <button id="btn-backup-rotate-key" class="btn btn-secondary btn-sm" type="button">Rotate Key</button>
               </div>
             </details>
-          </div>
+        </div>
+      </section>
 
-          <details id="backup-ha-details" class="backup-section mt-md">
-            <summary class="ha-summary">Automatic Nightly Backup</summary>
-            <p class="muted small mt-xs">
-              Generate a read-only sync token for scheduled encrypted backups on your local network.
-            </p>
-            <button id="btn-backup-pull-token" class="btn btn-secondary btn-sm mt-xs" type="button">Generate Sync Token</button>
+      <section id="tab-nightly" class="tab-panel hidden" data-parent="backup" data-owner>
+        <h2 class="page-title" tabindex="-1">Nightly backup</h2>
+        <div class="intro">
+          <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+          <h3>Set up a schedule</h3>
+          <p>A new read-only token replaces the previous one. Update existing schedules to use the new token.</p>
+        </div>
+        <div class="card" id="backup-ha-details">
+          <div class="row between"><span>Source</span><strong data-room></strong></div>
+          <div class="row between mt-md"><span>Automation</span><span>Home Assistant</span></div>
+        </div>
+        <button id="btn-backup-pull-token" class="btn btn-primary btn-block" type="button">Review token replacement</button>
             <div id="backup-ha-token-panel" class="backup-secret-box hidden mt-sm">
-              <div class="muted small">One-time read-only pull token (replaces any previous token):</div>
+              <div class="muted small">Save your read-only token now.</div>
               <code id="backup-pull-token-value" class="secret-code"></code>
               <div class="row gap-xs wrap mt-xs">
                 <button id="btn-backup-copy-token" class="btn btn-secondary btn-sm" type="button">Copy Token</button>
                 <button id="btn-backup-copy-snippet" class="btn btn-primary btn-sm" type="button">Copy HA Snippet</button>
               </div>
               <details class="mt-sm">
-                <summary class="ha-summary">Advanced: Home Assistant Automation</summary>
+                <summary class="ha-summary">Home Assistant automation</summary>
                 <pre id="backup-ha-snippet" class="code-snippet mt-xs"></pre>
               </details>
             </div>
-          </details>
+      </section>
 
-          <div class="backup-section mt-md">
-            <h3 class="subhead">Restore from Backup</h3>
-            <p class="muted small m-0 mb-sm">
-              Restore settings, timers, accounts, camera presets, and packs from a <code>.quack-backup</code> file.
-            </p>
-            <div class="field">
-              <label for="backup-restore-key">Recovery Key</label>
-              <input id="backup-restore-key" type="password" autocomplete="off" placeholder="Paste Emergency Kit Recovery Key">
-            </div>
-            <div class="row gap-sm wrap">
-              <label class="btn btn-secondary file-btn" for="backup-restore-file">Choose .quack-backup</label>
-              <input id="backup-restore-file" type="file" accept=".quack-backup,application/octet-stream" class="sr-only">
-              <span id="backup-restore-filename" class="muted small">No file selected</span>
-            </div>
-            <button id="btn-backup-restore" class="btn btn-primary btn-block mt-sm" type="button">Restore Backup</button>
-            <p id="backup-restore-result" class="small mt-xs hidden" role="status"></p>
+      <section id="tab-restore" class="tab-panel hidden" data-parent="backup" data-owner>
+        <h2 class="page-title" tabindex="-1">Restore a backup</h2>
+        <div class="card">
+          <div class="status-line"><svg class="icon" aria-hidden="true"><use href="#i-display"/></svg><strong>Restore to <span data-room></span></strong></div>
+          <p class="muted small">Settings, timers, accounts, camera presets, sound packs and allowed YouTube channels may change.</p>
+          <button id="btn-choose-backup" type="button" class="btn btn-secondary btn-block">Choose backup file</button>
+          <input id="backup-restore-file" type="file" accept=".quack-backup,application/octet-stream" hidden>
+          <p id="backup-restore-filename" class="muted small">No file selected</p>
+          <div class="field mb-0">
+            <label for="backup-restore-key">Recovery key</label>
+            <input id="backup-restore-key" type="password" autocomplete="off" placeholder="Enter recovery key">
           </div>
         </div>
+        <button id="btn-backup-restore" class="btn btn-primary btn-block" type="button">Review before restoring</button>
+        <button id="btn-restore-cancel" class="btn btn-ghost btn-block" type="button">Cancel</button>
+        <p id="backup-restore-result" class="small mt-xs hidden" role="status"></p>
       </section>
     </div>
 
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </main>
 
+  <dialog id="review" aria-labelledby="review-title" aria-describedby="review-message">
+    <form method="dialog">
+      <h2 id="review-title"></h2>
+      <p id="review-message" class="muted"></p>
+      <div class="equal-actions">
+        <button class="btn btn-secondary" value="cancel" autofocus>Cancel</button>
+        <button id="review-confirm" class="btn btn-primary" value="confirm">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
   <nav id="tab-bar" class="tabbar hidden" aria-label="Primary">
-    <button class="tab-btn active" data-tab="home" type="button">
+    <button class="tab-btn active" data-tab="home" aria-current="page" type="button">
       <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.2L12 4.5l8 6.7V19.5a1 1 0 0 1-1 1h-4.5v-6h-5v6H5a1 1 0 0 1-1-1z"/></svg>
       <span>Home</span>
     </button>

@@ -383,3 +383,38 @@ public enum QuackTokens {
         }
     }
 }
+
+public extension QuackPaletteTokens {
+    /// Text, strokes and rails sit on the panel. Tile fills keep their paired inks.
+    var warmAccent: QuackHexColor {
+        switch id {
+        case .night: butterInk
+        case .alabaster: panelAccent
+        case .citrus, .lagoon: butter
+        }
+    }
+
+    var coolAccent: QuackHexColor {
+        id == .night || id.isLight ? skyInk : sky
+    }
+
+    var speechAccent: QuackHexColor {
+        id == .night ? orangeInk : orange
+    }
+
+    /// The display puts the Minimal face on a dark plate in daylight Alabaster.
+    var minimalClockSurface: QuackHexColor { id.isLight ? plateUpper : screenBg }
+
+    /// The clock and code plates stay dark even on Alabaster.
+    var plateAccent: QuackHexColor { id == .night ? butterInk : butter }
+
+    /// Same phase colors on the room display, Talk, and the Live Activity.
+    func voiceColor(for phase: QuackVoicePhase) -> Color {
+        switch phase {
+        case .listening: coolAccent.color
+        case .speaking: speechAccent.color
+        case .connecting, .thinking, .idle: warmAccent.color
+        case .error: QuackTokens.Semantic.danger.color
+        }
+    }
+}

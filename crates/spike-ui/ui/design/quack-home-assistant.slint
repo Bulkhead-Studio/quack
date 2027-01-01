@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+import { Theme, Grid } from "tokens.slint";
+import { Icons } from "icons.slint";
+import { QuackIcons } from "quack-icons.slint";
+import { Icon, ScrollFade } from "components.slint";
+import { ShellKey } from "quack-components.slint";
+import { HaRow, HaCheck, Words, SetupRow } from "companion-types.slint";
+import { PairStep } from "quack-companion.slint";
+
+export component QuackHomeAssistant inherits Rectangle {
+    in property <[HaRow]> rows;
+    in property <Words> t;
+    in property <bool> configured;
+    in property <bool> busy;
+    in property <bool> requested;
+    in property <bool> done;
+    in property <string> status;
+    in property <string> step;
+    in property <bool> still;
+    in property <string> ui-lang;
+    callback check();
+    callback repair(string);
+    callback later();
+    callback open-home();
+    callback unlink();
+    private property <bool> portrait: root.width < root.height;
+    private property <bool> rtl: root.ui-lang == "he";
+    private property <bool> working: root.busy && root.requested;
+    private property <bool> ready: !root.busy && root.done;
+    private property <bool> failed: !root.busy && !root.ready && root.status != "";
+    private property <bool> checks: root.configured && !root.working && !root.ready && !root.failed;
+    private property <length> pane: min(1054px, root.width - 64px);
+    private property <length> band: root.height - 128px;
+    private property <color> accent: Theme.is-night || Theme.palette == "alabaster" ? Theme.panel-accent : Theme.butter;
+    pure function tr3(en: string, he: string, ru: string) -> string {
+        return root.rtl ? he : root.ui-lang == "ru" ? ru : en;
+    }
+    if root.checks: Rectangle {
+        width: root.pane; height: parent.height;
+        list := Flickable {
+            y: 20px; width: parent.width; height: root.band - 48px;
+            content-height: max(self.height, items.preferred-height);
+            items := VerticalLayout {
+                width: list.width - 10px; spacing: 16px; alignment: start;
+                for row in root.rows: HaCheck {
+                    check: row; rtl: root.rtl;
+                    repair-label: root.tr3(root.t.ha-repair, "תיקון", "Исправить");
+                    enabled: !root.busy;
+                    repair => { root.repair(row.id); }
+                }
+            }
+            if root.rows.length == 0: Text {
+                width: list.width; height: list.height; font-size: 29px; color: Theme.idle-ink;
+                text: root.busy ? root.t.ha-working
+                    : root.tr3("Check the connection to see its status.", "בדקו את החיבור כדי לראות את מצבו.",
+                        "Проверьте подключение, чтобы увидеть состояние.");
+                horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+            }
+        }
+        ScrollFade {
+            x: 0px; y: list.y + list.height - self.height; width: list.width;
+            more: list.content-height + list.content-y > list.height + 1px;
+        }
+        if !root.busy: ShellKey {
+            x: root.rtl ? parent.width - self.width : 0px; y: root.band;
+            label: root.tr3(root.t.ha-unlink, "ניתוק", "Отключить");
+            width: 224px; height: 90px; type-size: 27px;
+            fill: Theme.danger.with-alpha(0.09); ink: Theme.danger;
+            activated => { root.unlink(); }
+        }
+    }
+    if !root.checks: stage := Rectangle {
+        width: root.pane; y: 0px; height: root.band - 10px;
+        Rectangle {
+            width: min(parent.height + 116px, parent.width); height: self.width;
+            background: @radial-gradient(circle, root.accent.with-alpha(0.12), transparent);
+        }
+        VerticalLayout {
+            alignment: center; spacing: 18px;
+            HorizontalLayout {
+                alignment: center;
+                Icon {
+                    width: 114px; height: 114px; color: root.failed ? Theme.danger : root.accent;
+                    source: root.working ? Icons.refresh-44 : root.ready ? Icons.check-44
+                        : root.failed ? Icons.alert-circle-64 : QuackIcons.home-house;
+                }
+            }
+            Text {
+                text: root.working ? root.tr3(root.t.ha-working, "בודק את החיבור", "Проверка подключения")
+                    : root.ready ? root.tr3("Home Assistant is ready", "החיבור מוכן", "Home Assistant готов")
+                    : root.failed ? root.tr3("Check your Home Assistant connection", "בדקו את החיבור אל Home Assistant",
+                        "Проверьте подключение к Home Assistant")
+                    : root.tr3("Connect Quack to your home", "חברו את קוואק לבית", "Подключите Quack к дому");
+                font-size: 40px; font-weight: 700; color: Theme.ink-white;
+                horizontal-alignment: center; wrap: word-wrap;
+            }
+            Text {
+                text: root.working ? (root.step != "" ? root.step : root.tr3(root.t.ha-working-wait,
+                        "השאירו את הצג דולק בזמן הבדיקה.", "Оставьте экран включённым на время проверки."))
+                    : root.ready ? root.tr3("Open Home to control your devices.", "פתחו את הבית כדי לשלוט במכשירים.",
+                        "Управляйте устройствами на экране «Дом».")
+                    : root.failed ? root.status
+                    : root.tr3(root.t.ha-intro, "ההגדרות הקיימות יישמרו.", "Текущие настройки Home Assistant сохранятся.");
+                font-size: 25px; color: Theme.idle-ink; horizontal-alignment: center;
+                wrap: word-wrap; max-height: 200px; overflow: elide;
+            }
+            if root.working: HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 472px; height: 10px; border-radius: 5px; background: Theme.rule-top;
+                    Rectangle {
+                        property <angle> angle: root.still || Theme.is-night ? 90deg : animation-tick() / 2s * 360deg;
+                        x: (parent.width - self.width) * (0.5 - cos(self.angle) / 2);
+                        width: 134px; height: parent.height; border-radius: 5px;
+                        background: Theme.panel-accent;
+                    }
+                }
+            }
+        }
+    }
+    if !root.busy: actions := Rectangle {
+        y: root.band; width: root.failed ? 626px : root.pane; height: 92px;
+        if root.failed: ShellKey {
+            x: root.rtl ? parent.width - self.width : 0px; width: 228px; height: parent.height;
+            label: root.tr3(root.t.later, "אחר כך", "Позже"); type-size: 26px;
+            activated => { root.later(); }
+        }
+        ShellKey {
+            width: root.ui-lang == "ru" && root.checks ? 450px : 378px; height: parent.height;
+            x: root.failed || root.checks ? (root.rtl ? 0px : parent.width - self.width)
+                : (parent.width - self.width) / 2;
+            glyph: root.failed || root.checks ? Icons.refresh-44 : root.ready ? QuackIcons.home-house
+                : root.rtl ? Icons.chevron-left-40 : Icons.chevron-right-28;
+            glyph-size: 32px; type-size: 26px; fill: Theme.orange; ink: Theme.orange-ink;
+            label: root.ready ? root.tr3("Open Home", "לפתוח את הבית", "Открыть дом")
+                : root.failed ? root.tr3("Check again", "לבדוק שוב", "Повторить")
+                : root.checks ? root.tr3(root.t.ha-check, "בדיקה ותיקון", "Проверить и исправить")
+                : root.tr3(root.t.ha-configure, "הגדרה", "Настроить");
+            action-key: self.label;
+            activated => { if root.ready { root.open-home(); } else { root.check(); } }
+        }
+    }
+}
+
+export component QuackHomeAssistantLink inherits Rectangle {
+    in property <image> qr;
+    in property <string> wifi;
+    in property <string> address;
+    in property <string> status;
+    in property <string> ui-lang;
+    in property <bool> linked;
+    in property <string> close-label;
+    callback leave();
+    private property <bool> portrait: root.width < root.height;
+    private property <bool> rtl: root.ui-lang == "he";
+    private property <length> band: root.height - 124px;
+    private property <length> panel: root.portrait ? 452px : 484px;
+    pure function tr3(en: string, he: string, ru: string) -> string {
+        return root.rtl ? he : root.ui-lang == "ru" ? ru : en;
+    }
+    frame := Rectangle {
+        y: 4px; width: parent.width - 64px; height: root.band - 26px;
+        code := Rectangle {
+            x: root.rtl ? parent.width - self.width : 0px; y: 0px;
+            width: root.portrait ? parent.width : parent.width * 0.41;
+            height: root.portrait ? root.panel : parent.height;
+            background: Theme.panel-alt; border-radius: Grid.card-radius;
+            if root.qr.width > 0 && !root.linked: Rectangle {
+                y: 20px; width: min(parent.height - 112px, parent.width - 48px); height: self.width;
+                background: white; border-radius: Grid.card-radius;
+                Image {
+                    source: root.qr; width: parent.width - 24px; height: self.width;
+                    image-rendering: pixelated; image-fit: contain;
+                }
+            }
+            if root.qr.width == 0 || root.linked: Icon {
+                width: 110px; height: 110px; y: (parent.height - self.height - 76px) / 2;
+                source: root.linked ? Icons.check-44 : Icons.information-28;
+                color: root.linked ? Theme.ok : Theme.panel-accent;
+            }
+            Text {
+                y: parent.height - 85px; width: parent.width - 36px; height: 76px;
+                text: root.address == "" ? "Home Assistant" : root.address;
+                font-size: 21px; color: Theme.idle-ink; wrap: char-wrap; overflow: elide;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        right := Rectangle {
+            x: root.portrait || root.rtl ? 0px : code.width + 18px;
+            y: root.portrait ? code.height + 18px : 0px;
+            width: root.portrait ? frame.width : frame.width - code.width - 18px;
+            height: frame.height - self.y;
+            background: Theme.panel-alt; border-radius: Grid.card-radius;
+            if root.qr.width > 0 && !root.linked: Rectangle {
+                for i in 3: PairStep {
+                    y: i * self.height; width: right.width; height: right.height / 3;
+                    number: i + 1; rtl: root.rtl;
+                    title: i == 0 ? root.tr3("Scan the code", "סרקו את הקוד", "Отсканируйте код")
+                        : i == 1 ? root.tr3("Allow Quack", "אשרו לקוואק גישה", "Разрешите доступ")
+                        : root.tr3("Return here", "חזרו לצג הזה", "Вернитесь к экрану");
+                    detail: i == 0 ? root.tr3("Use your phone’s camera.", "השתמשו במצלמה של הטלפון.", "Используйте камеру телефона.")
+                        : i == 1 ? root.tr3("Sign in to Home Assistant if asked.", "אם תתבקשו, היכנסו אל Home Assistant.",
+                            "При необходимости войдите в Home Assistant.")
+                        : root.tr3("Quack will confirm the link.", "קוואק יאשר את החיבור.", "Quack подтвердит подключение.");
+                }
+            }
+            if root.qr.width == 0 || root.linked: Text {
+                width: parent.width - 64px;
+                text: root.status != "" ? root.status : root.tr3("Preparing the link…", "מכין את הקישור…", "Создаём ссылку…");
+                color: Theme.ink-white; font-size: 30px; wrap: word-wrap;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+    }
+    Rectangle {
+        y: root.band; width: frame.width; height: 88px;
+        VerticalLayout {
+            x: root.rtl ? 244px : 0px; width: parent.width - 244px;
+            height: parent.height; alignment: center; spacing: 4px;
+            if root.wifi != "": SetupRow { icon: Icons.wifi-28; text: root.wifi; color: Theme.idle-ink; }
+            if root.qr.width > 0 && root.status != "" && !root.linked: SetupRow {
+                icon: Icons.information-28; text: root.status; color: Theme.panel-accent;
+            }
+        }
+        ShellKey {
+            x: root.rtl ? 0px : parent.width - self.width; width: 224px; height: parent.height;
+            label: root.close-label; type-size: 26px; activated => { root.leave(); }
+        }
+    }
+}

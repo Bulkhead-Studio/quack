@@ -10,7 +10,7 @@ import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
 import { JobCardRow } from "quack-jobs-home.slint";
-import { GlassActionButton } from "quack-components.slint";
+import { GlassActionButton, ShellKey } from "quack-components.slint";
 
 // The same one-touch voice action on app headers and on full-bleed photos.
 export component QuackTalkKey inherits QuackBentoCard {
@@ -153,8 +153,9 @@ export component QuackSoundCaption inherits Rectangle {
     private property <bool> has-subtitle: root.subtitle != ""
         && root.subtitle != "take-1" && root.subtitle != "take-2" && root.subtitle != "take-3";
 
+    out property <length> text-top: copy.y;
     // Keep line breaks stable through a reveal. In portrait the actions slide in below the title.
-    Rectangle {
+    copy := Rectangle {
         x: root.rtl ? parent.width - self.width - root.inset : root.inset;
         width: parent.width - 2 * root.inset - (root.stacked ? 0px : root.action-width + 24px);
         height: name.height + (root.has-subtitle ? translations.height + 6px : 0px);
@@ -197,8 +198,8 @@ component SoundPlayerButton inherits Rectangle {
 
     Rectangle {
         width: parent.width; height: parent.height;
-        border-radius: self.height / 2;
-        background: root.primary ? Theme.butter : root.return-key ? #151310a6 : #24211edd;
+        border-radius: Grid.control-radius;
+        background: root.primary ? Theme.butter : root.return-key ? #151310da : #38342ff5;
         border-width: root.primary ? 0px : 2px;
         border-color: #ffffff30;
         transform-scale: touch.pressed ? 0.96 : 1.0;
@@ -235,6 +236,8 @@ export component QuackSoundsOverlay inherits Rectangle {
     in property <bool> generated: false;
     in property <bool> pinned: false;
     in property <string> toast;
+    in property <string> visual-key;
+    in property <bool> task-visible;
     in property <float> focal-x: 0.5;
     in property <float> focal-y: 0.25;
     in property <string> language: "en";
@@ -289,6 +292,22 @@ export component QuackSoundsOverlay inherits Rectangle {
     private property <bool> replay-wave: false;
     private property <duration> replay-start;
     private property <bool> pin-bounce: false;
+    private property <bool> pin-requested;
+    private property <bool> pin-confirmed;
+    // Confirm only the active item, and only after the library reports its new state.
+    changed visual-key => {
+        root.pin-requested = false;
+        root.pin-confirmed = false;
+        root.replay-wave = false;
+    }
+    pin-request-timeout := Timer {
+        interval: 4s; running: root.pin-requested;
+        triggered => { root.pin-requested = false; }
+    }
+    confirmation-timer := Timer {
+        interval: 2s; running: root.pin-confirmed;
+        triggered => { root.pin-confirmed = false; }
+    }
     private property <float> replay-scale: root.motion-off || !root.bloom ? 0.0 : 1.0;
     animate replay-scale {
         duration: root.motion-off ? 0ms : root.bloom ? 140ms : 280ms;
@@ -301,7 +320,7 @@ export component QuackSoundsOverlay inherits Rectangle {
     }
     wave-timer := Timer {
         interval: 930ms;
-        running: root.replay-wave && !root.motion-off;
+        running: root.replay-wave;
         triggered => { root.replay-wave = false; }
     }
     pin-timer := Timer {
@@ -310,6 +329,11 @@ export component QuackSoundsOverlay inherits Rectangle {
         triggered => { root.pin-bounce = false; }
     }
     changed pinned => {
+        if root.pin-requested {
+            root.pin-requested = false;
+            root.pin-confirmed = true;
+            confirmation-timer.restart();
+        }
         root.pin-bounce = !root.motion-off;
         if (root.pin-bounce) { pin-timer.restart(); }
     }
@@ -322,12 +346,12 @@ export component QuackSoundsOverlay inherits Rectangle {
     }
     function replay() {
         root.again();
+        root.replay-wave = true;
+        wave-timer.restart();
         if (!root.motion-off) {
             root.bloom = true;
             root.replay-start = animation-tick();
-            root.replay-wave = true;
             bloom-timer.restart();
-            wave-timer.restart();
         }
         if (root.controls-visible && !root.presence-near) {
             controls-hide-timer.restart();
@@ -372,14 +396,17 @@ export component QuackSoundsOverlay inherits Rectangle {
 
     if root.generated: Rectangle {
         x: root.rtl ? 32px : parent.width - self.width - 32px;
-        y: 46px;
-        width: 44px; height: 44px;
-        border-radius: Grid.stamp-radius;
-        background: Theme.sky;
+        y: 37px; width: min(parent.width / 2 - 200px, generated-name.preferred-width + 80px);
+        height: 62px; border-radius: Grid.control-radius; background: #171614df;
         opacity: root.chrome-opacity;
         Icon {
-            x: 11px; y: 11px; width: 22px; height: 22px;
-            source: QuackIcons.sparkle; color: Theme.sky-ink;
+            x: root.rtl ? parent.width - 46px : 16px; width: 30px; height: 30px;
+            source: QuackIcons.sparkle; color: Theme.level-ink;
+        }
+        generated-name := Text {
+            x: root.rtl ? 12px : 54px; width: parent.width - 66px; height: parent.height;
+            text: root.tri("Generated", "נוצר ב-AI", "Создано ИИ");
+            color: Theme.level-ink; font-size: 22px; font-weight: 700; vertical-alignment: center; overflow: elide;
         }
     }
 
@@ -391,14 +418,16 @@ export component QuackSoundsOverlay inherits Rectangle {
         opacity: root.chrome-opacity;
     }
 
-    if root.toast != "": Rectangle {
-        x: (parent.width - self.width) / 2; y: 32px;
-        width: min(parent.width - 460px, notice.preferred-width + 36px);
+    if (root.pin-confirmed || root.toast != "") && !root.task-visible: Rectangle {
+        y: 37px; width: min(parent.width - 462px, notice.preferred-width + 36px);
         height: 64px; border-radius: Grid.control-radius;
-        background: #03050dc4; opacity: root.chrome-opacity;
+        background: #161512ec; opacity: root.chrome-opacity;
         notice := Text {
             x: 18px; y: 0px; width: parent.width - 36px; height: parent.height;
-            text: root.toast; color: Theme.accent; font-size: 22px;
+            text: !root.pin-confirmed ? root.toast
+                : root.pinned ? root.tri("Saved to Pinned", "נשמר בנעוצים", "Добавлено в закреплённые")
+                : root.tri("Removed from Pinned", "הוסר מהנעוצים", "Убрано из закреплённых");
+            color: Theme.butter; font-size: 23px; font-weight: 700;
             vertical-alignment: center; horizontal-alignment: center; overflow: elide;
         }
     }
@@ -411,6 +440,10 @@ export component QuackSoundsOverlay inherits Rectangle {
         opacity: root.controls-reveal * root.chrome-opacity;
         visible: self.opacity > 0.01;
 
+        Rectangle {
+            x: -10px; y: -10px; height: parent.height + 20px; width: parent.width + 20px;
+            border-radius: Grid.tile-radius; background: #171513ec; border-width: 1px; border-color: #ffffff38;
+        }
         again-key := SoundPlayerButton {
             x: root.rtl ? parent.width - self.width : 0px; y: 0px;
             width: caption.stacked ? round((parent.width - parent.height - 28px) / 2.15 / 1px) * 1px : 253px;
@@ -453,22 +486,27 @@ export component QuackSoundsOverlay inherits Rectangle {
             }
             clicked => {
                 if (root.controls-visible && !root.presence-near) { controls-hide-timer.restart(); }
+                root.pin-requested = true;
+                pin-request-timeout.restart();
                 root.pin-toggled();
             }
         }
     }
 
-    if root.replay-wave && !root.motion-off: Rectangle {
-        property <float> progress: clamp((animation-tick() - root.replay-start) / wave-timer.interval, 0, 1);
-        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-        width: 122px; height: 122px; border-radius: 61px; background: #19161192;
-        opacity: min(1.0, self.progress / 0.18, (1.0 - self.progress) / 0.35);
-        transform-scale: 0.94 + 0.06 * min(1.0, self.progress / 0.18);
-        for h[i] in [12px, 25px, 42px, 26px, 12px]: Rectangle {
-            x: 30px + i * 14px;
-            y: (parent.height - self.height) / 2;
-            height: h * (0.78 + 0.3 * sin(parent.progress * 360deg + i * 52deg));
-            width: 7px; border-radius: 3.5px; background: white;
+    if root.replay-wave: Rectangle {
+        property <float> progress: root.motion-off ? 0.5 : clamp((animation-tick() - root.replay-start) / wave-timer.interval, 0, 1);
+        x: root.rtl ? parent.width - self.width - caption.inset : caption.inset;
+        y: caption.y + caption.text-top - self.height - 18px;
+        width: replay-label.preferred-width + 107px; height: 66px; border-radius: Grid.control-radius;
+        background: #191611ec; opacity: min(1.0, self.progress / 0.12, (1.0 - self.progress) / 0.22);
+        for h[i] in [12px, 25px, 40px, 26px, 12px]: Rectangle {
+            x: (root.rtl ? parent.width - 68px : 19px) + i * 11px;
+            height: h * (0.85 + 0.25 * sin(parent.progress * 360deg + i * 52deg));
+            width: 6px; border-radius: 3px; background: Theme.butter;
+        }
+        replay-label := Text {
+            x: root.rtl ? 18px : 82px; height: parent.height; vertical-alignment: center;
+            text: root.tri("Replaying", "ניגון חוזר", "Повтор"); color: white; font-size: 24px; font-weight: 600;
         }
     }
 }
@@ -558,15 +596,15 @@ component SoundFilterGroup inherits Rectangle {
     callback picked(int);
 
     private property <int> columns: root.portrait ? 3 : root.labels.length == 5 ? 5 : 4;
-    private property <length> leading: root.portrait ? 0px : 179px;
-    private property <length> top: root.portrait ? 58px : 0px;
-    private property <length> key-h: root.portrait ? 79px : 78px;
+    private property <length> leading: 0px;
+    private property <length> top: root.portrait ? 58px : 44px;
+    private property <length> key-h: root.portrait ? 79px : 68px;
     private property <length> key-w: (root.width - root.leading + 12px) / root.columns - 12px;
     height: root.top + ceil(root.labels.length * 1.0 / root.columns) * (root.key-h + 12px) - 12px;
 
     Text {
         x: root.rtl ? parent.width - self.width : 0px; y: 0px;
-        width: root.portrait ? parent.width : 157px; height: root.portrait ? 48px : 78px;
+        width: parent.width; height: root.top - 6px;
         text: root.title; font-size: 26px; font-weight: 700; letter-spacing: -0.45px;
         horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
         color: Theme.ink-white;
@@ -586,7 +624,7 @@ component SoundFilterGroup inherits Rectangle {
         Text {
             x: 8px; width: parent.width - 16px; height: parent.height;
             text: parent.accessible-name; color: parent.surface-ink;
-            font-size: self.text.character-count > 13 ? 22px : 26px;
+            font-size: self.text.character-count > 12 ? 21px : 24px;
             font-weight: parent.chosen ? 700 : 500; letter-spacing: -0.4px;
             horizontal-alignment: center; vertical-alignment: center;
             wrap: word-wrap; overflow: elide;
@@ -613,22 +651,15 @@ component SoundsFilters inherits Rectangle {
         return root.rtl ? he : root.language == "ru" ? ru : en;
     }
     width: 100%; height: 100%;
-    background: #0d0c0ab0;
-    TouchArea {
-        x: 0px; y: 0px; width: parent.width; height: max(0px, sheet.y);
-        accessible-role: button;
-        accessible-label: root.tri("Cancel filters", "ביטול סינון", "Отменить фильтры");
-        accessible-action-default => { root.close(); }
-        clicked => { Feedback.back(); root.close(); }
-    }
+    background: Theme.scrim;
+    TouchArea { clicked => { Feedback.back(); root.close(); } }
+
     sheet := Rectangle {
-        x: 0px; y: parent.height - self.height;
-        width: parent.width; height: sorting.y + sorting.height + (root.portrait ? 48px : 38px);
-        background: Theme.screen-bg;
-        border-top-left-radius: 34px; border-top-right-radius: 34px;
+        width: min(1080px, parent.width - 40px); height: actions.y + actions.height + 26px;
+        background: Theme.panel; border-radius: Grid.card-radius;
         TouchArea { }
         heading := Rectangle {
-            x: root.inset; y: root.portrait ? 32px : 28px;
+            x: root.inset; y: root.portrait ? 30px : 20px;
             width: parent.width - 2 * root.inset; height: 72px;
             Text {
                 x: root.rtl ? parent.width - self.width : 0px;
@@ -637,40 +668,14 @@ component SoundsFilters inherits Rectangle {
                 font-size: 39px; font-weight: 700; letter-spacing: -1.1px;
                 vertical-alignment: center;
             }
-            reset := QuackBentoCard {
-                x: root.rtl ? done.width + 20px : parent.width - self.width - done.width - 20px;
-                width: reset-text.preferred-width + 46px; height: parent.height;
-                radius: 16px; role: "raised"; bordered: false;
-                interactive: true; still: Feedback.reduced-motion;
-                accessible-name: root.tri("Reset", "איפוס", "Сбросить");
-                clicked => {
-                    root.draft-category = "all";
-                    root.draft-source = 0;
-                    root.draft-sort = 0;
-                }
-                reset-text := Text {
-                    width: parent.width; height: parent.height;
-                    text: reset.accessible-name; color: reset.surface-ink;
-                    font-size: 26px; font-weight: 700;
-                    horizontal-alignment: center; vertical-alignment: center;
-                }
-            }
-            done := QuackBentoCard {
-                x: root.rtl ? 0px : parent.width - self.width;
-                width: done-text.preferred-width + 64px; height: parent.height;
-                radius: 16px; role: "butter"; interactive: true; still: Feedback.reduced-motion;
-                accessible-name: root.tri("Done", "סיום", "Готово");
-                clicked => { root.apply(root.draft-source, root.draft-sort, root.draft-category); }
-                done-text := Text {
-                    width: parent.width; height: parent.height;
-                    text: done.accessible-name; color: done.surface-ink;
-                    font-size: 27px; font-weight: 700;
-                    horizontal-alignment: center; vertical-alignment: center;
-                }
+            ShellKey {
+                x: root.rtl ? 0px : parent.width - self.width; width: 68px; height: 68px;
+                name: root.tri("Cancel filters", "ביטול סינון", "Отменить фильтры");
+                glyph: Icons.close-36; glyph-size: 32px; activated => { root.close(); }
             }
         }
         category := SoundFilterGroup {
-            x: root.inset; y: heading.y + heading.height + 28px; width: heading.width;
+            x: root.inset; y: heading.y + heading.height + (root.portrait ? 24px : 15px); width: heading.width;
             rtl: root.rtl; portrait: root.portrait;
             title: root.tri("Category", "קטגוריה", "Категория");
             labels: [
@@ -684,7 +689,7 @@ component SoundsFilters inherits Rectangle {
             picked(i) => { root.draft-category = self.keys[i]; }
         }
         source := SoundFilterGroup {
-            x: root.inset; y: category.y + category.height + 28px; width: heading.width;
+            x: root.inset; y: category.y + category.height + (root.portrait ? 24px : 15px); width: heading.width;
             rtl: root.rtl; portrait: root.portrait;
             title: root.tri("Source", "מקור", "Источник");
             labels: [
@@ -697,7 +702,7 @@ component SoundsFilters inherits Rectangle {
             picked(i) => { root.draft-source = i; }
         }
         sorting := SoundFilterGroup {
-            x: root.inset; y: source.y + source.height + 28px; width: heading.width;
+            x: root.inset; y: source.y + source.height + (root.portrait ? 24px : 15px); width: heading.width;
             rtl: root.rtl; portrait: root.portrait;
             title: root.tri("Sort by", "מיון לפי", "Сортировка");
             labels: [
@@ -709,6 +714,20 @@ component SoundsFilters inherits Rectangle {
             selected: root.draft-sort;
             picked(i) => { root.draft-sort = i; }
         }
+        actions := Rectangle {
+            x: root.inset; y: sorting.y + sorting.height + 26px; width: heading.width; height: 78px;
+            ShellKey {
+                x: root.rtl ? parent.width - self.width : 0px; width: 176px; height: parent.height;
+                label: root.tri("Reset", "איפוס", "Сбросить"); type-size: 25px;
+                activated => { root.draft-category = "all"; root.draft-source = 0; root.draft-sort = 0; }
+            }
+            ShellKey {
+                x: root.rtl ? 0px : parent.width - self.width; width: 312px; height: parent.height;
+                label: root.tri("Show sounds", "הצגת צלילים", "Показать звуки"); type-size: 25px;
+                ink: Theme.butter-ink; fill: Theme.butter;
+                activated => { root.apply(root.draft-source, root.draft-sort, root.draft-category); }
+            }
+        }
     }
 }
 
@@ -717,32 +736,40 @@ component SoundCreationTile inherits Rectangle {
     in property <string> stage;
     in property <float> progress;
     in property <bool> rtl;
-    background: Theme.sky;
-    border-radius: 26px;
+    background: @linear-gradient(145deg, Theme.is-night ? #152124 : #23454a, Theme.track-bg);
+    border-radius: Grid.card-radius;
     accessible-role: progress-indicator;
     accessible-label: root.title + (root.stage == "" ? "" : " · " + root.stage);
     accessible-value: round(clamp(root.progress, 0, 1) * 100) + "%";
-
     Icon {
-        x: root.rtl ? root.width - self.width - 28px : 28px;
-        y: root.height / 2 - 41px;
-        width: 42px; height: 42px; source: QuackIcons.sparkle; color: Theme.sky-ink;
+        x: root.rtl ? parent.width - self.width - 26px : 26px; y: 23px;
+        width: 44px; height: 44px; source: QuackIcons.sparkle; color: Theme.level-ink;
     }
     Text {
-        x: root.rtl ? 22px : 82px;
-        y: root.height / 2 - 20px - self.height / 2;
-        width: root.width - 104px; height: 90px;
-        text: root.title; font-size: 30px; font-weight: 700; color: Theme.sky-ink;
-        horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
-        wrap: word-wrap; overflow: elide;
+        x: root.rtl ? 26px : parent.width - self.width - 26px; y: 24px;
+        width: self.preferred-width; text: root.accessible-value; font-family: "DM Sans Tnum";
+        font-size: 29px; font-weight: 700; color: Theme.level-ink;
+    }
+    VerticalLayout {
+        x: 26px; width: parent.width - 52px; y: 76px; height: parent.height - 142px;
+        alignment: end; spacing: 5px;
+        if root.stage != "": Text {
+            text: root.stage; font-size: 23px; font-weight: 600; color: Theme.level-ink;
+            horizontal-alignment: root.rtl ? right : left; overflow: elide;
+        }
+        Text {
+            text: root.title; font-size: 31px; font-weight: 700; color: Theme.ink-white;
+            horizontal-alignment: root.rtl ? right : left; max-height: 84px;
+            wrap: word-wrap; overflow: elide;
+        }
     }
     Rectangle {
-        x: 50px; y: root.height / 2 + 32px; width: root.width - 100px; height: 10px;
-        background: Theme.sky-ink.with-alpha(0.16); border-radius: 5px;
+        x: 26px; y: parent.height - 40px; width: root.width - 52px; height: 10px;
+        background: Theme.ink-white.with-alpha(0.20); border-radius: 5px;
         Rectangle {
             x: root.rtl ? parent.width - self.width : 0px;
             width: parent.width * clamp(root.progress, 0, 1); height: parent.height;
-            background: Theme.sky-ink; border-radius: 5px;
+            background: Theme.level-ink; border-radius: 5px;
         }
     }
 }
@@ -775,7 +802,7 @@ component SoundLibraryCard inherits Rectangle {
         && root.pack.thumb.width * root.height * 0.90 > root.pack.thumb.height * root.width;
     private property <bool> show-pin: root.library && root.pack.pinned;
     private property <length> title-start: root.lead ? 143px : 24px;
-    private property <length> title-end: root.show-pin ? 74px : 24px;
+    private property <length> title-end: 24px;
 
     if root.pack.generating: SoundCreationTile {
         title: root.pack.title; stage: root.pack.stage; progress: root.pack.progress; rtl: root.rtl;
@@ -819,35 +846,48 @@ component SoundLibraryCard inherits Rectangle {
         }
         if root.show-pin: TouchArea {
             x: root.rtl ? 0px : parent.width - self.width;
-            y: parent.height - self.height;
-            width: 80px; height: 88px;
+            y: 0px; width: 88px; height: 88px;
             accessible-role: button; accessible-label: root.unpin-label + " " + root.pack.title;
+            property <string> target;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down { self.target = root.pack.id; } }
             accessible-action-default => { root.pin-toggled(root.pack.id); }
-            clicked => { Feedback.tap(); root.pin-toggled(root.pack.id); }
-            Icon {
-                x: 24px; y: 28px; width: 32px; height: 32px;
-                source: QuackIcons.pin-filled; color: Theme.butter;
+            clicked => { if self.target == root.pack.id { Feedback.tap(); root.pin-toggled(root.pack.id); } }
+            Rectangle {
+                width: 64px; height: 64px; border-radius: 32px;
+                background: parent.pressed ? #171616ff : #171616dd;
+                Icon { width: 32px; height: 32px; source: QuackIcons.pin-filled; color: Theme.butter; }
             }
         }
         AppPhotoCorners { radius: 26px; }
     }
 }
 
-component SoundHomeKey inherits QuackBentoCard {
+component SoundHomeKey inherits Rectangle {
     in property <image> icon;
     in property <string> label;
-    radius: 22px; interactive: true; accessible-name: root.label;
-    Icon {
-        x: (parent.width - self.width) / 2; y: parent.height / 2 - 51px;
-        width: 54px; height: 54px; source: root.icon; color: root.surface-ink;
+    in property <bool> selected;
+    in property <bool> compact;
+    callback clicked();
+    border-radius: Grid.tile-radius; background: key.pressed ? Theme.surface-3 : transparent;
+    HorizontalLayout {
+        alignment: center; spacing: 14px; padding: 14px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                width: root.compact ? 34px : 40px; height: self.width; source: root.icon;
+                color: root.selected ? Theme.butter : Theme.ink-white;
+            }
+        }
+        Text {
+            text: root.label; color: Theme.ink-white;
+            font-size: root.compact ? 23px : 29px; font-weight: 600;
+            vertical-alignment: center; wrap: word-wrap; overflow: elide;
+        }
     }
-    Text {
-        x: 8px; width: parent.width - 16px;
-        y: parent.height / 2 + 15px;
-        text: root.label; color: root.surface-ink;
-        font-size: parent.width < 260px ? 27px : 31px;
-        letter-spacing: -0.7px; font-weight: 700;
-        horizontal-alignment: center; wrap: word-wrap; overflow: elide;
+    key := TouchArea {
+        accessible-role: button; accessible-label: root.label;
+        accessible-action-default => { root.clicked(); }
+        clicked => { Feedback.tap(); root.clicked(); }
     }
 }
 
@@ -923,7 +963,7 @@ export component QuackSoundsLibrary inherits Rectangle {
     private property <int> requested-source: root.source-index;
     changed sort-index => { root.requested-sort = root.sort-index; }
     changed source-index => { root.requested-source = root.source-index; }
-    private property <bool> filters-open;
+    in-out property <bool> filters-open;
     private property <bool> browsing;
     private property <bool> filtered: root.active-category != "all" || root.source-index != 0 || root.sort-index != 0;
 
@@ -1001,7 +1041,7 @@ export component QuackSoundsLibrary inherits Rectangle {
     if root.featured: home := Rectangle {
         x: root.inset; y: root.content-y; width: root.content-w; height: root.content-h;
         property <int> count: min(3, root.packs.length);
-        property <length> dock-h: root.portrait ? 197px : 160px;
+        property <length> dock-h: root.portrait ? 126px : 110px;
         property <length> photos-h: self.height - self.dock-h - root.gap;
         property <length> main-w: root.portrait || self.count == 1 ? self.width
             : round((self.width - root.gap) * 0.6212 / 1px) * 1px;
@@ -1029,30 +1069,27 @@ export component QuackSoundsLibrary inherits Rectangle {
 
         dock := Rectangle {
             x: 0px; y: parent.height - self.height; width: parent.width; height: home.dock-h;
-            property <length> available: self.width - 2 * root.gap;
-            property <length> all-w: home.count == 1 ? (self.width - root.gap) / 2
-                : self.available * (root.portrait ? 0.3333 : 0.3613);
-            property <length> pin-w: home.count == 1 ? self.all-w : self.available * (root.portrait ? 0.3 : 0.2774);
-            SoundHomeKey {
-                x: root.rtl ? dock.width - self.width : 0px;
-                width: dock.all-w; height: dock.height;
-                role: "butter"; icon: QuackIcons.view-switch;
-                label: root.all-label; still: root.still;
-                clicked => { root.browsing = true; }
+            background: Theme.raised-bg; border-radius: Grid.tile-radius;
+            border-width: 1px; border-color: Theme.rule-top;
+            property <int> count: home.count == 1 ? 2 : 3;
+            property <length> slot: self.width / self.count;
+            for i in (dock.count - 1): Rectangle {
+                x: (i + 1) * dock.slot; width: 1px; height: dock.height * 0.56;
+                background: Theme.rule-top;
             }
-            SoundHomeKey {
-                x: root.rtl ? dock.width - dock.all-w - root.gap - self.width : dock.all-w + root.gap;
-                width: dock.pin-w; height: dock.height;
-                role: "cream"; icon: QuackIcons.pin;
-                label: root.pinned-label; still: root.still;
-                clicked => { root.browsing = true; root.apply-filters(3, 0, "all"); }
-            }
-            if home.count > 1: SoundHomeKey {
-                x: root.rtl ? 0px : dock.width - self.width;
-                width: dock.available - dock.all-w - dock.pin-w; height: dock.height;
-                role: "sky"; icon: QuackIcons.dice;
-                label: root.random-label; still: root.still;
-                clicked => { root.surprise(); }
+            for i in dock.count: SoundHomeKey {
+                x: (root.rtl ? dock.count - 1 - i : i) * dock.slot + 2px;
+                width: dock.slot - 4px; y: 2px; height: dock.height - 4px;
+                icon: i == 0 ? QuackIcons.view-switch : i == 1 ? QuackIcons.pin : QuackIcons.dice;
+                label: i == 0 ? root.all-label : i == 1 ? root.pinned-label : root.random-label;
+                selected: i == 0; compact: root.portrait;
+                clicked => {
+                    if i == 2 { root.surprise(); }
+                    else {
+                        root.browsing = true;
+                        if i == 1 { root.apply-filters(3, 0, "all"); }
+                    }
+                }
             }
         }
     }
@@ -1069,7 +1106,7 @@ export component QuackSoundsLibrary inherits Rectangle {
                 count: self.random ? 0 : (root.source-index != 0 && root.active-category != "all" ? 1 : 0)
                     + (root.sort-index != 0 ? 1 : 0);
                 rtl: root.rtl; still: root.still;
-                compact: self.random && root.portrait;
+                compact: self.random;
                 clicked => {
                     if (self.random) { root.surprise(); }
                     else { root.filters-open = true; }
@@ -1080,17 +1117,34 @@ export component QuackSoundsLibrary inherits Rectangle {
         if root.packs.length + root.job-offset == 0: VerticalLayout {
             x: root.inset; y: root.content-y; width: root.content-w; height: root.content-h;
             alignment: center; spacing: 22px;
+            property <bool> pinned: root.source-index == 3 && root.active-category == "all";
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 128px; height: 128px; background: Theme.raised-bg; border-radius: 64px;
+                    Icon {
+                        width: 62px; height: 62px; color: Theme.butter;
+                        source: root.source-index == 3 ? QuackIcons.pin : QuackIcons.sounds-note;
+                    }
+                }
+            }
             Text {
-                text: root.tri("No sounds here yet", "עדיין אין צלילים", "Здесь пока нет звуков");
-                font-size: 32px; font-weight: 700; color: Theme.text;
-                horizontal-alignment: center;
+                text: parent.pinned ? root.tri("No pinned sounds", "אין צלילים נעוצים", "Нет закреплённых звуков")
+                    : root.filtered ? root.tri("No matching sounds", "אין צלילים מתאימים", "Нет подходящих звуков")
+                    : root.tri("No sounds here yet", "עדיין אין צלילים", "Здесь пока нет звуков");
+                font-size: 40px; font-weight: 700; color: Theme.ink-white; horizontal-alignment: center;
+            }
+            if root.filtered: Text {
+                text: parent.pinned ? root.tri("Tap the pin while a sound plays to save it here.", "כדי לשמור צליל כאן, יש להקיש על הנעץ בזמן הנגינה.", "Нажмите на булавку при воспроизведении звука.")
+                    : root.tri("Choose another category or clear your filters.", "בחרו קטגוריה אחרת או הסירו מסננים.", "Выберите другую категорию или сбросьте фильтры.");
+                font-size: 25px; color: Theme.idle-ink; horizontal-alignment: center; wrap: word-wrap;
             }
             if root.filtered: HorizontalLayout {
                 alignment: center;
-                SoundLibraryTool {
-                    icon: QuackIcons.view-switch;
-                    label: root.all-label; rtl: root.rtl; still: root.still;
-                    clicked => { root.browsing = true; root.apply-filters(0, 0, "all"); }
+                ShellKey {
+                    label: root.tri("See all sounds", "הצגת כל הצלילים", "Показать все звуки"); type-size: 25px;
+                    fill: Theme.butter; ink: Theme.butter-ink; width: 330px; height: 84px;
+                    activated => { root.browsing = true; root.apply-filters(0, 0, "all"); }
                 }
             }
         }

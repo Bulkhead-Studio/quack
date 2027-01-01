@@ -229,6 +229,7 @@ pub struct HomeControlSheetView {
     pub min_kelvin: i32,
     pub max_kelvin: i32,
     pub supports_rgb: bool,
+    pub active_rgb: Option<[u8; 3]>,
     pub supports_position: bool,
     pub percentage_step: i32,
     pub hvac_modes: Vec<String>,
@@ -465,7 +466,8 @@ pub struct CanvasOptionItemView {
     pub id: String,
     pub label: String,
     pub sublabel: String,
-    pub emoji: String,
+    pub art_key: String,
+    pub scaled: bool,
     pub selected: bool,
     pub state: String,
 }
@@ -480,6 +482,7 @@ pub struct BoardView {
     pub next: String,
     pub timer: String,
     pub timer_command: String,
+    pub checklist: String,
     pub scale: String,
     pub units: String,
     pub stay_on: bool,
@@ -501,6 +504,7 @@ pub struct CanvasStageView {
     pub hint_text: String,
     pub hint_shown: bool,
     pub has_audio: bool,
+    pub audio_quiz: bool,
     pub clue_playing: bool,
     pub revealing: bool,
     pub score: i32,
@@ -516,6 +520,49 @@ pub struct CanvasStageView {
     pub option_art: Vec<Image>,
     pub options: Vec<CanvasOptionItemView>,
     pub board: BoardView,
+}
+
+/// Sample the already decoded cover on track changes. Group saturated pixels by
+/// their two strongest channels so a small contrasting detail cannot turn the
+/// backdrop gray. Limit the brightest channel to keep light type readable.
+fn artwork_tint(cover: &Image) -> Color {
+    let fallback = Color::from_rgb_u8(19, 75, 88);
+    let Some(buf) = cover.to_rgba8() else { return fallback; };
+    let (w, h) = (buf.width() as usize, buf.height() as usize);
+    let mut groups = [[0_u32; 4]; 6];
+    for y in (0..h).step_by(h.div_ceil(24).max(1)) {
+        for x in (0..w).step_by(w.div_ceil(24).max(1)) {
+            let p = buf.as_slice()[y * w + x];
+            if p.a < 128 {
+                continue;
+            }
+            let hi = p.r.max(p.g).max(p.b);
+            let lo = p.r.min(p.g).min(p.b);
+            if hi < 32 || hi - lo < 18 {
+                continue;
+            }
+            let group = if p.r == hi {
+                usize::from(p.g < p.b)
+            } else if p.g == hi {
+                2 + usize::from(p.r < p.b)
+            } else {
+                4 + usize::from(p.r < p.g)
+            };
+            let weight = u32::from(hi - lo);
+            let sums = &mut groups[group];
+            sums[0] += u32::from(p.r) * weight;
+            sums[1] += u32::from(p.g) * weight;
+            sums[2] += u32::from(p.b) * weight;
+            sums[3] += weight;
+        }
+    }
+    let [r, g, b, mass] = groups.into_iter().max_by_key(|s| s[3]).unwrap();
+    if mass == 0 {
+        return fallback;
+    }
+    let max = r.max(g).max(b);
+    let channel = |sum: u32| (12 + sum * 80 / max) as u8;
+    Color::from_rgb_u8(channel(r), channel(g), channel(b))
 }
 
 /// The setters, getters and callbacks of `CompanionWindow` the body uses, with plain Rust
@@ -646,7 +693,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     /// "taking") and the countdown ("" none).
     fn set_camera(&self, frame: Option<Image>, state: &str, count: &str);
     fn set_camera_caption(&self, caption: &str);
-    fn set_photo_thumbs(&self, thumbs: Vec<Image>);
+    fn set_photo_thumbs(&self, thumbs: Vec<(Image, String)>, loading: bool);
     fn on_camera_shoot(&self, f: impl Fn() + 'static);
     fn on_photo_open(&self, f: impl Fn(usize) + 'static);
     fn on_control_refresh(&self, f: impl Fn() + 'static);
@@ -1094,6 +1141,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
         pending_device: &str,
         pending_code: &str,
     );
+    fn set_companion_display_name(&self, name: &str);
     fn set_companion_linked_count(&self, count: i32);
     fn set_companion_qr(&self, image: Option<Image>);
     fn set_quack_voice_configured(&self, configured: bool);
@@ -1149,15 +1197,18 @@ macro_rules! model {
     };
 }
 
-// A periodic refresh may fall between pointer press and release. Keep the
-// same controls mounted while their ordered row IDs match.
+// Slint may defer mouse-down in a scrolling list. A new model invalidates
+// the pending gesture. Preserve it for live value changes, such as a timer
+// ticking, only while the same actions still occupy the same rows.
 macro_rules! set_keyed_rows {
-    ($m:ident, $screen:expr, $row:ident, $rows:expr, $get:ident, $set:ident) => {{
+    ($m:ident, $screen:expr, $row:ident, $rows:expr, $get:ident, $set:ident, $key:ident $(, $also:ident)*) => {{
         let rows = $rows;
         let current = $m::CompanionWindow::$get($screen);
         if let Some(model) = current.as_any().downcast_ref::<VecModel<$m::$row>>()
             && current.row_count() == rows.len()
-            && current.iter().zip(&rows).all(|(old, new)| old.id == new.id)
+            && current.iter().zip(&rows).all(|(old, new)| {
+                old.$key == new.$key $(&& old.$also == new.$also)*
+            })
         {
             for (index, row) in rows.into_iter().enumerate() {
                 if model.row_data(index).as_ref() != Some(&row) {
@@ -1183,7 +1234,7 @@ macro_rules! set_timer_model {
                 paused: r.paused,
             })
             .collect();
-        set_keyed_rows!($m, $screen, TimerRow, rows, $get, $set);
+        set_keyed_rows!($m, $screen, TimerRow, rows, $get, $set, id, paused);
     }};
 }
 
@@ -1559,6 +1610,9 @@ macro_rules! impl_screen {
                     obj.insert("companion_pending_code".into(), serde_json::json!(self.get_quack_companion_pending_code().as_str()));
                     obj.insert("companion_pending_device".into(), serde_json::json!(self.get_quack_companion_pending_device().as_str()));
                     obj.insert("voice_configured".into(), serde_json::json!(self.get_quack_voice_configured()));
+                    // A recording keeps live content (such as the voice wave) animating.
+                    // Report completed panel transitions independently of the render loop.
+                    obj.insert("transitions_settled".into(), serde_json::json!(self.get_qa_transitions_settled()));
                     obj.insert("voice_bar_height".into(), serde_json::json!(self.get_qa_voice_bar_height()));
                     obj.insert("voice_bar_settled".into(), serde_json::json!(self.get_qa_voice_bar_settled()));
                     obj.insert("voice_tool_text".into(), serde_json::json!(self.get_voice_tool_text().as_str()));
@@ -1840,21 +1894,6 @@ macro_rules! impl_screen {
                 }
             }
             fn set_cards(&self, cards: &[CardView]) {
-                let existing = $m::CompanionWindow::get_cards(self);
-                if existing.row_count() == cards.len()
-                    && cards.iter().enumerate().all(|(i, c)| {
-                        existing.row_data(i).is_some_and(|row| {
-                            row.kind.as_str() == c.kind
-                                && row.title.as_str() == c.title
-                                && row.text.as_str() == c.text
-                                && row.left.as_str() == c.left
-                                && (row.remaining - c.remaining).abs() < f32::EPSILON
-                                && row.paused == c.paused
-                        })
-                    })
-                {
-                    return;
-                }
                 let v: Vec<$m::CardRow> = cards
                     .iter()
                     .map(|c| $m::CardRow {
@@ -1866,7 +1905,7 @@ macro_rules! impl_screen {
                         paused: c.paused,
                     })
                     .collect();
-                $m::CompanionWindow::set_cards(self, model!(v))
+                set_keyed_rows!($m, self, CardRow, v, get_cards, set_cards, kind, title, text);
             }
             fn set_starting(&self, starting: bool) {
                 $m::CompanionWindow::set_starting(self, starting)
@@ -2077,7 +2116,7 @@ macro_rules! impl_screen {
                         on: r.on,
                     })
                     .collect();
-                set_keyed_rows!($m, self, AlarmRow, v, get_alarm_rows, set_alarm_rows);
+                set_keyed_rows!($m, self, AlarmRow, v, get_alarm_rows, set_alarm_rows, id, on);
             }
             fn set_undo(&self, text: &str) {
                 $m::CompanionWindow::set_undo_text(self, text.into())
@@ -2189,7 +2228,9 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::get_control_open(self)
             }
             fn set_music_cover(&self, cover: Option<Image>, paused: bool) {
-                $m::CompanionWindow::set_music_cover(self, cover.unwrap_or_default());
+                let cover = cover.unwrap_or_default();
+                $m::CompanionWindow::set_music_tint(self, artwork_tint(&cover));
+                $m::CompanionWindow::set_music_cover(self, cover);
                 $m::CompanionWindow::set_music_paused(self, paused);
             }
             fn set_photo(&self, photo: Image, caption: &str) {
@@ -2209,8 +2250,12 @@ macro_rules! impl_screen {
             fn set_camera_caption(&self, caption: &str) {
                 $m::CompanionWindow::set_camera_caption(self, caption.into())
             }
-            fn set_photo_thumbs(&self, thumbs: Vec<Image>) {
-                $m::CompanionWindow::set_photo_thumbs(self, model!(thumbs))
+            fn set_photo_thumbs(&self, thumbs: Vec<(Image, String)>, loading: bool) {
+                let rows = thumbs.into_iter().map(|(picture, caption)| $m::LocalPhotoThumb {
+                    picture, caption: caption.into(),
+                }).collect::<Vec<_>>();
+                $m::CompanionWindow::set_photo_thumbs(self, model!(rows));
+                $m::CompanionWindow::set_photos_loading(self, loading);
             }
             fn on_camera_shoot(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_camera_shoot(self, f)
@@ -2277,7 +2322,7 @@ macro_rules! impl_screen {
                 let presets = view.presets.iter().map(|preset| $m::CameraPresetItem {
                     id: preset.id.as_str().into(),
                     name: preset.name.as_str().into(),
-                    layout: preset.layout.slots() as i32,
+                    count: preset.slots.iter().filter(|slot| !slot.is_empty()).count() as i32,
                 }).collect::<Vec<_>>();
                 $m::CompanionWindow::set_camera_wall_tiles(self, model!(rows));
                 $m::CompanionWindow::set_camera_wall_choices(self, model!(choices));
@@ -2292,6 +2337,16 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_youtube_dial_name(self, name.into());
             }
             fn set_youtube_tv_code(&self, code: &str) {
+                if $m::CompanionWindow::get_youtube_tv_code(self).as_str() == code { return; }
+                let digits: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+                let groups = if digits.len() == 12 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    (0..12).step_by(3).map(|i| slint::SharedString::from(&digits[i..i + 3])).collect()
+                } else if digits.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![slint::SharedString::from(code)]
+                };
+                $m::CompanionWindow::set_youtube_code_groups(self, model!(groups));
                 $m::CompanionWindow::set_youtube_tv_code(self, code.into());
             }
             fn on_control_opened(&self, f: impl Fn() + 'static) {
@@ -2616,6 +2671,19 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_done_state(self, state.into());
             }
             fn set_ask(&self, shown: bool, title: &str, text: &str, left: f32) {
+                // Only reuse an entire short command verbatim. Longer or conversational
+                // questions keep the full prompt and use the localized Confirm action.
+                let action = title
+                    .strip_suffix('?')
+                    .filter(|line| {
+                        line.chars().count() <= 24
+                            && !line.contains('\n')
+                            && ["Open ", "Close ", "Turn on ", "Turn off ", "Lock ", "Unlock "]
+                                .iter()
+                                .any(|verb| line.starts_with(verb))
+                    })
+                    .unwrap_or_default();
+                $m::CompanionWindow::set_ask_action(self, action.into());
                 $m::CompanionWindow::set_ask_text(self, title.into());
                 $m::CompanionWindow::set_ask_names(self, text.into());
                 $m::CompanionWindow::set_ask_left(self, left);
@@ -2715,7 +2783,10 @@ macro_rules! impl_screen {
             }
             fn set_sounds_library_packs(&self, packs: &[SoundPackTileView]) {
                 let framing: Vec<_> = packs.iter().map(SoundPackTileView::framing).collect();
-                set_keyed_rows!($m, self, SoundPackFraming, framing, get_sounds_pack_framing, set_sounds_pack_framing);
+                set_keyed_rows!(
+                    $m, self, SoundPackFraming, framing,
+                    get_sounds_pack_framing, set_sounds_pack_framing, id
+                );
                 let rows: Vec<$m::SoundPackTile> = packs
                     .iter()
                     .map(|p| $m::SoundPackTile {
@@ -2732,7 +2803,7 @@ macro_rules! impl_screen {
                     })
                     .collect();
                 set_keyed_rows!(
-                    $m, self, SoundPackTile, rows, get_sounds_library_packs, set_sounds_library_packs
+                    $m, self, SoundPackTile, rows, get_sounds_library_packs, set_sounds_library_packs, id
                 );
             }
             fn upsert_sounds_tile(&self, tile: SoundPackTileView) -> usize {
@@ -2801,24 +2872,26 @@ macro_rules! impl_screen {
             }
             fn set_jobs(&self, jobs: &[JobCardView]) {
                 let mut badge_count = 0i32;
-                let mut any_running = false;
-                let mut any_ready = false;
+                let mut running = 0;
+                let mut ready = 0;
+                let mut failed = 0;
                 let mut top_progress = 0.0f32;
                 for j in jobs {
                     match j.status.as_str() {
                         "running" | "queued" => {
                             badge_count += 1;
-                            if !any_running {
+                            if running == 0 {
                                 top_progress = j.progress.clamp(0.0, 1.0);
                             }
-                            any_running = true;
+                            running += 1;
                         }
                         "ready" => {
                             badge_count += 1;
-                            any_ready = true;
+                            ready += 1;
                         }
                         "failed" => {
                             badge_count += 1;
+                            failed += 1;
                         }
                         _ => {}
                     }
@@ -2841,10 +2914,15 @@ macro_rules! impl_screen {
                     row.kind == "sounds.create" && matches!(row.status.as_str(), "queued" | "running")
                 });
                 $m::CompanionWindow::set_sound_job(self, sound_job.cloned().unwrap_or_default());
-                set_keyed_rows!($m, self, JobCardRow, rows, get_jobs, set_jobs);
+                set_keyed_rows!(
+                    $m, self, JobCardRow, rows, get_jobs, set_jobs, id, kind, status, action_label
+                );
                 $m::CompanionWindow::set_jobs_badge_count(self, badge_count);
-                $m::CompanionWindow::set_jobs_any_running(self, any_running);
-                $m::CompanionWindow::set_jobs_any_ready(self, any_ready);
+                $m::CompanionWindow::set_running_job_count(self, running);
+                $m::CompanionWindow::set_ready_job_count(self, ready);
+                $m::CompanionWindow::set_failed_job_count(self, failed);
+                $m::CompanionWindow::set_jobs_any_running(self, running > 0);
+                $m::CompanionWindow::set_jobs_any_ready(self, ready > 0);
                 $m::CompanionWindow::set_jobs_top_progress(self, top_progress);
             }
             fn set_jobs_sheet_open(&self, open: bool) {
@@ -3046,13 +3124,10 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_home_guest_mode(self, roster.is_some_and(|roster| roster.guest_mode));
             }
             fn set_home_rooms(&self, rooms: &[String]) {
-                use slint::Model;
                 let rows = rooms.iter().map(|room| $m::MintRoom {
                     id: room.as_str().into(), name: room.as_str().into(),
                 }).collect::<Vec<_>>();
-                if !$m::CompanionWindow::get_home_rooms(self).iter().eq(rows.iter().cloned()) {
-                    $m::CompanionWindow::set_home_rooms(self, model!(rows));
-                }
+                set_keyed_rows!($m, self, MintRoom, rows, get_home_rooms, set_home_rooms, id);
             }
             fn set_home_guest_available(&self, available: bool) {
                 $m::CompanionWindow::set_home_guest_available(self, available);
@@ -3093,6 +3168,7 @@ macro_rules! impl_screen {
             }
             fn set_camera_privacy(&self, state: &crate::camera_ui::CameraUiState) {
                 $m::CompanionWindow::set_camera_streaming(self, state.streaming_active);
+                $m::CompanionWindow::set_camera_cover_closed(self, state.shutter_closed);
                 $m::CompanionWindow::set_camera_toast(self, state.toast_message.as_deref().unwrap_or("").into());
                 $m::CompanionWindow::set_camera_privacy_available(self, state.hardware_present);
                 $m::CompanionWindow::set_camera_allow(self, state.allow_camera);
@@ -3110,7 +3186,6 @@ macro_rules! impl_screen {
             fn set_home_tiles(&self, tiles: &[HomeTileView]) {
                 let first_light = tiles.iter().position(|tile| tile.kind == "light");
                 self.set_kitchen_light_index(first_light.map_or(-1, |i| i as i32));
-                use slint::Model;
                 let rows: Vec<$m::MintDevice> = tiles.iter().map(|tile| $m::MintDevice {
                     id: tile.id.as_str().into(), name: tile.name.as_str().into(),
                     room: tile.room.as_str().into(), kind: tile.kind.as_str().into(),
@@ -3118,48 +3193,23 @@ macro_rules! impl_screen {
                     on: tile.on, detail: tile.detail.as_str().into(), level: tile.level,
                     available: tile.available, pending: false, has_controls: tile.has_controls,
                 }).collect();
-                let current = $m::CompanionWindow::get_home_tiles(self);
-                if let Some(vec_model) = current.as_any().downcast_ref::<slint::VecModel<$m::MintDevice>>()
-                    && vec_model.row_count() == rows.len()
-                    && (0..rows.len()).all(|i| {
-                        vec_model.row_data(i).is_some_and(|old| old.id == rows[i].id)
-                    })
-                {
-                    for (i, row) in rows.into_iter().enumerate() {
-                        if vec_model.row_data(i).as_ref() != Some(&row) {
-                            vec_model.set_row_data(i, row);
-                        }
-                    }
-                } else {
-                    $m::CompanionWindow::set_home_tiles(self, model!(rows));
-                }
+                set_keyed_rows!(
+                    $m, self, MintDevice, rows, get_home_tiles, set_home_tiles, id, kind, available, has_controls
+                );
             }
             fn set_home_scene_undo_receipt(&self, receipt: &str) {
                 $m::CompanionWindow::set_home_scene_undo_receipt(self, receipt.into())
             }
             fn set_home_scenes(&self, scenes: &[HomeSceneView]) {
-                use slint::Model;
                 let rows: Vec<$m::MintScene> = scenes.iter().map(|scene| $m::MintScene {
                     id: scene.id.as_str().into(),
                     name: scene.name.as_str().into(),
                     icon_kind: scene.icon_kind.as_str().into(),
                     active: scene.active,
                 }).collect();
-                let current = $m::CompanionWindow::get_home_scenes(self);
-                if let Some(vec_model) = current.as_any().downcast_ref::<slint::VecModel<$m::MintScene>>()
-                    && vec_model.row_count() == rows.len()
-                    && (0..rows.len()).all(|i| {
-                        vec_model.row_data(i).is_some_and(|old| old.id == rows[i].id)
-                    })
-                {
-                    for (i, row) in rows.into_iter().enumerate() {
-                        if vec_model.row_data(i).as_ref() != Some(&row) {
-                            vec_model.set_row_data(i, row);
-                        }
-                    }
-                } else {
-                    $m::CompanionWindow::set_home_scenes(self, model!(rows));
-                }
+                set_keyed_rows!(
+                    $m, self, MintScene, rows, get_home_scenes, set_home_scenes, id
+                );
             }
             fn set_home_control_sheet(&self, sheet: &HomeControlSheetView) {
                 use slint::Model;
@@ -3186,6 +3236,9 @@ macro_rules! impl_screen {
                     min_kelvin: sheet.min_kelvin,
                     max_kelvin: sheet.max_kelvin,
                     supports_rgb: sheet.supports_rgb,
+                    active_rgb: sheet.active_rgb.map_or_else(Default::default, |[r, g, b]| {
+                        format!("{r},{g},{b}").into()
+                    }),
                     supports_position: sheet.supports_position,
                     percentage_step: sheet.percentage_step,
                 };
@@ -3233,7 +3286,10 @@ macro_rules! impl_screen {
                     id: video.id.as_str().into(),
                     label: video.category.as_str().into(),
                 }).collect();
-                set_keyed_rows!($m, self, VideoCategory, categories, get_youtube_video_categories, set_youtube_video_categories);
+                set_keyed_rows!(
+                    $m, self, VideoCategory, categories,
+                    get_youtube_video_categories, set_youtube_video_categories, id
+                );
                 set_yt_video_rows!($m, self, videos, get_youtube_videos, set_youtube_videos);
                 $m::CompanionWindow::set_youtube_category(self, category.into());
             }
@@ -3409,11 +3465,14 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_airplay_duration_ms(self, duration_ms.max(0));
                 $m::CompanionWindow::set_airplay_active_account(self, active_account.into());
                 $m::CompanionWindow::set_airplay_sleep_timer_mins(self, sleep_timer_mins.max(0));
-                let rooms: Vec<slint::SharedString> = transfer_rooms
-                    .iter()
-                    .map(|r| r.as_str().into())
-                    .collect();
-                $m::CompanionWindow::set_airplay_transfer_rooms(self, model!(rooms));
+                // Most updates only advance the track. Keep the open room picker
+                // and its active touch intact until the ordered destinations change.
+                let current = $m::CompanionWindow::get_airplay_transfer_rooms(self);
+                if !current.iter().eq(transfer_rooms.iter().map(String::as_str)) {
+                    let rooms: Vec<slint::SharedString> =
+                        transfer_rooms.iter().map(|name| name.as_str().into()).collect();
+                    $m::CompanionWindow::set_airplay_transfer_rooms(self, model!(rooms));
+                }
             }
             fn on_airplay_seek(&self, f: impl Fn(i32) + 'static) {
                 $m::CompanionWindow::on_airplay_seek(self, f)
@@ -3511,7 +3570,7 @@ macro_rules! impl_screen {
                     WakeWordRow,
                     rows,
                     get_wake_words_list,
-                    set_wake_words_list
+                    set_wake_words_list, id
                 );
                 $m::CompanionWindow::set_wake_words_active_count(self, v.active_count);
                 $m::CompanionWindow::set_wake_words_max_active(self, v.max_active);
@@ -3728,12 +3787,19 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_screensaver_slot_next(self, $m::ScreensaverSlideSlot::default());
             }
             fn set_screensaver_albums(&self, albums: &[ScreensaverAlbumView]) {
+                let samples = albums.iter()
+                    .filter(|a| a.selected && a.cover.size().width > 0)
+                    .take(2)
+                    .map(|a| a.cover.clone())
+                    .collect::<Vec<_>>();
+                $m::CompanionWindow::set_quack_screensaver_samples(self, model!(samples));
                 let rows: Vec<$m::ScreensaverAlbumRow> = albums
                     .iter()
                     .map(|a| $m::ScreensaverAlbumRow {
                         id: a.id.as_str().into(),
                         label: a.label.as_str().into(),
                         photo_count: a.photo_count,
+                        cover: a.cover.clone(),
                         selected: a.selected,
                         status: a.status.as_str().into(),
                         removable: a.removable,
@@ -3851,7 +3917,18 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_companion_paired_count(self, paired_count);
                 $m::CompanionWindow::set_quack_companion_pending_open(self, pending_open);
                 $m::CompanionWindow::set_quack_companion_pending_device(self, pending_device.into());
-                $m::CompanionWindow::set_quack_companion_pending_code(self, pending_code.into());
+                if $m::CompanionWindow::get_quack_companion_pending_code(self).as_str() != pending_code {
+                    $m::CompanionWindow::set_quack_companion_pending_code(self, pending_code.into());
+                    let digits: Vec<slint::SharedString> = pending_code
+                        .chars()
+                        .filter(|c| c.is_ascii_digit())
+                        .map(|digit| digit.to_string().into())
+                        .collect();
+                    $m::CompanionWindow::set_quack_companion_digits(self, model!(digits));
+                }
+            }
+            fn set_companion_display_name(&self, name: &str) {
+                $m::CompanionWindow::set_quack_companion_display_name(self, name.into());
             }
             fn set_companion_linked_count(&self, count: i32) {
                 $m::CompanionWindow::set_quack_companion_linked_count(self, count);
@@ -3894,7 +3971,7 @@ macro_rules! impl_screen {
                     })
                     .collect();
                 set_keyed_rows!(
-                    $m, self, CanvasLibraryCard, rows, get_quack_play_cards, set_quack_play_cards
+                    $m, self, CanvasLibraryCard, rows, get_quack_play_cards, set_quack_play_cards, id
                 );
             }
             fn set_canvas_stage(&self, stage: &CanvasStageView) {
@@ -3927,6 +4004,7 @@ macro_rules! impl_screen {
                     next: board.next.as_str().into(),
                     timer: board.timer.as_str().into(),
                     timer_command: board.timer_command.as_str().into(),
+                    checklist: board.checklist.as_str().into(),
                     scale: board.scale.as_str().into(),
                     units: board.units.as_str().into(),
                     parked: board.parked,
@@ -3942,6 +4020,7 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_canvas_hint_text(self, stage.hint_text.as_str().into());
                 $m::CompanionWindow::set_quack_canvas_hint_shown(self, stage.hint_shown);
                 $m::CompanionWindow::set_quack_canvas_has_audio(self, stage.has_audio);
+                $m::CompanionWindow::set_quack_canvas_audio_quiz(self, stage.audio_quiz);
                 $m::CompanionWindow::set_quack_canvas_clue_playing(self, stage.clue_playing);
                 $m::CompanionWindow::set_quack_canvas_revealing(self, stage.revealing);
                 $m::CompanionWindow::set_quack_canvas_score(self, stage.score);
@@ -3963,13 +4042,14 @@ macro_rules! impl_screen {
                         id: o.id.as_str().into(),
                         label: o.label.as_str().into(),
                         sublabel: o.sublabel.as_str().into(),
-                        emoji: o.emoji.as_str().into(),
+                        art_key: o.art_key.as_str().into(),
+                        scaled: o.scaled,
                         selected: o.selected,
                         state: o.state.as_str().into(),
                     })
                     .collect();
                 set_keyed_rows!(
-                    $m, self, CanvasOptionItem, rows, get_quack_canvas_options, set_quack_canvas_options
+                    $m, self, CanvasOptionItem, rows, get_quack_canvas_options, set_quack_canvas_options, id
                 );
             }
             fn on_quack_play_open_pack(&self, f: impl Fn(String) + 'static) { $m::CompanionWindow::on_quack_play_open_pack(self, move |s| f(s.into())) }
@@ -4791,7 +4871,7 @@ mod tests {
             w.set_canvas_stage(&stage);
             tap("Item 1", "check", "row1");
             tap("Item 7", "check", "row7");
-            tap("g / ml", "units", "");
+            tap("Use g / ml", "units", "");
             tap("1×", "scale", "");
             tap("Start 2:00", "start_timer", "");
             tap("Previous", "prev_step", "");

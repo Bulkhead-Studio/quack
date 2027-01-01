@@ -273,7 +273,9 @@ impl<S: Screen> Ui<S> {
         };
         let list = crate::ui::camera::photos(&dir);
         *self.gallery.borrow_mut() = list.clone();
-        self.screen.set_photo_thumbs(Vec::new());
+        // A previous read can still be in flight after a deletion or a quick return.
+        self.thumbs_rx.borrow_mut().take();
+        self.screen.set_photo_thumbs(Vec::new(), !list.is_empty());
         if list.is_empty() {
             return;
         }
@@ -291,6 +293,7 @@ impl<S: Screen> Ui<S> {
                 let _ = tx.send(thumbs);
             });
         if spawned.is_err() {
+            self.screen.set_photo_thumbs(Vec::new(), false);
             return;
         }
         *self.thumbs_rx.borrow_mut() = Some(rx);
@@ -306,16 +309,23 @@ impl<S: Screen> Ui<S> {
         let got = match self.thumbs_rx.borrow().as_ref().map(|r| r.try_recv()) {
             Some(Ok(t)) => Some(t),
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) => None,
-            _ => {
+            None => return,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 self.thumbs_rx.borrow_mut().take();
+                self.screen.set_photo_thumbs(Vec::new(), false);
                 return;
             }
         };
         match got {
             Some(t) => {
                 self.thumbs_rx.borrow_mut().take();
-                self.screen
-                    .set_photo_thumbs(t.into_iter().map(Image::from_rgba8).collect());
+                let thumbs = t.into_iter().zip(self.gallery.borrow().iter()).map(|(buf, path)| {
+                    let caption = path.file_stem()
+                        .map(|stem| photo_caption(&stem.to_string_lossy()))
+                        .unwrap_or_default();
+                    (Image::from_rgba8(buf), caption)
+                }).collect();
+                self.screen.set_photo_thumbs(thumbs, false);
             }
             None => {
                 let ui = Rc::downgrade(self);

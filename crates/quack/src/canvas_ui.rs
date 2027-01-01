@@ -1478,7 +1478,25 @@ mod tests {
             serde_json::from_str(include_str!("../../quack-agent/tests/fixtures/board.json"))
                 .unwrap();
         let examples = [
-            ("pancakes", base),
+            ("pancakes", base.clone()),
+            ("board-scale", base.clone()),
+            ("board-running", base.clone()),
+            ("board-paused", base.clone()),
+            ("board-last", base.clone()),
+            (
+                "board-list",
+                json!({"template_kind":"board","title":"Market list","subtitle":"Saturday",
+                    "section":"Shopping","rows":base["rows"]}),
+            ),
+            (
+                "board-reference",
+                json!({"template_kind":"board","title":"Weekend walk","section":"Trail details","rows":[
+                    {"kind":"metric","id":"distance","label":"Distance","value":"6.2 km"},
+                    {"kind":"metric","id":"gain","label":"Elevation gain","value":"120 m"},
+                    {"kind":"row","id":"start","label":"Start","value":"North gate"},
+                    {"kind":"row","id":"route","label":"Route","value":"Loop"},
+                    {"kind":"row","id":"surface","label":"Surface","value":"Gravel"}]}),
+            ),
             (
                 "workout",
                 json!({"template_kind":"board","title":"Morning stretch","subtitle":"No equipment","steps":[
@@ -1513,13 +1531,29 @@ mod tests {
                 subtitle: payload.subtitle().into(),
                 tier: "fast_pack".into(),
                 template_kind: Some(TemplateKind::Board),
-                round_index: u32::from(name == "pancakes"),
+                round_index: match name {
+                    "pancakes" | "board-running" | "board-paused" | "board-scale" => 1,
+                    "board-last" => 2,
+                    _ => 0,
+                },
                 total_rounds: payload.total_steps(),
                 payload: Some(payload),
                 ..Default::default()
             };
-            if name == "pancakes" {
+            if name == "pancakes" || name.starts_with("board-") && name != "board-reference" {
                 snap.progress.checked.insert("flour".into());
+            }
+            match name {
+                "board-scale" => snap.progress.scale = Some(2),
+                "board-running" => snap.step_timer = Some((false, 93)),
+                "board-paused" => snap.step_timer = Some((true, 93)),
+                "board-list" => { snap.progress.checked.insert("egg".into()); }
+                "board-last" => {
+                    snap.progress
+                        .checked
+                        .extend(["milk", "egg", "sugar", "powder", "butter", "salt"].map(str::to_string));
+                }
+                _ => {}
             }
             let view = build_stage_view(&snap, &[], &Image::default(), None);
             let wire = board_wire_state(&snap, &view);
@@ -1530,6 +1564,23 @@ mod tests {
                     .unwrap()
                     .len()
             );
+            match name {
+                "board-scale" => {
+                    assert_eq!(wire["rows"][0]["value"], "240 g");
+                    assert_eq!(wire["rows"][0]["scaled"], true);
+                }
+                "board-running" => {
+                    assert_eq!(wire["timer"], "Pause 1:33");
+                    assert_eq!(wire["timer_command"], "pause_timer");
+                }
+                "board-paused" => {
+                    assert_eq!(wire["timer"], "Resume 1:33");
+                    assert_eq!(wire["timer_command"], "resume_timer");
+                }
+                "board-list" => assert_eq!(wire["checklist"], "2 of 7 checked"),
+                "board-last" => assert_eq!(wire["next"], ""),
+                _ => {}
+            }
             if name == "pancakes" {
                 assert_eq!(wire["rows"][0]["checked"], true);
                 assert_eq!(wire["rows"][0]["value"], "120 g");

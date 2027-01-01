@@ -12,6 +12,9 @@ struct DisplayLookAndPhotosTab: View {
 
     @Bindable var coordinator: FlockCoordinator
     let unit: SavedUnit
+    var frameOnly = false
+    @State private var lookDraft: RoomLook?
+    @State private var applyingLook = false
 
     private var home: QuackHome {
         coordinator.unitStore.home(for: unit)
@@ -30,134 +33,88 @@ struct DisplayLookAndPhotosTab: View {
     }
 
     var body: some View {
-        ZStack {
-            palette.screenBg.color
-                .ignoresSafeArea()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    QuackCoordinatorNotices(coordinator: coordinator)
-                    lookOverrideCard
-                    screensaverOverrideCard
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 20)
-            }
-            .refreshable {
-                await coordinator.refreshUnit(unit, includeSecondary: true)
-            }
+        QuackRoomPage(coordinator: coordinator, showsPrimary: !frameOnly) {
+            lookOverrideCard
+        } secondary: {
+            screensaverOverrideCard
         }
-        .navigationTitle("Look & Photos")
+        .refreshable {
+            await coordinator.refreshUnit(unit, includeSecondary: true)
+        }
+        .navigationTitle(frameOnly ? "Frame settings" : "Look & Photos")
         .navigationBarTitleDisplayMode(.inline)
     }
 
     // MARK: - Theme & Clock Override Card
 
     private var lookOverrideCard: some View {
-        let followingLook = settings.isFollowingHomeLook
-        let homePalette = QuackTokens.palette(home.defaults.palette)
+        let original = RoomLook(settings: settings, defaults: home.defaults)
+        let look = lookDraft ?? original
 
-        return QuackBentoCard(role: followingLook ? .panel : .cream, padding: 16) {
+        return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 14) {
-                Toggle(isOn: Binding(
-                    get: { followingLook },
-                    set: { follow in
-                        Task {
-                            await coordinator.setRoomOverrides(
-                                unit: unit,
-                                keys: [.palette, .clockFace],
-                                enabled: !follow
-                            )
+                ClockLookPicker(
+                    face: Binding(
+                        get: { look.followsHome ? home.defaults.clockFace : look.face },
+                        set: { face in
+                            var next = look
+                            next.face = face
+                            next.followsHome = false
+                            lookDraft = next
                         }
-                    }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Follow \(home.name) Look")
-                            .font(QuackFont.headline())
-                            .foregroundStyle(followingLook ? palette.inkWhite.color : palette.creamInk.color)
-                        Text(followingLook
-                            ? "Uses \(home.name) default theme & clock face"
-                            : "Custom theme & clock just for \(unit.friendlyName)")
-                            .font(QuackFont.caption())
-                            .foregroundStyle(followingLook ? palette.idleInk.color : palette.creamInk.color.opacity(0.75))
-                    }
-                }
-                .tint(palette.butter.color)
-
-                if followingLook {
-                    HStack(spacing: 10) {
-                        HStack(spacing: 2) {
-                            homePalette.cream.color
-                            homePalette.butter.color
-                            homePalette.sky.color
+                    ),
+                    colors: Binding(
+                        get: { look.followsHome ? home.defaults.palette : look.colors },
+                        set: { colors in
+                            var next = look
+                            next.colors = colors
+                            next.followsHome = false
+                            lookDraft = next
                         }
-                        .frame(width: 28, height: 12)
-                        .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .strokeBorder(palette.ruleTop.color, lineWidth: 0.75)
-                        )
-
-                        Text("\(home.defaults.palette.displayName) · \(home.defaults.clockFace.displayName)")
-                            .font(QuackFont.subheadline())
-                            .foregroundStyle(palette.inkWhite.color)
-
-                        Spacer()
-                    }
-                    .padding(12)
-                    .background(
-                        palette.raisedBg.color,
-                        in: RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
                     )
-                } else {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("CLOCK FACE")
-                                .font(QuackFont.eyebrow())
-                                .tracking(0.9)
-                                .foregroundStyle(palette.creamInk.color.opacity(0.78))
-                            Spacer()
-                            Text(settings.resolvedClockFace.displayName)
-                                .font(QuackFont.caption())
-                                .foregroundStyle(palette.creamInk.color.opacity(0.72))
+                )
+                Toggle("Follow \(home.name) Look", isOn: Binding(
+                    get: { look.followsHome },
+                    set: { follow in
+                        var next = look
+                        next.followsHome = follow
+                        if follow {
+                            next.colors = home.defaults.palette
+                            next.face = home.defaults.clockFace
                         }
+                        lookDraft = next
+                    }
+                ))
+                .font(QuackFont.body())
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                .tint(palette.warmAccent.color)
 
-                        QuackSegmentedTrack(
-                            items: QuackClockFace.allCases.map { QuackSegmentItem(id: $0, label: $0.displayName) },
-                            selection: settings.resolvedClockFace,
-                            tone: .sky,
-                            keyHeight: 40
-                        ) { face in
-                            Task {
-                                await coordinator.patchSettings(unit: unit, args: ["clock_face": .string(face.rawValue)])
+                if look != original {
+                    QuackActionButton(
+                        title: "Apply to \(unit.friendlyName)", tone: .butter, fullWidth: true,
+                        isLoading: applyingLook, isDisabled: state == nil
+                    ) {
+                        applyingLook = true
+                        Task {
+                            defer { applyingLook = false }
+                            guard let current = state?.settings.settings else { return }
+                            let args = look.patch(preserving: current, defaults: home.defaults)
+                            if await coordinator.patchSettings(unit: unit, args: args) {
+                                lookDraft = nil
                             }
                         }
                     }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("PALETTE")
-                            .font(QuackFont.eyebrow())
-                            .tracking(0.9)
-                            .foregroundStyle(palette.creamInk.color.opacity(0.78))
-
-                        QuackSegmentedTrack(
-                            items: [
-                                QuackSegmentItem(id: QuackPaletteID.citrus, label: "Citrus", swatch: QuackTokens.citrus.orange.color),
-                                QuackSegmentItem(id: QuackPaletteID.alabaster, label: "Alabaster", swatch: QuackTokens.alabaster.cream.color),
-                                QuackSegmentItem(id: QuackPaletteID.lagoon, label: "Lagoon", swatch: QuackTokens.lagoon.sky.color)
-                            ],
-                            selection: settings.resolvedDayPalette,
-                            tone: .butter,
-                            keyHeight: 40
-                        ) { pal in
-                            Task {
-                                await coordinator.patchSettings(unit: unit, args: ["palette": .string(pal.rawValue)])
-                            }
-                        }
+                    Button {
+                        lookDraft = nil
+                    } label: {
+                        Text("Cancel changes")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                 }
             }
+            .disabled(applyingLook || state == nil)
         }
     }
 
@@ -183,45 +140,60 @@ struct DisplayLookAndPhotosTab: View {
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Follow \(home.name) Screensaver")
+                            Text("Follow \(home.name) photo frame")
                                 .font(QuackFont.headline())
                                 .foregroundStyle(palette.inkWhite.color)
                             Text(followingSaver
                                 ? "Uses \(home.name) shared photos & frame timing"
-                                : "Custom albums & screensaver timing on \(unit.friendlyName)")
+                                : "Custom albums and timing on \(unit.friendlyName)")
                                 .font(QuackFont.caption())
                                 .foregroundStyle(palette.idleInk.color)
                         }
                     }
-                    .tint(palette.butter.color)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    .tint(palette.warmAccent.color)
 
                     if followingSaver {
-                        HStack(spacing: 10) {
-                            Image(systemName: "photo.on.rectangle.angled")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(palette.butter.color)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(home.defaults.screensaverEnabled
-                                    ? "\(styleLabel) · \(home.defaults.screensaverSlideSeconds)s pace · \(saver.photoCount) photos"
-                                    : "Screensaver disabled in \(home.name)")
-                                    .font(QuackFont.subheadline())
-                                    .foregroundStyle(palette.inkWhite.color)
-                                Text("Edit shared albums in Settings → Photos & Albums")
-                                    .font(QuackFont.caption())
+                        let summary = home.defaults.screensaverEnabled
+                            ? "\(styleLabel) · \(home.defaults.screensaverSlideSeconds)s pace · \(saver.photoCount) photos"
+                            : "Screensaver disabled in \(home.name)"
+                        NavigationLink {
+                            HomeDefaultsView(coordinator: coordinator, homeId: home.id)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "photo.on.rectangle.angled")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(palette.warmAccent.color)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(summary)
+                                        .font(QuackFont.subheadline())
+                                        .foregroundStyle(palette.inkWhite.color)
+                                    Text("Edit \(home.name) defaults")
+                                        .font(QuackFont.caption())
+                                        .foregroundStyle(palette.idleInk.color)
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.forward")
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(palette.idleInk.color)
                             }
-                            Spacer()
+                            .multilineTextAlignment(.leading)
+                            .padding(12)
+                            .background(
+                                palette.raisedBg.color,
+                                in: RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
                         }
-                        .padding(12)
-                        .background(
-                            palette.raisedBg.color,
-                            in: RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
-                        )
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Edit \(home.name) defaults")
+                        .accessibilityValue(summary)
 
                         if saver.enabled || home.defaults.screensaverEnabled {
                             HStack(spacing: 8) {
                                 QuackActionButton(
-                                    title: saver.active ? "Stop Frame" : "Start Frame",
+                                    title: saver.active ? "Stop on \(unit.friendlyName)" : "Show on \(unit.friendlyName)",
                                     systemImage: saver.active ? "stop.fill" : "play.fill",
                                     tone: saver.active ? .panel : .butter,
                                     fullWidth: true,

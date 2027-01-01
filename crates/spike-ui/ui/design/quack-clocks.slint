@@ -8,8 +8,9 @@
 
 import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
+import { ShellKey } from "quack-components.slint";
 import { QuackIcons } from "quack-icons.slint";
-import { Feedback } from "components.slint";
+import { Feedback, Icon } from "components.slint";
 
 // Single split-flap tile for the Flip Clock face.
 // Uses solid rounded upper/lower halves inside zero-radius clip containers so both software and
@@ -821,10 +822,8 @@ export component QuackMinimalClock inherits Rectangle {
 export component QuackClockEditorOverlay inherits Rectangle {
     in-out property <bool> open: false;
     in-out property <string> clock-face: "flip";
-    in property <string> clock-text: "07:24";
     in property <string> clock-hours: "07";
     in property <string> clock-minutes: "24";
-    in property <string> date-text: "Sat, Dec 5";
     in-out property <bool> show-date: true;
     in-out property <bool> use-24h: true;
     in property <bool> still: Feedback.reduced-motion;
@@ -845,8 +844,11 @@ export component QuackClockEditorOverlay inherits Rectangle {
     property <int> selected-index: root.clock-face == "flip" ? 1
         : root.clock-face == "analog" ? 2
         : root.clock-face == "night" ? 3 : 0;
-    property <length> drag-x: 0px;
-    property <bool> dragging: false;
+    in property <string> language: "en";
+    private property <bool> rtl: root.language == "he";
+    pure function copy(en: string, ru: string, he: string) -> string {
+        return root.rtl ? he : root.language == "ru" ? ru : en;
+    }
 
     // Live 12h / 24h preview formatting.
     property <int> raw-h: clamp(round(root.clock-hours.to-float()), 0, 23);
@@ -878,388 +880,92 @@ export component QuackClockEditorOverlay inherits Rectangle {
         opacity: root.motion-off ? 1.0 : clamp(root.eff-amt * 1.35, 0.0, 1.0);
     }
 
-    property <length> gallery-card-w: min(660px, root.width - 140px);
-    TouchArea {
-        enabled: root.open && root.eff-amt >= 0.85;
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down) {
-                root.dragging = false;
-                root.drag-x = 0px;
-            } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                if (root.dragging) {
-                    if (root.drag-x < -64px && root.selected-index < 3) {
-                        Feedback.tap();
-                        root.select-face(root.selected-index + 1);
-                    } else if (root.drag-x > 64px && root.selected-index > 0) {
-                        Feedback.tap();
-                        root.select-face(root.selected-index - 1);
-                    }
-                } else if (ev.kind == PointerEventKind.up
-                    && self.mouse-y >= root.body-y && self.mouse-y <= root.body-y + 420px) {
-                    if (self.mouse-x < (parent.width - root.gallery-card-w) / 2 && root.selected-index > 0) {
-                        Feedback.tap();
-                        root.select-face(root.selected-index - 1);
-                    } else if (self.mouse-x > (parent.width + root.gallery-card-w) / 2 && root.selected-index < 3) {
-                        Feedback.tap();
-                        root.select-face(root.selected-index + 1);
-                    }
-                }
-                root.dragging = false;
-                root.drag-x = 0px;
-            }
-        }
-        moved => {
-            if (self.pressed) {
-                if (abs(self.mouse-x - self.pressed-x) > 12px) {
-                    root.dragging = true;
-                }
-                if (root.dragging) {
-                    root.drag-x = clamp(self.mouse-x - self.pressed-x, -260px, 260px);
-                }
-            }
-        }
-    }
-
-    property <length> body-y: max(96px, round((root.height - 564px) / 2 / 1px) * 1px);
-
-    // Top bar: title + Zero-Pill butter Done button.
+    TouchArea {}
     Text {
-        x: 24px;
-        y: 22px + root.content-lift;
-        width: parent.width - 160px;
-        height: 48px;
-        text: "Clock Face";
-        font-size: 32px;
-        font-weight: 700;
-        color: Theme.ink-white;
-        vertical-alignment: center;
+        x: root.rtl ? 228px : 32px; y: 22px + root.content-lift;
+        width: parent.width - 260px; height: 68px;
+        text: root.copy("Clock face", "Циферблат", "תצוגת השעון");
+        font-size: 34px; font-weight: 700; color: Theme.ink-white;
+        horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
         opacity: root.content-alpha;
     }
-
-    Rectangle {
-        x: parent.width - 24px - self.width;
-        y: 22px + root.content-lift;
-        width: 108px;
-        height: 48px;
-        border-radius: Grid.track-radius;
+    ShellKey {
+        x: root.rtl ? 32px : parent.width - self.width - 32px; y: 22px + root.content-lift;
+        height: 68px; width: 172px; type-size: 26px; border-radius: Grid.tile-radius;
+        label: root.copy("Done", "Готово", "סיום"); fill: Theme.butter; ink: Theme.butter-ink;
         opacity: root.content-alpha;
-        transform-scale: done-touch.pressed ? 0.96 : 1.0;
-        background: done-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
-        border-width: 0px;
-
-        animate transform-scale {
-            duration: root.is-still ? 0ms : Motion.press-ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        activated => { root.closed(); root.open = false; }
+    }
+    // Compare real clock faces side by side, with the same hour format as Home.
+    // Match Settings and the iPhone while preserving the stored face indexes.
+    for idx[i] in [1, 0, 2, 3]: preview := Rectangle {
+        property <bool> chosen: root.selected-index == idx;
+        property <string> name: idx == 0 ? root.copy("Minimal", "Минимализм", "מינימלי")
+            : idx == 1 ? root.copy("Flip", "Перекидной", "מתהפך")
+            : idx == 2 ? root.copy("Analog", "Аналоговый", "אנלוגי") : root.copy("Night", "Ночной", "לילה");
+        width: (root.width - 82px) / 2; height: (root.height - 258px) / 2;
+        x: 32px + (root.rtl ? 1 - mod(i, 2) : mod(i, 2)) * (self.width + 18px);
+        y: 112px + floor(i / 2) * (self.height + 18px) + root.content-lift;
+        background: idx == 3 ? #000 : face-touch.pressed ? Theme.track-bg : Theme.raised-bg;
+        border-width: self.chosen ? 3px : 1px;
+        border-color: self.chosen ? Theme.timer-ink : Theme.rule-top;
+        opacity: root.content-alpha;
+        border-radius: 24px;
+        property <length> field-h: self.height - 84px;
+        if idx == 0: QuackMinimalClock {
+            x: (parent.width - self.width) / 2; y: (preview.field-h - self.height) / 2 + 20px;
+            hours: root.disp-hours; minutes: root.clock-minutes;
+            digit-size: min(100px, parent.width * 0.26); still: true;
         }
-
+        if idx == 1 || idx == 3: QuackFlipClock {
+            width: min(408px, parent.width - 52px);
+            height: min(preview.field-h - 8px, self.width * 0.5);
+            x: (parent.width - self.width) / 2; y: (preview.field-h - self.height) / 2 + 20px;
+            hours: root.disp-hours; minutes: root.clock-minutes;
+            fill-slot: true; slot-gap: 20px; digit-size: min(self.height * 0.81, self.width * 0.31);
+            force-night: idx == 3; still: true; gpu-transforms: root.gpu-transforms;
+        }
+        if idx == 2: QuackAnalogClock {
+            dial-size: min(preview.field-h - 4px, parent.width * 0.72);
+            x: (parent.width - self.width) / 2; y: (preview.field-h - self.height) / 2 + 20px;
+            hours: root.clock-hours; minutes: root.clock-minutes; still: true;
+        }
         Text {
-            width: parent.width;
-            height: parent.height;
-            text: "Done";
-            font-size: 19px;
-            font-weight: 700;
-            color: Theme.butter-ink;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+            x: 54px; width: parent.width - 108px; y: parent.height - 66px; height: 52px;
+            text: preview.name; font-size: 27px; font-weight: 700;
+            color: idx == 3 ? #ececf0 : preview.chosen ? Theme.timer-ink : Theme.ink-white;
+            horizontal-alignment: center; vertical-alignment: center; overflow: elide;
         }
-
-        done-touch := TouchArea {
-            enabled: root.open;
-            accessible-role: button;
-            accessible-label: "Done";
-            clicked => {
-                Feedback.tap();
-                root.closed();
-                root.open = false;
+        if preview.chosen: Icon {
+            width: 36px; height: 36px;
+            x: root.rtl ? 18px : parent.width - self.width - 18px; y: parent.height - 58px;
+            source: QuackIcons.check-small; color: idx == 3 ? #ececf0 : Theme.timer-ink;
+        }
+        face-touch := TouchArea {
+            enabled: root.open && root.eff-amt >= 0.85;
+            accessible-role: button; accessible-label: preview.name;
+            accessible-checkable: true; accessible-checked: preview.chosen;
+            clicked => { if (!preview.chosen) { Feedback.tap(); root.select-face(idx); } }
+            accessible-action-default => { self.clicked(); }
+        }
+    }
+    for value[i] in [root.show-date, root.use-24h]: ShellKey {
+        width: (parent.width - 82px) / 2; height: 82px;
+        x: 32px + (root.rtl ? 1 - i : i) * (self.width + 18px); y: parent.height - 114px + root.content-lift;
+        opacity: root.content-alpha; type-size: 25px; border-radius: Grid.card-radius;
+        fill: value ? Theme.butter : Theme.raised-bg; ink: value ? Theme.butter-ink : Theme.ink-white;
+        label: i == 0 ? (value ? root.copy("Date on", "Дата включена", "תאריך מוצג")
+            : root.copy("Date off", "Дата выключена", "תאריך מוסתר"))
+            : (value ? root.copy("24-hour time", "24 часа", "24 שעות") : root.copy("12-hour time", "12 часов", "12 שעות"));
+        activated => {
+            if (i == 0) {
+                root.show-date = !root.show-date;
+                root.show-date-changed(root.show-date);
+            } else {
+                root.use-24h = !root.use-24h;
+                root.use-24h-changed(root.use-24h);
             }
         }
     }
-
-    // Horizontal swipe gallery of 4 real faces (Minimal, Flip, Analog, Night).
-    Rectangle {
-        x: 0px;
-        y: root.body-y + root.content-lift;
-        width: parent.width;
-        height: 444px;
-        clip: true;
-        opacity: root.content-alpha;
-        transform-scale: root.motion-off ? 1.0 : (0.97 + 0.03 * root.eff-amt);
-
-        for face-idx in 4: Rectangle {
-            property <int> rel: face-idx - root.selected-index;
-            property <bool> is-center: self.rel == 0;
-            property <length> card-w: min(660px, parent.width - 140px);
-            property <length> card-h: 400px;
-
-            x: (parent.width - self.card-w) / 2 + self.rel * (self.card-w + 48px) + root.drag-x;
-            y: self.is-center ? 16px : 34px;
-            width: self.card-w;
-            height: self.card-h;
-            border-radius: Grid.card-radius;
-            background: face-idx == 3 ? #000000 : Theme.panel;
-            border-width: self.is-center ? 2px : 1px;
-            border-color: self.is-center ? Theme.panel-accent : Theme.rule-top;
-            opacity: self.is-center ? 1.0 : (abs(self.rel) == 1 ? 0.45 : 0.0);
-            transform-scale: self.is-center ? 1.0 : 0.92;
-
-            animate x {
-                duration: (root.is-still || root.dragging) ? 0ms : 340ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-            animate y {
-                duration: root.is-still ? 0ms : 320ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-            animate opacity {
-                duration: root.is-still ? 0ms : 260ms;
-                easing: ease-out;
-            }
-            animate transform-scale {
-                duration: root.is-still ? 0ms : 320ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-
-            // Live Face 0: Minimal
-            if face-idx == 0: QuackMinimalClock {
-                x: (parent.width - self.width) / 2;
-                y: root.show-date ? 62px : 90px;
-                hours: root.disp-hours;
-                minutes: root.clock-minutes;
-                digit-size: 132px;
-                still: root.is-still;
-            }
-
-            // Live Face 1: Flip
-            if face-idx == 1: QuackFlipClock {
-                x: (parent.width - self.width) / 2;
-                y: root.show-date ? 46px : 74px;
-                hours: root.disp-hours;
-                minutes: root.clock-minutes;
-                compact-stage: true;
-                still: root.is-still;
-                gpu-transforms: root.gpu-transforms;
-            }
-
-            // Live Face 2: Analog
-            if face-idx == 2: QuackAnalogClock {
-                x: (parent.width - self.width) / 2;
-                y: root.show-date ? 30px : 52px;
-                dial-size: 224px;
-                hours: root.clock-hours;
-                minutes: root.clock-minutes;
-                still: root.is-still;
-            }
-
-            // Live Face 3: Night (split-flap plates on #000000, dim & still)
-            if face-idx == 3: QuackFlipClock {
-                x: (parent.width - self.width) / 2;
-                y: 54px;
-                hours: root.disp-hours;
-                minutes: root.clock-minutes;
-                compact-stage: true;
-                force-night: true;
-                still: true;
-            }
-
-            // Optional date line in preview (not shown on dim Night face).
-            if root.show-date && face-idx != 3: Text {
-                x: 24px;
-                y: face-idx == 2 ? 270px : 262px;
-                width: parent.width - 48px;
-                text: root.date-text;
-                font-size: 22px;
-                color: Theme.idle-ink;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
-
-            // Face name & subtitle anchored cleanly at bottom of preview card.
-            Text {
-                x: 24px;
-                y: parent.height - 76px;
-                width: parent.width - 48px;
-                text: face-idx == 0 ? "Minimal"
-                    : face-idx == 1 ? "Flip"
-                    : face-idx == 2 ? "Analog" : "Night";
-                font-size: 24px;
-                font-weight: 700;
-                color: face-idx == 3 ? #ececf0 : (face-idx == root.selected-index ? Theme.ink-white : Theme.idle-ink);
-                horizontal-alignment: center;
-            }
-            Text {
-                x: 24px;
-                y: parent.height - 42px;
-                width: parent.width - 48px;
-                text: face-idx == 0 ? "DM Sans tabular numerals"
-                    : face-idx == 1 ? "Obsidian split-flap plates"
-                    : face-idx == 2 ? "Precision analog dial"
-                    : "Still split-flap on pure black";
-                font-size: 16px;
-                color: face-idx == 3 ? #bac1cc : Theme.idle-ink;
-                horizontal-alignment: center;
-            }
-        }
-    }
-
-    // Zero-Pill interactive pagination indicators (48x48px touch targets around squared segments).
-    HorizontalLayout {
-        x: (parent.width - self.preferred-width) / 2;
-        y: root.body-y + 433px + root.content-lift;
-        width: self.preferred-width;
-        height: 48px;
-        spacing: 2px;
-        opacity: root.content-alpha;
-
-        for dot-idx in 4: Rectangle {
-            width: root.selected-index == dot-idx ? 48px : 36px;
-            height: 48px;
-            animate width {
-                duration: root.is-still ? 0ms : 220ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-            Rectangle {
-                x: (parent.width - self.width) / 2;
-                y: 20px;
-                width: root.selected-index == dot-idx ? 28px : 10px;
-                height: 8px;
-                border-radius: Grid.thumb-radius;
-                background: root.selected-index == dot-idx ? Theme.panel-accent : Theme.rule-bottom;
-                animate width {
-                    duration: root.is-still ? 0ms : 220ms;
-                    easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-                }
-                animate background {
-                    duration: root.is-still ? 0ms : 180ms;
-                    easing: ease-out;
-                }
-            }
-            TouchArea {
-                enabled: root.open;
-                accessible-role: button;
-                accessible-label: dot-idx == 0 ? "Minimal" : dot-idx == 1 ? "Flip" : dot-idx == 2 ? "Analog" : "Night";
-                clicked => {
-                    Feedback.tap();
-                    root.select-face(dot-idx);
-                }
-            }
-        }
-    }
-
-    // Zero-Pill household toggles: Show Date & 24-Hour Time.
-    HorizontalLayout {
-        x: (parent.width - self.preferred-width) / 2;
-        y: root.body-y + 498px + root.content-lift;
-        width: self.preferred-width;
-        height: 56px;
-        spacing: 16px;
-        opacity: root.content-alpha;
-
-        // Toggle 1: Show Date
-        Rectangle {
-            width: 224px;
-            height: 56px;
-            border-radius: Grid.track-radius;
-            transform-scale: date-toggle-touch.pressed ? 0.96 : 1.0;
-            background: root.show-date
-                ? (date-toggle-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
-                : (date-toggle-touch.pressed ? Theme.panel-alt : Theme.raised-bg);
-            border-width: root.show-date ? 0px : 1px;
-            border-color: Theme.rule-top;
-
-            animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-            animate background { duration: root.is-still ? 0ms : 180ms; easing: ease-out; }
-
-            HorizontalLayout {
-                padding-left: 20px;
-                padding-right: 20px;
-                spacing: 12px;
-                alignment: center;
-
-                Rectangle {
-                    width: 10px;
-                    height: 56px;
-                    Rectangle {
-                        x: 0px;
-                        y: 23px;
-                        width: 10px;
-                        height: 10px;
-                        border-radius: 5px;
-                        background: root.show-date ? Theme.butter-ink : Theme.idle-ink;
-                    }
-                }
-                Text {
-                    text: root.show-date ? "Date · On" : "Date · Off";
-                    font-size: 20px;
-                    font-weight: 700;
-                    color: root.show-date ? Theme.butter-ink : Theme.ink-white;
-                    vertical-alignment: center;
-                }
-            }
-
-            date-toggle-touch := TouchArea {
-                enabled: root.open;
-                clicked => {
-                    Feedback.tap();
-                    root.show-date = !root.show-date;
-                    root.show-date-changed(root.show-date);
-                }
-            }
-        }
-
-        // Toggle 2: 24-Hour Time
-        Rectangle {
-            width: 224px;
-            height: 56px;
-            border-radius: Grid.track-radius;
-            transform-scale: h24-toggle-touch.pressed ? 0.96 : 1.0;
-            background: root.use-24h
-                ? (h24-toggle-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
-                : (h24-toggle-touch.pressed ? Theme.panel-alt : Theme.raised-bg);
-            border-width: root.use-24h ? 0px : 1px;
-            border-color: Theme.rule-top;
-
-            animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-            animate background { duration: root.is-still ? 0ms : 180ms; easing: ease-out; }
-
-            HorizontalLayout {
-                padding-left: 20px;
-                padding-right: 20px;
-                spacing: 12px;
-                alignment: center;
-
-                Rectangle {
-                    width: 10px;
-                    height: 56px;
-                    Rectangle {
-                        x: 0px;
-                        y: 23px;
-                        width: 10px;
-                        height: 10px;
-                        border-radius: 5px;
-                        background: root.use-24h ? Theme.butter-ink : Theme.idle-ink;
-                    }
-                }
-                Text {
-                    text: root.use-24h ? "24-Hour · On" : "12-Hour · On";
-                    font-size: 20px;
-                    font-weight: 700;
-                    color: root.use-24h ? Theme.butter-ink : Theme.ink-white;
-                    vertical-alignment: center;
-                }
-            }
-
-            h24-toggle-touch := TouchArea {
-                enabled: root.open;
-                clicked => {
-                    if (root.open) {
-                        Feedback.tap();
-                        root.use-24h = !root.use-24h;
-                        root.use-24h-changed(root.use-24h);
-                    }
-                }
-            }
-        }
-    }
-
-    TouchArea { enabled: !root.interactive; }
+    TouchArea { enabled: !root.interactive || root.eff-amt < 0.85; }
 }

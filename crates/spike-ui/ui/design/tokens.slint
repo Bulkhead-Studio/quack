@@ -170,6 +170,10 @@ export global Theme {
     out property <color> saver-scrim-74: #060606bd;
     out property <color> saver-scrim-90: #060606e6;
 
+    // Accents on the screen and raised surfaces. Filled controls still use their paired ink.
+    out property <color> timer-ink: self.is-night || self.palette == "alabaster" ? self.butter-ink : self.butter;
+    out property <color> level-ink: self.is-night || self.palette == "alabaster" ? self.sky-ink : self.sky;
+
     // ---- Pre-Wave-2 compatibility surface/accent properties (retained until all 10 screens migrate) ----
     out property <color> bg: #03050d;
     out property <color> surface: #101116;
@@ -220,6 +224,8 @@ export global Theme {
     out property <color> ok: #6ec49c;
     out property <color> warn: #e6c15a;
     out property <color> night: #5c5750;
+    // The dedicated sleep clock stays below the panel's 140-channel brightness limit.
+    out property <color> sleep-ink: #7a8089;
 }
 
 // Type scale (DM Sans 400/500/700; "DM Sans Tnum" = tabular fixed-width digits; Heebo Hebrew fallback).

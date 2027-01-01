@@ -229,37 +229,45 @@ export component QuackPageHeader inherits Rectangle {
     }
 }
 
-// The centre tile stays in the same place as it changes from the duck to a live turn.
+// The same three destinations survive the transition to standby. Collapse the labels
+// only after the center key has enough space to show a compact voice prompt.
 export component QuackHomeDock inherits Rectangle {
     in property <bool> rtl;
+    in property <bool> portrait;
+    in property <bool> compact;
     in property <string> home-label;
     in property <string> apps-label;
     callback home-clicked();
     callback apps-clicked();
-    property <length> gap: 18px;
-    property <length> side: (root.width - 2 * root.gap) * 0.30;
+    property <length> side: round(root.width * 0.30 / 1px) * 1px;
+    background: Theme.raised-bg;
+    border-radius: 24px;
+    border-width: 1px;
+    border-color: Theme.rule-top;
     for label[i] in [root.home-label, root.apps-label]: tile := Rectangle {
-        width: root.side; height: parent.height;
-        x: (i == 0) != root.rtl ? 0px : parent.width - self.width;
-        property <color> ink: i == 0 ? Theme.butter-ink : Theme.sky-ink;
-        property <color> tone: i == 0 ? Theme.butter : Theme.sky;
-        background: touch.pressed ? self.tone.darker(0.08) : self.tone;
-        border-radius: Grid.card-radius;
-        VerticalLayout {
-            alignment: center; spacing: 12px;
-            Rectangle {
-                height: 58px;
-                Icon {
-                    x: (parent.width - self.width) / 2;
-                    width: 58px; height: 58px;
-                    source: i == 0 ? QuackIcons.home-house : QuackIcons.view-switch;
-                    color: tile.ink;
-                }
-            }
-            Text {
-                text: label; font-size: 31px; font-weight: 700;
-                color: tile.ink; horizontal-alignment: center; overflow: elide;
-            }
+        width: root.side - 16px; height: parent.height - 16px;
+        x: (i == 0) != root.rtl ? 8px : parent.width - self.width - 8px;
+        y: 8px;
+        background: touch.pressed ? Theme.rule-top : transparent;
+        border-radius: Grid.tile-radius;
+        property <bool> stacked: root.portrait && !root.compact;
+        property <length> label-w: root.compact ? 0px : min(title.preferred-width, self.width - 64px);
+        Icon {
+            width: 44px; height: 44px;
+            x: (tile.width - self.width - (tile.stacked || root.compact ? 0px : tile.label-w + 14px)) / 2
+                + (root.rtl && !tile.stacked && !root.compact ? tile.label-w + 14px : 0px);
+            y: (tile.height - self.height) / 2 - (tile.stacked ? 22px : 0px);
+            source: i == 0 ? QuackIcons.home-house : QuackIcons.view-switch;
+            color: Theme.ink-white;
+        }
+        title := Text {
+            visible: !root.compact;
+            x: tile.stacked ? 0px : (tile.width - self.width + (root.rtl ? -58px : 58px)) / 2;
+            width: tile.stacked ? tile.width : tile.label-w;
+            height: 44px;
+            y: (tile.height - self.height) / 2 + (tile.stacked ? 27px : 0px);
+            text: label; font-size: tile.stacked ? 28px : 31px; font-weight: 700;
+            color: Theme.ink-white; horizontal-alignment: center; vertical-alignment: center; overflow: elide;
         }
         touch := TouchArea {
             accessible-role: button; accessible-label: label;
@@ -270,10 +278,104 @@ export component QuackHomeDock inherits Rectangle {
             accessible-action-default => { self.clicked(); }
         }
     }
+    if root.compact: Rectangle {
+        x: root.side; y: (parent.height - self.height) / 2;
+        width: root.width - 2 * root.side; height: 42px;
+        for i in 2: Rectangle {
+            x: i == 0 ? 0px : parent.width - self.width;
+            width: 2px; background: Theme.rule-top;
+        }
+    }
     Rectangle {
-        x: root.side + root.gap; width: root.width - 2 * self.x; height: root.height;
-        border-radius: Grid.card-radius; clip: true;
+        x: root.side; width: root.width - 2 * self.x;
+        y: 10px; height: root.height - 20px;
         @children
+    }
+}
+
+// The same fraction and outline are used for the Home action and the large timer face.
+export component TimerRing inherits Rectangle {
+    in property <float> remaining;
+    in property <color> ink: Theme.timer-ink;
+    in property <length> line: 5px;
+    private property <float> fraction: clamp(root.remaining, 0, 1);
+    border-radius: self.width / 2;
+    border-width: root.line;
+    border-color: root.fraction >= 0.999 ? root.ink : root.ink.with-alpha(0.24);
+    if root.fraction > 0 && root.fraction < 0.999: Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 100; viewbox-height: 100;
+        property <float> radius: 50 - 50 * root.line / max(1px, root.width);
+        stroke: root.ink; stroke-width: root.line; stroke-line-cap: round;
+        commands: "M 50 " + (50 - self.radius) + " A " + self.radius + " " + self.radius + " 0 "
+            + (root.fraction > 0.5 ? "1" : "0") + " 1 "
+            + (50 + self.radius * sin(360deg * root.fraction)) + " "
+            + (50 - self.radius * cos(360deg * root.fraction));
+    }
+    @children
+}
+
+export component ActivityTimer inherits Rectangle {
+    in property <string> timer-id;
+    in property <string> title;
+    in property <string> left;
+    in property <float> remaining;
+    in property <bool> paused;
+    in property <bool> urgent;
+    in property <bool> interactive: true;
+    in property <string> action-label;
+    in property <color> ink: root.urgent ? Theme.butter-ink : Theme.timer-ink;
+    in property <color> title-ink: root.urgent ? Theme.butter-ink : Theme.ink-white;
+    callback opened();
+    callback toggled();
+    width: 308px; height: 104px;
+    background: root.urgent ? Theme.butter : transparent;
+    border-radius: Grid.card-radius;
+    Text {
+        x: 8px; y: 0px; width: parent.width - 120px; height: 32px;
+        text: root.title; font-size: 24px; font-weight: 700; color: root.title-ink;
+        horizontal-alignment: right; vertical-alignment: center; overflow: elide;
+    }
+    Text {
+        x: 8px; y: 29px; width: parent.width - 120px; height: 74px;
+        text: root.left; color: root.ink;
+        font-family: "DM Sans Tnum"; font-weight: 500;
+        font-size: root.left.character-count > 6 ? 39px : root.left.character-count > 5 ? 52px : 64px;
+        letter-spacing: -1px; horizontal-alignment: right; vertical-alignment: center;
+    }
+    if root.interactive: TouchArea {
+        width: parent.width - 104px;
+        accessible-role: button; accessible-label: "Open Timers";
+        clicked => { Feedback.tap(); root.opened(); }
+        accessible-action-default => { self.clicked(); }
+    }
+    TimerRing {
+        width: 82px; height: 82px; x: parent.width - 94px; y: 11px;
+        remaining: root.remaining; ink: root.ink;
+        background: toggle.pressed ? root.ink.with-alpha(0.14) : transparent;
+        Icon {
+            x: 21px; y: 21px; width: 40px; height: 40px;
+            color: root.ink; source: root.paused ? Icons.play-44 : Icons.pause-44;
+        }
+        toggle := TouchArea {
+            property <string> pressed-id;
+            property <bool> pressed-paused;
+            enabled: root.interactive;
+            accessible-role: button; accessible-label: root.action-label;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    self.pressed-id = root.timer-id;
+                    self.pressed-paused = root.paused;
+                }
+            }
+            clicked => {
+                // A different timer may become primary while a finger is down.
+                if (self.pressed-id == root.timer-id && self.pressed-paused == root.paused) {
+                    Feedback.tap(); root.toggled();
+                }
+            }
+            accessible-action-default => { if (root.interactive) { root.toggled(); } }
+        }
     }
 }
 
@@ -282,6 +384,7 @@ export component QuackVoiceToolPill inherits Rectangle {
     in property <string> text;
     in property <bool> ok: true;
     in property <bool> undo-shown: false;
+    in property <bool> interactive: true;
     in property <string> undo-label: "Undo";
     in property <length> max-w: 720px;
     in property <bool> still: Feedback.reduced-motion;
@@ -362,11 +465,19 @@ export component QuackVoiceToolPill inherits Rectangle {
                 }
 
                 undo-touch := TouchArea {
+                    // The full height of the confirmation responds to Undo.
+                    y: (parent.height - root.height) / 2; height: root.height;
+                    enabled: root.interactive;
                     accessible-role: button;
                     accessible-label: root.undo-label;
+                    accessible-enabled: self.enabled;
+                    accessible-action-default => { if (self.enabled) { root.undo-clicked(); } }
+                    property <string> pressed-receipt;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) { self.pressed-receipt = root.text; }
+                    }
                     clicked => {
-                        Feedback.tap();
-                        root.undo-clicked();
+                        if (self.pressed-receipt == root.text) { Feedback.tap(); root.undo-clicked(); }
                     }
                 }
             }
@@ -384,6 +495,7 @@ export component GlassActionButton inherits Rectangle {
     in property <length> ring-width: 1.5px;
     in property <color> icon-color: #ffffff;
     in property <bool> enabled-touch: true;
+    in property <string> action-key;
     in property <bool> pressed-override: false;
     in property <bool> still: Feedback.reduced-motion;
     callback clicked();
@@ -419,10 +531,13 @@ export component GlassActionButton inherits Rectangle {
     }
 
     touch := TouchArea {
+        property <string> pressed-key;
         enabled: root.enabled-touch;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down { self.pressed-key = root.action-key; }
+        }
         clicked => {
-            Feedback.tap();
-            root.clicked();
+            if self.pressed-key == root.action-key { Feedback.tap(); root.clicked(); }
         }
     }
 }
@@ -770,7 +885,7 @@ export component QuackStartupOverlay inherits Rectangle {
     Rectangle {
         width: parent.width;
         height: parent.height;
-        background: #000000;
+        background: #090807;
         opacity: 1.0 - root.out-u;
     }
 
@@ -812,6 +927,11 @@ export component QuackStartupOverlay inherits Rectangle {
 export component ShellKey inherits Rectangle {
     in property <string> label;
     in property <string> name: root.label;
+    in property <bool> enabled: true;
+    in property <bool> checkable;
+    in property <bool> checked;
+    // A live list can change priority, identity or action during a press.
+    in property <string> action-key;
     in property <image> glyph;
     in property <length> glyph-size: 24px;
     in property <length> type-size: 20px;
@@ -835,10 +955,143 @@ export component ShellKey inherits Rectangle {
         }
     }
     touch := TouchArea {
+        property <string> pressed-key;
+        enabled: root.enabled;
         accessible-role: button;
         accessible-label: root.name;
-        clicked => { Feedback.tap(); root.activated(); }
-        accessible-action-default => { root.activated(); }
+        accessible-enabled: self.enabled;
+        accessible-checkable: root.checkable;
+        accessible-checked: root.checked;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) { self.pressed-key = root.action-key; }
+        }
+        clicked => {
+            if (self.pressed-key == root.action-key) { Feedback.tap(); root.activated(); }
+        }
+        accessible-action-default => { if (root.enabled) { root.activated(); } }
+    }
+}
+
+// The next timer keeps the same identity and remaining fraction as the Home status row.
+export component TimerLine inherits Rectangle {
+    in property <bool> rtl;
+    in property <string> timer-id;
+    in property <string> name;
+    in property <string> detail;
+    in property <string> left;
+    in property <float> remaining;
+    in property <bool> paused;
+    in property <bool> first;
+    in property <bool> compact;
+    in property <string> toggle-label;
+    in property <string> cancel-label;
+    callback pause-resume();
+    callback cancel();
+    accessible-role: groupbox; accessible-label: root.name;
+    height: root.first ? (root.compact ? 216px : 272px) : 112px;
+    background: Theme.raised-bg; border-radius: Grid.card-radius;
+    private property <length> leading: root.first ? 28px : 20px;
+    private property <length> name-start: root.leading + time-ring.width + (root.first ? 32px : 20px);
+    private property <length> name-end: root.first ? 150px : 410px;
+    time-ring := TimerRing {
+        x: root.rtl ? parent.width - self.width - root.leading : root.leading; y: (parent.height - self.height) / 2;
+        width: root.first ? (root.compact ? 176px : 218px) : 68px; height: self.width;
+        line: root.first ? 9px : 5px;
+        ink: root.paused ? Theme.idle-ink : Theme.timer-ink; remaining: root.remaining;
+        if root.first: Text {
+            text: root.left;
+            font-size: (root.left.character-count > 6 ? 37px : root.left.character-count > 5 ? 45px : 56px)
+                * (root.compact ? 0.8 : 1.0);
+            font-weight: 500; font-family: "DM Sans Tnum"; color: time-ring.ink;
+            letter-spacing: -1px; horizontal-alignment: center; vertical-alignment: center;
+        }
+        if !root.first: Icon {
+            width: 32px; height: 32px; x: (parent.width - self.width) / 2; y: self.x;
+            source: root.paused ? Icons.pause-28 : Icons.timer-32; color: time-ring.ink;
+        }
+    }
+    if !root.first: Text {
+        x: root.rtl ? 214px : parent.width - 400px; width: 186px; height: parent.height;
+        text: root.left; font-family: "DM Sans Tnum"; color: Theme.timer-ink;
+        font-size: root.left.character-count > 6 ? 36px : 42px;
+        vertical-alignment: center; horizontal-alignment: root.rtl ? TextHorizontalAlignment.left : right;
+    }
+    timer-name := Text {
+        x: root.rtl ? root.name-end : root.name-start;
+        width: parent.width - root.name-start - root.name-end;
+        horizontal-alignment: root.rtl ? right : TextHorizontalAlignment.left;
+        y: parent.height / 2 - self.height;
+        height: root.first ? 62px : 44px;
+        text: root.name; font-size: root.first ? 38px : 29px; font-weight: 700;
+        color: Theme.ink-white; vertical-alignment: center; overflow: elide;
+    }
+    Text {
+        x: timer-name.x; width: timer-name.width;
+        horizontal-alignment: root.rtl ? right : TextHorizontalAlignment.left;
+        y: parent.height / 2; height: timer-name.height;
+        text: root.detail; font-size: root.first ? 26px : 22px;
+        color: Theme.idle-ink; vertical-alignment: center; overflow: elide;
+    }
+    ShellKey {
+        width: root.first && !root.compact ? 94px : 80px; height: self.width;
+        property <length> inset: root.first ? 28px : 110px;
+        x: root.rtl ? self.inset : parent.width - self.width - self.inset;
+        y: root.first ? parent.height / 2 - self.height - 10px : 16px;
+        fill: Theme.track-bg; glyph: root.paused ? Icons.play-44 : Icons.pause-44; glyph-size: 36px;
+        name: root.toggle-label; action-key: root.timer-id + (root.paused ? "-resume" : "-pause");
+        border-radius: Grid.tile-radius;
+        activated => { root.pause-resume(); }
+    }
+    ShellKey {
+        width: root.first && !root.compact ? 94px : 80px; height: self.width;
+        property <length> inset: root.first ? 28px : 16px;
+        x: root.rtl ? self.inset : parent.width - self.width - self.inset;
+        y: root.first ? parent.height / 2 + 10px : 16px;
+        fill: Theme.track-bg; glyph: Icons.close-36; glyph-size: 36px;
+        name: root.cancel-label; action-key: root.timer-id;
+        border-radius: Grid.tile-radius;
+        activated => { root.cancel(); }
+    }
+}
+
+export component AlarmLine inherits Rectangle {
+    in property <string> time;
+    in property <string> days;
+    in property <bool> on;
+    in property <string> state;
+    in property <string> remove-label;
+    in property <bool> rtl;
+    in property <string> alarm-id;
+    callback toggled(bool);
+    callback delete();
+    height: 112px; background: Theme.raised-bg; border-radius: Grid.card-radius;
+    Text {
+        x: root.rtl ? parent.width - self.width - 28px : 28px; height: parent.height; width: 156px;
+        text: root.time; horizontal-alignment: root.rtl ? right : left;
+        font-family: "DM Sans Tnum"; font-size: 44px; color: root.on ? Theme.ink-white : Theme.idle-ink;
+        vertical-alignment: center;
+    }
+    Text {
+        x: root.rtl ? 274px : 194px; width: parent.width - 468px; height: parent.height;
+        horizontal-alignment: root.rtl ? right : left;
+        text: root.days; color: Theme.idle-ink; font-size: 24px;
+        vertical-alignment: center; wrap: word-wrap; overflow: elide;
+    }
+    ShellKey {
+        width: 140px; height: 76px; x: root.rtl ? 112px : parent.width - 252px; y: 18px;
+        label: root.state; name: root.time + " · " + root.state; type-size: 23px;
+        action-key: root.alarm-id + root.state; checkable: true; checked: root.on;
+        fill: root.on ? Theme.level-ink : Theme.track-bg;
+        ink: root.on ? Theme.screen-bg : Theme.ink-white;
+        border-radius: Grid.tile-radius;
+        activated => { root.toggled(!root.on); }
+    }
+    ShellKey {
+        width: 80px; height: 80px; x: root.rtl ? 16px : parent.width - 96px; y: 16px;
+        name: root.remove-label; glyph: Icons.close-36; glyph-size: 36px;
+        action-key: root.alarm-id; fill: Theme.track-bg;
+        border-radius: Grid.tile-radius;
+        activated => { root.delete(); }
     }
 }
 
@@ -851,31 +1104,61 @@ export component ShellVoiceBar inherits Rectangle {
     callback speak();
     callback undo();
     callback close();
-    border-radius: Grid.card-radius;
-    background: touch.pressed ? Theme.orange.darker(0.08) : Theme.orange;
+    in property <bool> compact;
+    in property <bool> portrait;
+    in property <bool> rtl;
+    in property <bool> mic-off;
+    property <bool> stacked: root.portrait && !root.compact;
+    property <color> ink: root.compact || root.mic-off || root.dismissible ? Theme.ink-white : Theme.orange-ink;
+    property <length> mark-size: root.compact ? 40px : 54px;
+    property <length> title-w: min(voice-title.preferred-width, root.width - root.mark-size - 27px);
+    border-radius: Grid.tile-radius;
+    background: root.dismissible || root.mic-off ? Theme.track-bg : root.compact
+        ? (touch.pressed ? Theme.rule-top : transparent)
+        : touch.pressed ? Theme.orange.darker(0.08) : Theme.orange;
     if !root.dismissible: Icon {
-        x: (parent.width - self.width) / 2;
-        y: parent.height / 2 - 58px;
-        width: 64px; height: 64px;
-        source: QuackIcons.brand-duck; color: Theme.orange-ink;
+        x: (parent.width - self.width - (root.stacked ? 0px : root.title-w + 13px)) / 2
+            + (root.rtl && !root.stacked ? root.title-w + 13px : 0px);
+        y: (parent.height - self.height) / 2 - (root.stacked ? 22px : 0px);
+        width: root.mark-size; height: self.width;
+        source: root.mic-off ? Icons.microphone-off-32 : QuackIcons.brand-duck;
+        color: root.compact && !root.mic-off && !Theme.is-night && Theme.palette != "alabaster" ? Theme.orange : root.ink;
     }
-    Text {
-        x: 12px; width: parent.width - 24px;
-        y: root.dismissible ? 4px : parent.height / 2 + 9px;
-        height: root.dismissible ? parent.height - 76px : 50px;
-        text: root.title; font-size: root.dismissible ? 25px : root.width < 340px ? 30px : 31px;
-        font-weight: 700; color: Theme.orange-ink; overflow: elide; wrap: word-wrap;
+    voice-title := Text {
+        x: root.dismissible || root.stacked ? 8px
+            : (parent.width - self.width + (root.rtl ? -1 : 1) * (root.mark-size + 13px)) / 2;
+        width: root.dismissible || root.stacked ? parent.width - 16px : root.title-w;
+        y: root.dismissible ? 0px : parent.height / 2 - 22px + (root.stacked ? 27px : 0px);
+        height: root.dismissible ? parent.height - 68px : 44px;
+        text: root.title; font-size: root.dismissible ? 24px : root.compact ? 26px : root.stacked ? 28px : 31px;
+        font-weight: 700; color: root.ink; overflow: elide;
         vertical-alignment: center; horizontal-alignment: center;
     }
     touch := TouchArea {
-        accessible-role: button; accessible-label: "Voice";
+        enabled: !root.dismissible && !root.mic-off;
+        accessible-role: button; accessible-label: root.mic-off ? root.title : "Voice";
+        accessible-enabled: self.enabled;
         clicked => { Feedback.tap(); root.speak(); }
-        accessible-action-default => { root.speak(); }
+        accessible-action-default => { if (self.enabled) { root.speak(); } }
     }
-    if root.dismissible: HorizontalLayout {
-        y: parent.height - 66px; height: 52px; alignment: center; spacing: 10px;
-        if root.undoable: ShellKey { label: root.undo-label; activated => { root.undo(); } }
-        ShellKey { width: 52px; label: "×"; name: root.close-label; activated => { root.close(); } }
+    if root.dismissible: Rectangle {
+        x: 6px; width: parent.width - 12px; y: parent.height - 68px; height: 64px;
+        if root.undoable: ShellKey {
+            x: root.rtl ? 72px : 0px; width: parent.width - 72px; height: parent.height;
+            action-key: root.title;
+            label: root.undo-label; type-size: 25px; fill: Theme.butter; ink: Theme.butter-ink;
+            border-radius: Grid.tile-radius;
+            activated => { root.undo(); }
+        }
+        ShellKey {
+            width: root.undoable ? 64px : parent.width; height: parent.height;
+            x: root.rtl ? 0px : parent.width - self.width;
+            glyph: root.undoable ? Icons.close-36 : @image-url("");
+            label: root.undoable ? "" : root.close-label;
+            action-key: root.title;
+            type-size: 25px; name: root.close-label;
+            activated => { root.close(); }
+        }
     }
 }
 
@@ -922,13 +1205,13 @@ export component HomeMediaCard inherits Rectangle {
     callback next();
     callback opened();
 
-    property <length> thumb: min(78px, root.height);
-    property <length> controls: root.can-control ? (root.width < 470px ? 68px : 138px) : 0px;
+    property <length> thumb: min(82px, root.height);
+    property <length> controls: root.can-control ? (root.width < 470px ? 76px : 160px) : 0px;
     clip: true;
     Rectangle {
         width: root.thumb; height: self.width;
         x: root.rtl ? parent.width - self.width : 0px; y: (parent.height - self.height) / 2;
-        border-radius: Grid.control-radius; background: Theme.raised-bg; clip: true;
+        border-radius: 14px; background: Theme.raised-bg; clip: true;
         if root.artwork.width > 0: Image { source: root.artwork; image-fit: cover; }
         if root.artwork.width == 0: Icon {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
@@ -948,7 +1231,7 @@ export component HomeMediaCard inherits Rectangle {
         HorizontalLayout {
             spacing: 9px;
             VerticalLayout { width: 34px; alignment: center;
-                MediaEqBars { playing: root.playing && !root.paused; still: root.still; bands: root.bands; bar-color: Theme.sky; }
+                MediaEqBars { playing: root.playing && !root.paused; still: root.still; bands: root.bands; bar-color: Theme.level-ink; }
             }
             Text {
                 text: root.subtitle == "" ? root.source-label : root.subtitle;
@@ -965,15 +1248,15 @@ export component HomeMediaCard inherits Rectangle {
     }
     if root.can-control: ShellKey {
         x: root.rtl ? root.controls - self.width : root.width - root.controls;
-        y: (parent.height - self.height) / 2; width: 64px; height: 64px; border-radius: 32px;
+        y: (parent.height - self.height) / 2; width: 72px; height: 72px; border-radius: 36px;
         glyph: root.paused ? Icons.play-28 : Icons.pause-28; glyph-size: 32px;
         name: root.paused ? "Play media" : "Pause media";
         activated => { root.toggle(); }
     }
     if root.controls > 100px: ShellKey {
         x: root.rtl ? 0px : parent.width - self.width; y: (parent.height - self.height) / 2;
-        width: 64px; height: 64px; border-radius: 32px;
-        glyph: Icons.chevron-right-28; name: "Next media";
+        width: 72px; height: 72px; border-radius: 36px;
+        glyph: Icons.skip-next-36; glyph-size: 32px; name: "Next media";
         activated => { root.next(); }
     }
 }
@@ -992,14 +1275,13 @@ export component TrayLevel inherits Rectangle {
     callback changed(int);
     callback toggle-auto();
 
-    private property <bool> stepped: root.auto-label != "";
-    private property <color> accent: root.stepped ? Theme.sky : Theme.butter;
-    private property <color> accent-ink: Theme.is-night || Theme.palette == "alabaster"
-        ? (root.stepped ? Theme.sky-ink : Theme.butter-ink) : root.accent;
-    private property <length> title-y: root.stepped ? (root.portrait ? 67px : 57px) : (root.portrait ? 58px : 51px);
-    private property <length> rail-y: root.stepped ? (root.portrait ? 190px : 152px) : (root.portrait ? 145px : 129px);
-    private property <length> key-size: root.portrait ? 114px : 95px;
-    private property <length> thumb-size: (root.stepped ? 50px : 40px) * (root.portrait ? 1.2 : 1);
+    private property <bool> brightness: root.auto-label != "";
+    private property <color> accent: root.brightness ? Theme.butter : Theme.sky;
+    private property <color> accent-ink: root.brightness ? Theme.timer-ink : Theme.level-ink;
+    private property <length> title-y: root.height * 0.25;
+    private property <length> rail-y: root.height * 0.69;
+    private property <length> key-size: root.portrait ? 86px : 72px;
+    private property <length> thumb-size: root.portrait ? 50px : 44px;
     private property <length> travel: max(1px, touch.width - root.thumb-size);
     private property <float> level: clamp((root.value - root.minimum) / (100 - root.minimum), 0, 1);
     private property <float> position: touch.pressed ? touch.drag-position : root.level;
@@ -1007,33 +1289,33 @@ export component TrayLevel inherits Rectangle {
         duration: touch.pressed || Feedback.reduced-motion || Theme.is-night ? 0ms : Motion.press-ms;
         easing: ease-out;
     }
-    private property <length> value-inset: root.stepped ? 232px : 30px;
+    private property <length> value-inset: root.brightness ? 222px : 24px;
 
-    background: root.stepped && Theme.palette == "citrus" && !Theme.is-night ? Theme.sky-ink : Theme.panel-alt;
+    background: Theme.panel-alt;
     border-radius: 24px;
     Icon {
-        width: root.stepped ? 44px : root.portrait ? 40px : 36px; height: self.width;
+        width: root.portrait ? 40px : 36px; height: self.width;
         x: root.rtl ? parent.width - self.width - 28px : 28px; y: root.title-y - self.height / 2;
         source: root.glyph; color: root.accent-ink;
     }
     Text {
-        property <length> start: root.stepped ? 95px : 80px;
+        property <length> start: 78px;
         x: root.rtl ? root.value-inset + 106px : self.start; y: root.title-y - self.height / 2;
         width: max(1px, parent.width - self.start - root.value-inset - 106px);
         text: root.label; font-weight: 700; overflow: elide;
-        font-size: root.stepped ? (root.portrait ? 34px : 36px) : (root.portrait ? 32px : 30px);
+        font-size: root.portrait ? 30px : 27px;
         horizontal-alignment: root.rtl ? right : left; color: Theme.ink-white;
     }
     Text {
         x: root.rtl ? root.value-inset : parent.width - self.width - root.value-inset;
         y: root.title-y - self.height / 2; width: 98px;
         text: (touch.pressed ? touch.drag-value : root.value) + "%";
-        font-family: "DM Sans Tnum"; font-size: root.stepped || root.portrait ? 33px : 30px;
-        font-weight: root.stepped ? 700 : 500;
+        font-family: "DM Sans Tnum"; font-size: root.portrait ? 33px : 30px;
+        font-weight: 700;
         horizontal-alignment: root.rtl ? left : right;
-        color: root.stepped ? root.accent-ink : Theme.ink-white;
+        color: root.accent-ink;
     }
-    if root.stepped: Rectangle {
+    if root.brightness: Rectangle {
         x: root.rtl ? 30px : root.width - self.width - 30px; y: root.title-y - self.height / 2;
         width: 179px; height: 62px; border-radius: self.height / 2;
         border-width: 2px; border-color: root.automatic ? root.accent-ink : Theme.rule-top;
@@ -1063,7 +1345,7 @@ export component TrayLevel inherits Rectangle {
         }
     }
 
-    for i in (root.stepped ? 2 : 0): ShellKey {
+    for i in 2: ShellKey {
         x: (i == 0) != root.rtl ? 28px : root.width - self.width - 28px;
         y: root.rail-y - self.height / 2; width: root.key-size; height: self.width;
         name: i == 0 ? root.decrease-label : root.increase-label;
@@ -1075,14 +1357,14 @@ export component TrayLevel inherits Rectangle {
     Rectangle {
         x: (root.width - self.width) / 2; y: root.rail-y - self.height / 2;
         width: root.travel + self.height;
-        height: (root.stepped ? 24px : 19px) * (root.portrait ? 1.2 : 1);
+        height: root.portrait ? 23px : 19px;
         border-radius: self.height / 2;
         background: Theme.ink-white.with-alpha(0.17);
         Rectangle {
             x: root.rtl ? parent.width - self.width : 0px;
             width: root.travel * root.position + self.height; height: parent.height;
             border-radius: self.height / 2;
-            background: Theme.is-night ? root.accent-ink : root.accent;
+            background: root.accent-ink;
         }
     }
     Rectangle {
@@ -1092,8 +1374,8 @@ export component TrayLevel inherits Rectangle {
         background: Theme.ink-white;
     }
     touch := TouchArea {
-        x: root.stepped ? 28px + root.key-size + 16px : 30px;
-        width: parent.width - self.x * 2; height: root.stepped ? root.key-size + 6px : (root.portrait ? 94px : 77px);
+        x: 28px + root.key-size + 16px;
+        width: parent.width - self.x * 2; height: root.key-size + 6px;
         y: root.rail-y - self.height / 2;
         accessible-role: slider; accessible-label: root.label; accessible-value: root.value;
         accessible-value-minimum: root.minimum; accessible-value-maximum: 100;
@@ -1130,39 +1412,77 @@ export component TrayNotice inherits Rectangle {
     in property <image> glyph;
     in property <image> cover;
     in property <string> action;
+    in property <string> action-name: root.action;
+    in property <image> action-icon;
     in property <bool> removable: true;
+    in property <bool> can-open: true;
+    in property <string> remove-label: "Dismiss " + root.title;
+    in property <image> remove-icon: Icons.close-36;
+    in property <string> row-key: root.title;
     in property <bool> rtl;
+    in property <color> accent: Theme.level-ink;
+    in property <color> detail-ink: Theme.idle-ink;
     callback opened();
     callback acted();
     callback removed();
-    height: 78px;
-    border-radius: Grid.track-radius;
+    height: 106px;
+    border-radius: Grid.tile-radius;
     background: Theme.panel-alt;
-    TouchArea {
-        accessible-role: button;
-        accessible-label: root.open-label;
-        clicked => { root.opened(); }
+    if root.can-open: TouchArea {
+        accessible-role: button; accessible-label: root.open-label;
+        property <string> key;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down) { self.key = root.row-key; } }
+        clicked => { if (self.key == root.row-key) { root.opened(); } }
+        accessible-action-default => { root.opened(); }
     }
     Rectangle {
-        x: root.rtl ? parent.width - self.width - 12px : 12px; y: 12px; width: 54px; height: 54px;
-        border-radius: Grid.control-radius; background: Theme.ice-blue; clip: true;
+        x: root.rtl ? parent.width - self.width - 16px : 16px;
+        y: (parent.height - self.height) / 2; width: 64px; height: 64px;
+        border-radius: Grid.tile-radius; background: Theme.track-bg; clip: true;
         Image { visible: root.cover.width > 0; source: root.cover; image-fit: ImageFit.cover; }
-        Icon { visible: root.cover.width == 0; x: 12px; y: 12px; width: 30px; height: 30px; source: root.glyph; color: Theme.ice-ink; }
+        Icon {
+            visible: root.cover.width == 0; x: 14px; y: 14px;
+            width: 36px; height: 36px; source: root.glyph; color: root.accent;
+        }
     }
     VerticalLayout {
-        x: root.rtl ? keys.width + 26px : 80px; width: max(20px, parent.width - keys.width - 110px); height: parent.height; alignment: center;
-        Text { text: root.title; horizontal-alignment: root.rtl ? right : left; font-size: 21px; font-weight: 700; color: Theme.ink-white; overflow: elide; }
-        Text { text: root.detail; horizontal-alignment: root.rtl ? right : left; font-size: 18px; color: Theme.idle-ink; overflow: elide; }
+        x: root.rtl ? keys.width + 34px : 100px;
+        width: max(20px, parent.width - keys.width - 136px); height: parent.height;
+        alignment: center; spacing: 4px;
+        Text {
+            text: root.title; horizontal-alignment: root.rtl ? right : left;
+            font-size: 26px; font-weight: 700; color: Theme.ink-white; overflow: elide;
+        }
+        if root.detail != "": Text {
+            text: root.detail; horizontal-alignment: root.rtl ? right : left;
+            font-size: 21px; color: root.detail-ink; overflow: elide;
+        }
     }
-    Rectangle {
-        visible: root.progress >= 0;
-        x: root.rtl ? 12px : 80px; y: parent.height - 5px; height: 3px; width: parent.width - 92px; background: Theme.rule-top;
-        Rectangle { height: parent.height; width: parent.width * clamp(root.progress, 0, 1); x: root.rtl ? parent.width - self.width : 0px; background: Theme.panel-accent; }
+    if root.progress >= 0: Rectangle {
+        x: root.rtl ? keys.width + 34px : 100px; y: parent.height - 13px;
+        height: 5px; width: parent.width - keys.width - 136px; background: Theme.rule-top;
+        Rectangle {
+            height: parent.height; width: parent.width * clamp(root.progress, 0, 1);
+            x: root.rtl ? parent.width - self.width : 0px; background: root.accent;
+        }
     }
     keys := HorizontalLayout {
-        width: self.preferred-width; x: root.rtl ? 12px : parent.width - self.width - 12px; y: (parent.height - self.height) / 2; height: 48px; spacing: 12px;
-        if root.removable && root.rtl: ShellKey { width: 48px; label: "×"; name: "Dismiss " + root.title; activated => { root.removed(); } }
-        if root.action != "": ShellKey { label: root.action; fill: Theme.butter; ink: Theme.butter-ink; activated => { root.acted(); } }
-        if root.removable && !root.rtl: ShellKey { width: 48px; label: "×"; name: "Dismiss " + root.title; activated => { root.removed(); } }
+        width: self.preferred-width; x: root.rtl ? 16px : parent.width - self.width - 16px;
+        y: (parent.height - self.height) / 2; height: 76px; spacing: 12px;
+        if root.removable && root.rtl: ShellKey {
+            width: 76px; height: 76px; glyph: root.remove-icon; glyph-size: 32px;
+            name: root.remove-label; action-key: root.row-key; activated => { root.removed(); }
+        }
+        if root.action != "": ShellKey {
+            width: root.action-icon.width > 0 ? 76px : 148px; height: 76px; type-size: 23px;
+            label: root.action-icon.width > 0 ? "" : root.action;
+            glyph: root.action-icon; glyph-size: 32px; name: root.action-name;
+            fill: Theme.butter; ink: Theme.butter-ink;
+            action-key: root.row-key + root.action; activated => { root.acted(); }
+        }
+        if root.removable && !root.rtl: ShellKey {
+            width: 76px; height: 76px; glyph: root.remove-icon; glyph-size: 32px;
+            name: root.remove-label; action-key: root.row-key; activated => { root.removed(); }
+        }
     }
 }

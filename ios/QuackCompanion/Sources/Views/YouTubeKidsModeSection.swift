@@ -33,6 +33,13 @@ struct YouTubeKidsModeSection: View {
         coordinator.youtubePolicy(for: unit.id)
     }
 
+    private var homeName: String { coordinator.unitStore.home(for: unit).name }
+
+    private var receivingDisplays: String {
+        let peers = state?.family.peers.filter { $0.scope == "same_home" }.map(\.name) ?? []
+        return ([unit.friendlyName] + peers).formatted(.list(type: .and))
+    }
+
     private var lounge: YouTubeLoungeStatus? {
         coordinator.youtubeLounge(for: unit.id)
     }
@@ -42,32 +49,23 @@ struct YouTubeKidsModeSection: View {
     }
 
     var body: some View {
-        ZStack {
-            palette.screenBg.color
-                .ignoresSafeArea()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    QuackCoordinatorNotices(coordinator: coordinator)
-                    youtubeTVLinkCard
-
-                    if isOwner {
-                        roomControlsCard
-                        householdAllowlistCard
-                        pinnedFavoritesCard
-                    } else if state != nil {
-                        memberNoticeCard
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 20)
+        QuackRoomPage(coordinator: coordinator, showsPrimary: isOwner) {
+            roomControlsCard
+        } secondary: {
+            if isOwner {
+                QuackSectionEyebrow(title: "Across \(homeName)")
+                householdAllowlistCard
+                QuackSectionEyebrow(title: "On \(unit.friendlyName)")
+                pinnedFavoritesCard
+            } else if state != nil {
+                memberNoticeCard
             }
-            .refreshable {
-                await coordinator.refreshYouTubeLounge(unit: unit)
-                if isOwner {
-                    await coordinator.refreshYouTubeAndPinnedMusic(unit: unit)
-                }
+            youtubeTVLinkCard
+        }
+        .refreshable {
+            await coordinator.refreshYouTubeLounge(unit: unit)
+            if isOwner {
+                await coordinator.refreshYouTubeAndPinnedMusic(unit: unit)
             }
         }
         .navigationTitle(isOwner ? "YouTube & Kids Mode" : "YouTube")
@@ -93,6 +91,7 @@ struct YouTubeKidsModeSection: View {
         }
         .sheet(isPresented: $showAddChannelSheet) {
             AddAllowedChannelSheet(
+                homeName: homeName, receivingDisplays: receivingDisplays,
                 onAdd: { channelId, name in
                     showAddChannelSheet = false
                     Task { await addAllowedChannel(channelId: channelId, name: name) }
@@ -183,7 +182,7 @@ struct YouTubeKidsModeSection: View {
                     HStack(spacing: 10) {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(palette.butter.color)
+                            .tint(palette.warmAccent.color)
                         Text("Fetching YouTube TV code…")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
@@ -250,7 +249,7 @@ struct YouTubeKidsModeSection: View {
         QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    QuackSectionEyebrow(title: "YouTube & Kids Mode")
+                    QuackSectionEyebrow(title: unit.friendlyName)
                     Spacer()
                     statusBadge
                 }
@@ -290,19 +289,22 @@ struct YouTubeKidsModeSection: View {
 
                         Toggle("Block External Casting in Kids Mode", isOn: roomBoolBinding(\.blockExternalReceiversInKidsMode, in: policy))
                             .font(QuackFont.body())
+                            .frame(minHeight: 44)
 
                         Toggle("Count Audio-Only Toward Limit", isOn: roomBoolBinding(\.countAudioOnlyTowardsLimit, in: policy))
                             .font(QuackFont.body())
+                            .frame(minHeight: 44)
 
                         Toggle("Allow Music During Bedtime", isOn: roomBoolBinding(\.allowMusicDuringBedtime, in: policy))
                             .font(QuackFont.body())
+                            .frame(minHeight: 44)
                     }
-                    .tint(palette.butter.color)
+                    .tint(palette.warmAccent.color)
                 } else if isLoadingInitial {
                     HStack(spacing: 10) {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(palette.butter.color)
+                            .tint(palette.warmAccent.color)
                         Text("Loading YouTube & Kids Mode policy…")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
@@ -338,7 +340,7 @@ struct YouTubeKidsModeSection: View {
             } else if policy.status.unlockedForToday {
                 QuackStampBadge(text: "Unlocked", color: QuackTokens.Semantic.ok.color)
             } else if policy.room.kidsModeEnabled {
-                QuackStampBadge(text: "Kids Mode", color: palette.butter.color)
+                QuackStampBadge(text: "Kids Mode", color: palette.warmAccent.color)
             } else {
                 QuackStampBadge(text: "Standard")
             }
@@ -352,32 +354,40 @@ struct YouTubeKidsModeSection: View {
         let primaryText: String
         let primaryColor: Color
 
-        if policy.status.unlockedForToday {
+        if let reason = policy.status.blockedReason, !reason.isEmpty {
+            primaryText = Self.formatBlockedReason(reason)
+            primaryColor = QuackTokens.Semantic.warn.color
+        } else if policy.status.unlockedForToday {
             primaryText = "Unlocked for today"
             primaryColor = QuackTokens.Semantic.ok.color
         } else if policy.room.dailyLimitMins <= 0 {
             primaryText = "Unlimited screen time"
             primaryColor = palette.inkWhite.color
         } else if let remainingMins = policy.status.remainingMinutesToday {
-            primaryText = "\(remainingMins) min remaining today"
+            primaryText = "\(remainingMins) min left"
             primaryColor = remainingMins == 0 ? QuackTokens.Semantic.warn.color : palette.inkWhite.color
         } else {
             primaryText = "\(policy.room.dailyLimitMins) min daily limit"
             primaryColor = palette.inkWhite.color
         }
 
-        let secondaryText: String
-        if let reason = policy.status.blockedReason, !reason.isEmpty {
-            secondaryText = "Blocked · \(Self.formatBlockedReason(reason)) · \(policy.status.usedMinutesToday) min used"
-        } else {
-            secondaryText = "\(policy.status.usedMinutesToday) min used today"
-        }
+        let limit = policy.room.dailyLimitMins
+        let usage = policy.status.usedMinutesToday
+        let secondaryText = limit > 0
+            ? "\(usage) of \(limit) min used today"
+            : "\(usage) min used today"
 
         return VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(primaryText)
-                    .font(QuackFont.tabular(14, bold: true))
+                    .font(QuackFont.title())
                     .foregroundStyle(primaryColor)
+                if limit > 0 && !policy.status.unlockedForToday {
+                    ProgressView(value: min(1, max(0, Double(usage) / Double(limit))))
+                        .tint(palette.warmAccent.color)
+                        .padding(.vertical, 8)
+                        .accessibilityLabel("Viewing time used")
+                }
                 Text(secondaryText)
                     .font(QuackFont.caption())
                     .foregroundStyle(palette.idleInk.color)
@@ -440,23 +450,33 @@ struct YouTubeKidsModeSection: View {
             }
         )
 
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text("Daily Screen Time")
-                        .font(QuackFont.body())
-                    QuackStampBadge(
-                        text: mins == 0 ? "Unlimited" : "\(mins) min",
-                        color: mins == 0 ? nil : palette.inkWhite.color
-                    )
+        let amount = mins == 0 ? "Unlimited" : "\(mins) min"
+        let stepper = Stepper("Daily screen time", value: binding, in: 0...180, step: 5)
+            .labelsHidden()
+            .frame(minHeight: 44)
+            .accessibilityValue(amount)
+        let title = Text("Daily screen time").font(QuackFont.body())
+        let badge = QuackStampBadge(text: amount, color: mins == 0 ? nil : palette.inkWhite.color)
+        return VStack(alignment: .leading, spacing: 3) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    title.fixedSize()
+                    badge.fixedSize()
+                    Spacer(minLength: 0)
+                    stepper
                 }
-                Text("0–180 min per day (0 = unlimited)")
-                    .font(QuackFont.caption())
-                    .foregroundStyle(palette.idleInk.color)
+                VStack(alignment: .leading, spacing: 6) {
+                    title
+                    HStack {
+                        badge
+                        Spacer()
+                        stepper
+                    }
+                }
             }
-            Spacer()
-            Stepper("Daily Screen Time", value: binding, in: 0...180, step: 5)
-                .labelsHidden()
+            Text("Set to 0 for unlimited time.")
+                .font(QuackFont.caption())
+                .foregroundStyle(palette.idleInk.color)
         }
     }
 
@@ -487,21 +507,20 @@ struct YouTubeKidsModeSection: View {
             }
         )
 
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Bedtime Hours")
-                    .font(QuackFont.body())
-                Text("Quiet window on \(unit.friendlyName)")
-                    .font(QuackFont.caption())
-                    .foregroundStyle(palette.idleInk.color)
+        let hours = HStack(spacing: 6) {
+            hourMenuPicker(label: "Start", selection: startBinding)
+            Text("–").foregroundStyle(palette.idleInk.color)
+            hourMenuPicker(label: "End", selection: endBinding)
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                Text("Bedtime").font(QuackFont.body()).fixedSize()
+                Spacer(minLength: 0)
+                hours.fixedSize()
             }
-            Spacer()
-            HStack(spacing: 6) {
-                hourMenuPicker(label: "Start", selection: startBinding)
-                Text("–")
-                    .font(QuackFont.caption())
-                    .foregroundStyle(palette.idleInk.color)
-                hourMenuPicker(label: "End", selection: endBinding)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Bedtime").font(QuackFont.body())
+                hours
             }
         }
     }
@@ -517,7 +536,8 @@ struct YouTubeKidsModeSection: View {
         .labelsHidden()
         .tint(palette.inkWhite.color)
         .padding(.horizontal, 6)
-        .padding(.vertical, 2)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
         .background(palette.trackBg.color, in: shape)
         .overlay(shape.strokeBorder(palette.trackBorder.color, lineWidth: 1))
         .accessibilityLabel("\(label) bedtime hour")
@@ -532,7 +552,7 @@ struct YouTubeKidsModeSection: View {
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         QuackSectionEyebrow(title: "Allowed Channels")
-                        Text("Shared across Flock")
+                        Text(receivingDisplays)
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
                     }
@@ -661,7 +681,7 @@ struct YouTubeKidsModeSection: View {
                 barShape
                     .fill(palette.trackBg.color)
                 barShape
-                    .fill(isNearLimit ? QuackTokens.Semantic.warn.color : palette.sky.color)
+                    .fill(isNearLimit ? QuackTokens.Semantic.warn.color : palette.coolAccent.color)
                     .frame(width: fillWidth)
             }
             .overlay(barShape.strokeBorder(palette.trackBorder.color, lineWidth: 1))
@@ -699,7 +719,8 @@ struct YouTubeKidsModeSection: View {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty, !cleanName.isEmpty else { return }
 
-        var nextList = policy?.householdAllowlist ?? []
+        guard isOwner, let policy else { return }
+        var nextList = policy.householdAllowlist
         if let existingIndex = nextList.firstIndex(where: { $0.channelId.caseInsensitiveCompare(cleanId) == .orderedSame }) {
             nextList[existingIndex] = AllowedYouTubeChannel(channelId: cleanId, name: cleanName)
         } else {
@@ -707,15 +728,16 @@ struct YouTubeKidsModeSection: View {
         }
         await applyPolicyUpdate(
             YouTubePolicyUpdate(householdAllowlist: nextList),
-            notice: "Added \"\(cleanName)\" to the Flock allowlist."
+            notice: "Added \"\(cleanName)\" to the shared list for \(homeName)."
         )
     }
 
     private func removeAllowedChannel(_ channel: AllowedYouTubeChannel) async {
-        let nextList = (policy?.householdAllowlist ?? []).filter { $0.channelId != channel.channelId }
+        guard isOwner, let policy else { return }
+        let nextList = policy.householdAllowlist.filter { $0.channelId != channel.channelId }
         await applyPolicyUpdate(
             YouTubePolicyUpdate(householdAllowlist: nextList),
-            notice: "Removed \"\(channel.name)\" from the Flock allowlist."
+            notice: "Removed \"\(channel.name)\" from the shared list for \(homeName)."
         )
     }
 
@@ -750,6 +772,8 @@ private struct AddAllowedChannelSheet: View {
     @State private var channelName = ""
     @State private var channelId = ""
 
+    let homeName: String
+    let receivingDisplays: String
     let onAdd: (String, String) -> Void
     let onCancel: () -> Void
 
@@ -762,66 +786,69 @@ private struct AddAllowedChannelSheet: View {
         NavigationStack {
             ZStack {
                 palette.screenBg.color.ignoresSafeArea()
-                VStack(alignment: .leading, spacing: 14) {
-                    QuackBentoCard(role: .panel) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            QuackSectionEyebrow(title: "Household Allowlist · Shared across Flock")
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Available across \(homeName)")
+                            .font(QuackFont.title())
+                        Text("This changes the shared list for \(receivingDisplays).")
+                            .font(QuackFont.body())
+                            .foregroundStyle(palette.idleInk.color)
+                        QuackBentoCard(role: .panel) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Channel Name")
+                                        .font(QuackFont.caption())
+                                        .foregroundStyle(palette.idleInk.color)
+                                    TextField("e.g. Raffi", text: $channelName)
+                                        .textFieldStyle(.plain)
+                                        .font(QuackFont.body())
+                                        .padding(12)
+                                        .background(
+                                            palette.trackBg.color,
+                                            in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                                .strokeBorder(palette.trackBorder.color, lineWidth: 1)
+                                        )
+                                }
 
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Channel Name")
-                                    .font(QuackFont.caption())
-                                    .foregroundStyle(palette.idleInk.color)
-                                TextField("e.g. Raffi", text: $channelName)
-                                    .textFieldStyle(.plain)
-                                    .font(QuackFont.body())
-                                    .padding(12)
-                                    .background(
-                                        palette.trackBg.color,
-                                        in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                                            .strokeBorder(palette.trackBorder.color, lineWidth: 1)
-                                    )
-                            }
-
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("YouTube Channel ID")
-                                    .font(QuackFont.caption())
-                                    .foregroundStyle(palette.idleInk.color)
-                                TextField("e.g. UC...", text: $channelId)
-                                    .textFieldStyle(.plain)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .font(QuackFont.tabular(14, bold: false))
-                                    .padding(12)
-                                    .background(
-                                        palette.trackBg.color,
-                                        in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                                            .strokeBorder(palette.trackBorder.color, lineWidth: 1)
-                                    )
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("YouTube Channel ID")
+                                        .font(QuackFont.caption())
+                                        .foregroundStyle(palette.idleInk.color)
+                                    TextField("e.g. UC...", text: $channelId)
+                                        .textFieldStyle(.plain)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .font(QuackFont.tabular(14, bold: false))
+                                        .padding(12)
+                                        .background(
+                                            palette.trackBg.color,
+                                            in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                                .strokeBorder(palette.trackBorder.color, lineWidth: 1)
+                                        )
+                                }
                             }
                         }
-                    }
 
-                    QuackActionButton(
-                        title: "Add Channel",
-                        systemImage: "plus",
-                        tone: .butter,
-                        fullWidth: true,
-                        isDisabled: !canSave
-                    ) {
-                        onAdd(channelId, channelName)
+                        QuackActionButton(
+                            title: "Add to \(homeName) shared list",
+                            systemImage: "plus",
+                            tone: .butter,
+                            fullWidth: true,
+                            isDisabled: !canSave
+                        ) {
+                            onAdd(channelId, channelName)
+                        }
                     }
-
-                    Spacer()
+                    .padding(18)
                 }
-                .padding(18)
             }
-            .navigationTitle("Add Allowed Channel")
+            .navigationTitle("Allow a channel")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -829,7 +856,7 @@ private struct AddAllowedChannelSheet: View {
                 }
             }
         }
-        .presentationDetents([.height(350)])
+        .presentationDetents([.medium, .large])
         .presentationCornerRadius(QuackTokens.Radii.screen)
     }
 }

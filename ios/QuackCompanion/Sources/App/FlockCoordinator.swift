@@ -134,12 +134,19 @@ final class FlockCoordinator {
             DemoFlockData.kitchenUnitId: "tok-demo-k",
             DemoFlockData.livingRoomUnitId: "tok-demo-l"
         ])
-        let defaults = UserDefaults(suiteName: "org.projectquack.demo.\(UUID().uuidString)") ?? .standard
+        let defaults = UserDefaults(suiteName: "org.projectquack.demo.\(UUID().uuidString)")
+        // Keep demo pairing and settings independent of the owner's device name.
+        let deviceName = UIDevice.current.userInterfaceIdiom == .pad ? "My iPad" : "My iPhone"
+        defaults?.set(deviceName, forKey: QuackSharedContainer.memberDeviceNameDefaultsKey)
+        var homes = DemoFlockData.homes
+        if let palette, let index = homes.firstIndex(where: { $0.id == QuackHome.defaultHomeId }) {
+            homes[index].defaults.palette = palette
+        }
         let store = UnitStore(
-            defaults: defaults,
+            defaults: defaults ?? .standard,
             tokenStore: tokenStore,
             preloadUnits: DemoFlockData.savedUnits,
-            preloadHomes: DemoFlockData.homes
+            preloadHomes: homes
         )
         let api = DemoQuackAPIClient(paletteOverride: palette)
         let coordinator = FlockCoordinator(unitStore: store, apiClient: api, isDemoMode: true)
@@ -614,6 +621,10 @@ final class FlockCoordinator {
             current.settings.settings.screensaverEnabled = v
             current.screensaver.enabled = v
         }
+        if case .string(let v) = args["screensaver_album_mix"] {
+            current.settings.settings.screensaverAlbumMix = v
+            current.screensaver.albumMix = v
+        }
         if case .string(let v) = args["screensaver_style"] {
             current.settings.settings.screensaverStyle = v
             current.screensaver.style = v
@@ -749,15 +760,18 @@ final class FlockCoordinator {
         }
     }
 
-    func patchSettings(unit: SavedUnit, args: [String: JSONValue]) async {
-        guard let ctx = connectionContext(for: unit) else { return }
+    @discardableResult
+    func patchSettings(unit: SavedUnit, args: [String: JSONValue]) async -> Bool {
+        guard let ctx = connectionContext(for: unit) else { return false }
         let rollback = applyOptimisticPatch(unitId: unit.id, args: args)
         do {
             _ = try await apiClient.invokeTool(baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "settings.patch", args: args)
             await refreshUnit(unit, includeSecondary: false, silent: true)
+            return true
         } catch {
             if let rollback { statesByUnitId[unit.id] = rollback }
             handleError(error, for: unit.id)
+            return false
         }
     }
 
@@ -1004,15 +1018,13 @@ final class FlockCoordinator {
         }
     }
 
-    func toggleFlockSharedAlbum(unit: SavedUnit, slug: String) async {
-        guard let ctx = connectionContext(for: unit),
-              let state = statesByUnitId[unit.id] else { return }
-        var shared = state.family.sharedPhotoAlbums
-        if let idx = shared.firstIndex(of: slug) {
-            shared.remove(at: idx)
-        } else {
-            shared.append(slug)
-        }
+    func setAlbumSharing(unit: SavedUnit, slug: String, enabled: Bool) async {
+        guard let state = statesByUnitId[unit.id], state.isOwner,
+              state.screensaver.albums.contains(where: { $0.companionSlug == slug }),
+              state.family.sharedPhotoAlbums.contains(slug) != enabled,
+              let ctx = connectionContext(for: unit) else { return }
+        var shared = state.family.sharedPhotoAlbums.filter { $0 != slug }
+        if enabled { shared.append(slug) }
         do {
             _ = try await apiClient.setSharedPhotoAlbums(baseURL: ctx.baseURL, bearerToken: ctx.token, albumSlugs: shared)
             statusNotice = "Shared albums updated."
@@ -1089,7 +1101,9 @@ final class FlockCoordinator {
         if changed && !Task.isCancelled { await refreshUnit(unit, includeSecondary: false, silent: true) }
     }
 
-    func linkAndSyncAppleAlbum(unit: SavedUnit, albumInfo: PhotoAlbumInfo) async {
+    func linkAndSyncAppleAlbum(
+        unit: SavedUnit, albumInfo: PhotoAlbumInfo, shareWithHome: Bool = false
+    ) async {
         photoRepairs[unit.id]?.cancel()
         let slug = LinkedAlbum.makeSlug(label: albumInfo.title, identifier: albumInfo.id)
         let hadAlbumBefore = statesByUnitId[unit.id]?.screensaver.albums.contains {
@@ -1198,6 +1212,13 @@ final class FlockCoordinator {
             }
             await refreshUnit(unit, includeSecondary: true, silent: true)
             activeSyncByUnitId[unit.id] = nil
+            if manualSucceeded, shareWithHome, !Task.isCancelled,
+               unitStore.token(for: unit.id) == ctx.token,
+               let current = unitStore.savedUnits.first(where: { $0.id == unit.id }),
+               current.homeId == unit.homeId,
+               current.linkedAlbums.contains(where: { $0.id == albumInfo.id && $0.slug == slug }) {
+                await setAlbumSharing(unit: current, slug: slug, enabled: true)
+            }
         } catch {
             activeSyncByUnitId[unit.id] = nil
             if !hadAlbumBefore {
@@ -1856,6 +1877,15 @@ final class FlockCoordinator {
         return synced
     }
 
+    /// Describe the same destinations the save actions will attempt, even
+    /// when a sibling is temporarily unreachable and will need to be retried.
+    func aiDisplayNames(for unit: SavedUnit, followingVoiceOnly: Bool = false) -> [String] {
+        let siblings = ownerSiblings(for: unit).filter { sibling in
+            !followingVoiceOnly || statesByUnitId[sibling.id]?.settings.settings.isFollowingHomeVoice != false
+        }
+        return ([unit] + siblings).map(\.friendlyName)
+    }
+
     private func ownerSiblings(for unit: SavedUnit) -> [SavedUnit] {
         unitStore.units(in: unit.homeId).filter { sibling in
             guard sibling.id != unit.id else { return false }
@@ -1968,7 +1998,7 @@ final class FlockCoordinator {
         }
     }
 
-    private static func normalizedAIServerRoot(_ raw: String) -> String {
+    static func normalizedAIServerRoot(_ raw: String) -> String {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         while trimmed.hasSuffix("/") {
             trimmed.removeLast()
@@ -2626,8 +2656,13 @@ final class FlockCoordinator {
     func revokeDevice(unit: SavedUnit, deviceId: String) async {
         guard let ctx = connectionContext(for: unit) else { return }
         do {
+            let leaving = statesByUnitId[unit.id]?.currentDevice.id == deviceId
             try await apiClient.revokeDevice(baseURL: ctx.baseURL, bearerToken: ctx.token, deviceId: deviceId)
-            await refreshUnit(unit, includeSecondary: false)
+            if leaving {
+                forgetUnit(id: unit.id)
+            } else {
+                await refreshUnit(unit, includeSecondary: false)
+            }
         } catch {
             handleError(error, for: unit.id)
         }
@@ -2716,6 +2751,13 @@ final class FlockCoordinator {
                 return lhsScore < rhsScore
             }
             return lhs.id > rhs.id
+        }
+    }
+
+    /// Diagnostic events belong to one home and require current owner access.
+    func logDisplays(in homeId: String) -> [SavedUnit] {
+        unitStore.units(in: homeId).filter { unit in
+            !authExpiredUnitIds.contains(unit.id) && state(for: unit.id)?.isOwner == true
         }
     }
 
@@ -2898,43 +2940,26 @@ final class FlockCoordinator {
         }
 
         var updatedCount = 0
-        var customCount = 0
+        var skipped = [String]()
         for unit in units {
-            guard connectionContext(for: unit) != nil else { continue }
-            let settings = statesByUnitId[unit.id]?.settings.settings
-            var args: [String: JSONValue] = [:]
-            if settings?.isFollowingHome(.palette) ?? true {
-                args["palette"] = .string(defaults.palette.rawValue)
+            guard let settings = statesByUnitId[unit.id]?.settings.settings else {
+                skipped.append(unit.friendlyName)
+                continue
             }
-            if settings?.isFollowingHome(.clockFace) ?? true {
-                args["clock_face"] = .string(defaults.clockFace.rawValue)
-            }
-            if settings?.isFollowingHome(.screensaver) ?? true {
-                args["screensaver_enabled"] = .bool(defaults.screensaverEnabled)
-                args["screensaver_style"] = .string(defaults.screensaverStyle)
-                args["screensaver_idle_seconds"] = .int(defaults.screensaverIdleSeconds)
-                args["screensaver_slide_seconds"] = .int(defaults.screensaverSlideSeconds)
-                args["screensaver_show_clock"] = .bool(defaults.screensaverShowClock)
-                args["screensaver_show_caption"] = .bool(defaults.screensaverShowCaption)
-                args["screensaver_on_this_day"] = .bool(defaults.screensaverOnThisDay)
-            }
-            if args.isEmpty {
-                customCount += 1
-            } else {
-                await patchSettings(unit: unit, args: args)
+            let args = defaults.patch(for: settings)
+            guard !args.isEmpty else { continue }
+            if await patchSettings(unit: unit, args: args) {
                 updatedCount += 1
-                if let settings,
-                   !(settings.isFollowingHomeLook && settings.isFollowingHomeScreensaver) {
-                    customCount += 1
-                }
+            } else {
+                skipped.append(unit.friendlyName)
             }
         }
 
-        if customCount > 0 {
-            statusNotice = "Updated \(homeName) defaults on \(updatedCount) display\(updatedCount == 1 ? "" : "s") (preserved custom overrides)."
-        } else {
-            statusNotice = "Updated \(homeName) defaults across \(updatedCount) display\(updatedCount == 1 ? "" : "s")."
+        var notice = "Saved defaults for \(homeName). Updated \(updatedCount) display\(updatedCount == 1 ? "" : "s")."
+        if !skipped.isEmpty {
+            notice += " Still waiting for \(skipped.formatted(.list(type: .and)))."
         }
+        statusNotice = notice
     }
 
     /// Toggles room-level override keys on a single display. When returning a key to

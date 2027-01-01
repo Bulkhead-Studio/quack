@@ -37,8 +37,8 @@ targets:
       - path: Sources
       - path: Resources/Assets.xcassets
       - path: Resources/Fonts
-        excludes:
-          - "*.txt"
+      - path: LICENSE-MIT
+        buildPhase: resources
       - path: Resources/PrivacyInfo.xcprivacy
     dependencies:
       - package: QuackKit
@@ -64,6 +64,7 @@ targets:
     scheme:
       testTargets:
         - QuackCompanionTests
+        - QuackCompanionUITests
       environmentVariables:
         OS_ACTIVITY_MODE: disable
 
@@ -137,3 +138,17 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(QUACK_BUNDLE_ID_PREFIX).companion.tests
         GENERATE_INFOPLIST_FILE: YES
+
+  QuackCompanionUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: QuackCompanion
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(QUACK_BUNDLE_ID_PREFIX).companion.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: QuackCompanion

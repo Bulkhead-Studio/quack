@@ -221,31 +221,16 @@ struct DisplayWorkspaceView: View {
     }
 
     var body: some View {
-        ZStack {
-            palette.screenBg.color
-                .ignoresSafeArea()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if coordinator.authExpiredUnitIds.contains(unit.id) {
-                        sessionExpiredBanner
-                    }
-
-                    QuackCoordinatorNotices(coordinator: coordinator)
-
-                    // Single unified daily controls panel (Focus + Brightness + Volume/Mute)
-                    DisplayQuickControls(coordinator: coordinator, unit: currentUnit)
-
-                    // Progressive-disclosure destinations (zero features removed)
-                    destinationsCard
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 24)
+        QuackRoomPage(coordinator: coordinator) {
+            if coordinator.authExpiredUnitIds.contains(unit.id) {
+                sessionExpiredBanner
             }
-            .refreshable {
-                await coordinator.refreshUnit(currentUnit, includeSecondary: true)
-            }
+            DisplayQuickControls(coordinator: coordinator, unit: currentUnit)
+        } secondary: {
+            destinationsCard
+        }
+        .refreshable {
+            await coordinator.refreshUnit(currentUnit, includeSecondary: true)
         }
         .navigationTitle(currentUnit.friendlyName)
         .navigationBarTitleDisplayMode(.inline)
@@ -284,6 +269,7 @@ struct DisplayWorkspaceView: View {
         }
         .sheet(isPresented: $showWeatherSheet) {
             WeatherCitySheet(
+                roomName: currentUnit.friendlyName,
                 currentCity: settings.weatherLocationName ?? "",
                 onSave: { city in
                     showWeatherSheet = false
@@ -423,18 +409,20 @@ struct DisplayWorkspaceView: View {
                 }
                 .buttonStyle(.plain)
 
-                rowDivider
+                if isOwner {
+                    rowDivider
 
-                Button {
-                    activeDestination = .logs
-                } label: {
-                    QuackDestinationRow(
-                        title: "Activity Log",
-                        systemImage: "doc.text.magnifyingglass",
-                        iconTint: QuackTokens.Semantic.cool.color
-                    )
+                    Button {
+                        activeDestination = .logs
+                    } label: {
+                        QuackDestinationRow(
+                            title: "Activity Log",
+                            systemImage: "doc.text.magnifyingglass",
+                            iconTint: QuackTokens.Semantic.cool.color
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         }
     }
@@ -450,7 +438,7 @@ struct DisplayWorkspaceView: View {
     private var statusPill: some View {
         let (label, dotColor): (String, Color) = {
             if isLoading {
-                return ("Syncing", palette.butter.color)
+                return ("Syncing", palette.warmAccent.color)
             } else if !isOnline {
                 return ("Offline", palette.idleInk.color)
             } else {
@@ -462,7 +450,7 @@ struct DisplayWorkspaceView: View {
             if isLoading {
                 ProgressView()
                     .controlSize(.mini)
-                    .tint(palette.butter.color)
+                    .tint(palette.warmAccent.color)
                     .frame(width: 7, height: 7)
             } else {
                 QuackLiveDot(color: dotColor, size: 7)

@@ -1056,14 +1056,13 @@ fn exiting_surfaces_block_actions_preserve_canvas_and_snap_drawers_on_rotation()
     Screen::set_page(w, "cameras");
     assert!(wait_until_settled(w, Duration::from_secs(2)));
     let (cam_tree, _) = w.qa_ui_tree();
-    let ctrl_btn = find_tree_element(&cam_tree, "Camera controls")
-        .expect("Camera controls trigger must be visible");
+    let ctrl_btn = find_tree_element(&cam_tree, "Sources")
+        .expect("Sources must open the camera picker");
     dispatch_tap(
         Screen::window(w),
         ctrl_btn["center"][0].as_f64().unwrap() as f32,
         ctrl_btn["center"][1].as_f64().unwrap() as f32,
     );
-    // The Cameras heading now opens the picker directly. A second tap dismisses it.
     // Rotate midway through the 220ms right-drawer open animation.
     std::thread::sleep(Duration::from_millis(55));
     slint::platform::update_timers_and_animations();
@@ -1075,9 +1074,9 @@ fn exiting_surfaces_block_actions_preserve_canvas_and_snap_drawers_on_rotation()
         .expect("Camera picker Done button must be visible immediately after mid-flight rotation");
     let done_x = done_btn["bounds"][0].as_f64().unwrap();
     let done_w = done_btn["bounds"][2].as_f64().unwrap();
-    // Resting portrait drawer is x=360..800; Done (w=92, right pad=20) sits inside x<=790, never slid offscreen.
+    // The 664px drawer ends at the screen edge. Done has a 28px inset.
     assert!(
-        done_x + done_w <= 795.0 && done_x >= 360.0,
+        (done_x + done_w - 772.0).abs() < 2.0 && done_w >= 120.0,
         "mid-flight Camera picker must snap immediately on rotation (got Done x={done_x}..{})",
         done_x + done_w
     );

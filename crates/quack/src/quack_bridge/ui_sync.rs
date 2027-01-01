@@ -345,7 +345,20 @@ impl QuackApplianceController {
             timer_rows.push(TimerLineView {
                 id: t.id,
                 name: t.label,
-                detail: fmt_mmss(t.duration_secs),
+                detail: if paused {
+                    match ui_lang_norm.as_str() {
+                        "he" => "מושהה",
+                        "ru" => "Приостановлено",
+                        _ => "Paused",
+                    }.to_string()
+                } else {
+                    let end = crate::ui::screen::local_hm(t.fires_at.timestamp()).0;
+                    match ui_lang_norm.as_str() {
+                        "he" => format!("מסתיים בשעה {end}"),
+                        "ru" => format!("До {end}"),
+                        _ => format!("Ends at {end}"),
+                    }
+                },
                 left,
                 remaining: fraction,
                 paused,

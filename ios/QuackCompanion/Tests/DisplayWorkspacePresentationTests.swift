@@ -103,6 +103,20 @@ final class DisplayWorkspacePresentationTests: XCTestCase {
 }
 
 extension DisplayWorkspacePresentationTests {
+    func testDemoPaletteCoversHomeAndTalkBeforeSelectingARoom() {
+        for palette in QuackPaletteID.allCases {
+            let coordinator = FlockCoordinator.makeDemo(palette: palette)
+            XCTAssertEqual(coordinator.activeHome.defaults.palette, palette)
+        }
+    }
+
+    func testActivityLogsStayInTheSelectedHome() throws {
+        let coordinator = FlockCoordinator.makeDemo()
+        let room = try XCTUnwrap(coordinator.unitStore.savedUnits.first)
+        XCTAssertTrue(coordinator.logDisplays(in: room.homeId).contains { $0.id == room.id })
+        XCTAssertTrue(coordinator.logDisplays(in: "missing-home").isEmpty)
+    }
+
     func testControlsIgnoreOldFramesAndDragging() throws {
         let coordinator = FlockCoordinator.makeDemo()
         let id = DemoFlockData.kitchenUnitId

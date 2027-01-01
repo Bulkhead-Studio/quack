@@ -16,6 +16,7 @@ struct ScreensaverAlbumsTab: View {
     var embedded: Bool = false
     var showFrameSettings: Bool = true
 
+    @State private var coverIDs: [String: String] = [:]
     @State private var pendingRepair: AlbumSummary?
     @State private var photoNotice: String?
     @State private var repairTask: Task<Void, Never>?
@@ -33,6 +34,19 @@ struct ScreensaverAlbumsTab: View {
 
     private var phoneLinks: [LinkedAlbum] {
         coordinator.unitStore.savedUnits.first(where: { $0.id == unit.id })?.linkedAlbums ?? []
+    }
+
+    private var home: QuackHome { coordinator.unitStore.home(for: unit) }
+
+    private var previewAlbums: [AlbumSummary] {
+        displayedAlbums.filter { album in
+            album.photoCount > 0 && (saver.selectedAlbums.isEmpty ? album.enabled : saver.selectedAlbums.contains(album.id))
+        }
+    }
+
+    private func cover(for album: AlbumSummary) -> String? {
+        guard let link = phoneLinks.first(where: { $0.companionAlbumId == album.id }) else { return nil }
+        return coverIDs[link.id]
     }
 
     private var unlinkedAlbums: [AlbumSummary] {
@@ -79,16 +93,19 @@ struct ScreensaverAlbumsTab: View {
                         .padding(.horizontal, 18)
                         .padding(.top, 14)
                         .padding(.bottom, 20)
+                        .quackReadingColumn()
                 }
                 .refreshable {
                     await coordinator.refreshUnit(unit, includeSecondary: true)
                 }
             }
         }
-        .task {
-            if !coordinator.isDemoMode {
-                await PhotoKitSyncBridge.shared.prewarmAlbumsIfAuthorized()
-            }
+        .task(id: scenePhase == .active ? phoneLinks.map(\.id) : []) {
+            coverIDs = [:]
+            guard !coordinator.isDemoMode, scenePhase == .active else { return }
+            let covers = await PhotoKitSyncBridge.shared.authorizedCovers(for: Set(phoneLinks.map(\.id)))
+            guard !Task.isCancelled else { return }
+            coverIDs = covers
         }
         .task(id: unlinkedAlbums.map(\.id)) {
             await coordinator.frameUnlinkedAlbums(unit: unit, albums: unlinkedAlbums)
@@ -113,9 +130,17 @@ struct ScreensaverAlbumsTab: View {
         .sheet(isPresented: $showAppleAlbumPicker) {
             ApplePhotosAlbumPickerSheet(
                 isDemoMode: coordinator.isDemoMode,
-                onSelect: { album in
+                destination: unit.friendlyName,
+                homeName: home.name,
+                canShare: state?.isOwner == true && !coordinator.isDemoMode,
+                sharedSlugs: sharedFlockSlugs,
+                onSelect: { album, shareWithHome in
                     showAppleAlbumPicker = false
-                    Task { await coordinator.linkAndSyncAppleAlbum(unit: unit, albumInfo: album) }
+                    Task {
+                        await coordinator.linkAndSyncAppleAlbum(
+                            unit: unit, albumInfo: album, shareWithHome: shareWithHome
+                        )
+                    }
                 },
                 onCancel: { showAppleAlbumPicker = false }
             )
@@ -131,6 +156,7 @@ struct ScreensaverAlbumsTab: View {
         }
         .sheet(isPresented: $showSharedLinkSheet) {
             AddSharedAlbumLinkSheet(
+                destination: unit.friendlyName,
                 onSubmit: { label, link in
                     try await coordinator.addSharedAlbum(unit: unit, label: label, urlOrToken: link)
                     showSharedLinkSheet = false
@@ -143,9 +169,73 @@ struct ScreensaverAlbumsTab: View {
 
     private var contentStack: some View {
         VStack(alignment: .leading, spacing: 14) {
-            albumsCard
+            if saver.photoCount > 0 || showFrameSettings {
+                framePreview
+            }
             if showFrameSettings {
                 frameSettingsCard
+            }
+            albumsCard
+        }
+    }
+
+    private var framePreview: some View {
+        let layout = ScreensaverStyle(rawValue: saver.style) ?? .memories
+        let albums = Array(previewAlbums.prefix(2))
+        let split = layout == .diptych || (layout == .memories && albums.count > 1)
+        return VStack(spacing: 10) {
+            HStack(spacing: 3) {
+                ForEach(0..<(split ? 2 : 1), id: \.self) { index in
+                    let album = albums.indices.contains(index) ? albums[index] : nil
+                    AlbumCover(assetId: album.flatMap { cover(for: $0) }, demoID: coordinator.isDemoMode ? album?.id : nil)
+                        .overlay(alignment: .bottomLeading) {
+                            if let album {
+                                Text(album.label)
+                                    .font(QuackFont.headline())
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(LinearGradient(colors: [.clear, .black.opacity(0.86)],
+                                                               startPoint: .top, endPoint: .bottom))
+                            }
+                        }
+                }
+            }
+            .frame(height: 172)
+            .clipShape(RoundedRectangle(cornerRadius: QuackTokens.Radii.plate, style: .continuous))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(layout.displayName) layout for \(unit.friendlyName)")
+            .privacySensitive()
+            HStack {
+                Text("Frame preview · \(unit.friendlyName)")
+                    .font(QuackFont.subheadline())
+                Spacer()
+                Text(layout.displayName)
+                    .font(QuackFont.caption())
+                    .foregroundStyle(palette.idleInk.color)
+            }
+            HStack(spacing: 7) {
+                if saver.photoCount > 0 || saver.active {
+                    QuackActionButton(
+                        title: saver.active ? "Stop on \(unit.friendlyName)" : "Show on \(unit.friendlyName)",
+                        tone: saver.active ? .panel : .butter, fullWidth: true
+                    ) {
+                        let command = saver.active ? "screensaver.stop" : "screensaver.start"
+                        Task { await coordinator.runScreensaverCommand(unit: unit, tool: command) }
+                    }
+                }
+                if !showFrameSettings {
+                    NavigationLink {
+                        DisplayLookAndPhotosTab(coordinator: coordinator, unit: unit, frameOnly: true)
+                    } label: {
+                        Text("Frame settings")
+                            .font(QuackFont.keyLabel())
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(palette.raisedBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }
@@ -167,66 +257,14 @@ struct ScreensaverAlbumsTab: View {
                     }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Idle Screensaver")
+                        Text("Show photos when idle")
                             .font(QuackFont.headline())
-                        Text("Replaces clock after idle · local Wi-Fi")
+                        Text("Photo frame on \(unit.friendlyName)")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
                     }
                 }
-                .tint(palette.butter.color)
-
-                if saver.photoCount > 0 {
-                    HStack(spacing: 10) {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(saver.active ? QuackTokens.Semantic.ok.color : palette.idleInk.color.opacity(0.45))
-                                .frame(width: 7, height: 7)
-                            Text(saver.active ? "Showing on display" : "Ready on display")
-                                .font(QuackFont.caption())
-                                .foregroundStyle(saver.active ? palette.inkWhite.color : palette.idleInk.color)
-                        }
-                        Spacer()
-                        if saver.active {
-                            QuackActionButton(title: "Stop", tone: .panel, compact: true) {
-                                Task { await coordinator.runScreensaverCommand(unit: unit, tool: "screensaver.stop") }
-                            }
-                        } else {
-                            QuackActionButton(title: "Preview", systemImage: "play.fill", tone: .butter, compact: true) {
-                                Task { await coordinator.runScreensaverCommand(unit: unit, tool: "screensaver.start") }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(
-                        RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                            .fill(palette.raisedBg.color)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                                    .strokeBorder(palette.ruleTop.color, lineWidth: 1)
-                            )
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 7) {
-                    QuackSectionEyebrow(title: "Start After Idle")
-                    QuackSegmentedTrack(
-                        items: [
-                            QuackSegmentItem(id: 60, label: "1m"),
-                            QuackSegmentItem(id: 120, label: "2m"),
-                            QuackSegmentItem(id: 300, label: "5m"),
-                            QuackSegmentItem(id: 0, label: "Manual")
-                        ],
-                        selection: nearestIdleOption(idleSeconds),
-                        tone: .butter,
-                        keyHeight: 34
-                    ) { secs in
-                        Task {
-                            await coordinator.patchSettings(unit: unit, args: ["screensaver_idle_seconds": .int(secs)])
-                        }
-                    }
-                }
+                .tint(palette.warmAccent.color)
 
                 VStack(alignment: .leading, spacing: 7) {
                     HStack {
@@ -249,7 +287,7 @@ struct ScreensaverAlbumsTab: View {
                 }
 
                 VStack(alignment: .leading, spacing: 7) {
-                    QuackSectionEyebrow(title: "Slide Pace")
+                    QuackSectionEyebrow(title: "Time per slide")
                     QuackSegmentedTrack(
                         items: [
                             QuackSegmentItem(id: 10, label: "10s"),
@@ -267,24 +305,57 @@ struct ScreensaverAlbumsTab: View {
                     }
                 }
 
+                VStack(alignment: .leading, spacing: 7) {
+                    QuackSectionEyebrow(title: "Start after")
+                    QuackSegmentedTrack(
+                        items: [
+                            QuackSegmentItem(id: 30, label: "30s"),
+                            QuackSegmentItem(id: 60, label: "1m"),
+                            QuackSegmentItem(id: 120, label: "2m"),
+                            QuackSegmentItem(id: 300, label: "5m"),
+                            QuackSegmentItem(id: 0, label: "Manual")
+                        ],
+                        selection: nearestIdleOption(idleSeconds),
+                        tone: .butter,
+                        keyHeight: 34
+                    ) { secs in
+                        Task {
+                            await coordinator.patchSettings(unit: unit, args: ["screensaver_idle_seconds": .int(secs)])
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 7) {
+                    QuackSectionEyebrow(title: "Album order")
+                    QuackSegmentedTrack(
+                        items: [QuackSegmentItem(id: "alternate", label: "Alternate"),
+                                QuackSegmentItem(id: "shuffle", label: "Shuffle")],
+                        selection: saver.albumMix, tone: .butter
+                    ) { order in
+                        Task {
+                            await coordinator.patchSettings(unit: unit, args: ["screensaver_album_mix": .string(order)])
+                        }
+                    }
+                }
+
                 Divider().overlay(palette.ruleTop.color)
 
                 VStack(spacing: 10) {
-                    Toggle("Clock overlay", isOn: Binding(
+                    Toggle("Show clock", isOn: Binding(
                         get: { saver.showClock },
                         set: { val in Task { await coordinator.patchSettings(unit: unit, args: ["screensaver_show_clock": .bool(val)]) } }
                     ))
-                    Toggle("Caption & place", isOn: Binding(
+                    Toggle("Show captions", isOn: Binding(
                         get: { saver.showCaption },
                         set: { val in Task { await coordinator.patchSettings(unit: unit, args: ["screensaver_show_caption": .bool(val)]) } }
                     ))
-                    Toggle("On This Day", isOn: Binding(
+                    Toggle("On this day", isOn: Binding(
                         get: { saver.onThisDayPriority },
                         set: { val in Task { await coordinator.patchSettings(unit: unit, args: ["screensaver_on_this_day": .bool(val)]) } }
                     ))
                 }
                 .font(QuackFont.body())
-                .tint(palette.butter.color)
+                .tint(palette.warmAccent.color)
 
                 if saver.hiddenCount > 0 {
                     Divider().overlay(palette.ruleTop.color)
@@ -407,11 +478,19 @@ struct ScreensaverAlbumsTab: View {
                 } label: {
                     Image(systemName: isSelected ? "checkmark.square.fill" : "square")
                         .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(isSelected ? palette.butter.color : palette.idleInk.color)
+                        .foregroundStyle(isSelected ? palette.warmAccent.color : palette.idleInk.color)
                 }
                 .buttonStyle(.plain)
                 .disabled(syncProgress != nil)
-                .accessibilityLabel("Toggle \(album.label) in Photo Frame")
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityLabel("Include \(album.label) in photo frame")
+                .accessibilityValue(isSelected ? "On" : "Off")
+
+                AlbumCover(assetId: cover(for: album), demoID: coordinator.isDemoMode ? album.id : nil)
+                    .frame(width: 54, height: 54)
+                    .clipShape(RoundedRectangle(cornerRadius: QuackTokens.Radii.control))
+                    .privacySensitive()
+                    .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(album.label)
@@ -436,7 +515,7 @@ struct ScreensaverAlbumsTab: View {
                         if let syncProgress {
                             Text(syncProgress.total > 0 ? "Syncing…" : "Preparing…")
                                 .font(QuackFont.caption())
-                                .foregroundStyle(palette.butter.color)
+                                .foregroundStyle(palette.warmAccent.color)
                         } else {
                             Text("\(album.photoCount)")
                                 .font(QuackFont.tabular(11.5, bold: false))
@@ -451,15 +530,15 @@ struct ScreensaverAlbumsTab: View {
                     if syncProgress.total > 0 {
                         Text("\(syncProgress.current)/\(syncProgress.total)")
                             .font(QuackFont.tabular(12, bold: true))
-                            .foregroundStyle(palette.butter.color)
+                            .foregroundStyle(palette.warmAccent.color)
                     } else {
                         ProgressView()
                             .controlSize(.mini)
-                            .tint(palette.butter.color)
+                            .tint(palette.warmAccent.color)
                     }
                 } else if let slug, state?.isOwner == true {
                     Button {
-                        Task { await coordinator.toggleFlockSharedAlbum(unit: unit, slug: slug) }
+                        Task { await coordinator.setAlbumSharing(unit: unit, slug: slug, enabled: !isFlockShared) }
                     } label: {
                         QuackStampBadge(
                             text: isFlockShared ? "Shared" : "Local",
@@ -467,7 +546,8 @@ struct ScreensaverAlbumsTab: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Toggle home sharing for \(album.label)")
+                    .accessibilityLabel("Share \(album.label) with \(home.name)")
+                    .accessibilityValue(isFlockShared ? "On" : "Off")
                 }
             }
 
@@ -488,7 +568,7 @@ struct ScreensaverAlbumsTab: View {
 
             if let syncProgress {
                 ProgressView(value: syncProgress.fractionCompleted)
-                    .tint(palette.butter.color)
+                    .tint(palette.warmAccent.color)
                     .padding(.leading, 32)
             }
         }
@@ -519,7 +599,7 @@ struct ScreensaverAlbumsTab: View {
 
     private func nearestIdleOption(_ value: Int) -> Int {
         if value <= 0 { return 0 }
-        let options = [60, 120, 300]
+        let options = [30, 60, 120, 300]
         return options.min(by: { abs($0 - value) < abs($1 - value) }) ?? 120
     }
 
@@ -532,14 +612,54 @@ struct ScreensaverAlbumsTab: View {
     }
 }
 
+/// Show only covers from an existing local Photos link. A display-owned
+/// album without local access gets a neutral symbol instead of a made-up cover.
+private struct AlbumCover: View {
+    @Environment(\.quackPalette) private var palette
+    let assetId: String?
+    let demoID: String?
+    @State private var image: UIImage?
+
+    var body: some View {
+        palette.raisedBg.color
+            .overlay {
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 22))
+                        .foregroundStyle(palette.idleInk.color)
+                }
+            }
+            .clipped()
+            .task(id: demoID ?? assetId) {
+                image = nil
+                if let demoID {
+                    image = AlbumGridTile.makeNonSquareDemoCover(for: demoID)
+                } else if let assetId {
+                    let thumb = await PhotoKitSyncBridge.loadCoverThumbnail(
+                        assetId: assetId, pixelSize: 540, allowNetwork: false
+                    )
+                    guard !Task.isCancelled else { return }
+                    image = thumb
+                }
+            }
+    }
+}
+
 // MARK: - Native Apple-Photos-Style Album Grid Picker
 
 private struct ApplePhotosAlbumPickerSheet: View {
     @Environment(\.quackPalette) private var palette
     let isDemoMode: Bool
-    let onSelect: (PhotoAlbumInfo) -> Void
+    let destination: String
+    let homeName: String
+    let canShare: Bool
+    let sharedSlugs: Set<String>
+    let onSelect: (PhotoAlbumInfo, Bool) -> Void
     let onCancel: () -> Void
 
+    @State private var selection: PhotoAlbumInfo?
     @State private var albums: [PhotoAlbumInfo] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -567,7 +687,7 @@ private struct ApplePhotosAlbumPickerSheet: View {
                 palette.screenBg.color.ignoresSafeArea()
                 if isLoading {
                     VStack(spacing: 12) {
-                        ProgressView().tint(palette.butter.color)
+                        ProgressView().tint(palette.warmAccent.color)
                         Text("Loading albums…")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
@@ -593,7 +713,7 @@ private struct ApplePhotosAlbumPickerSheet: View {
                                 Image(systemName: "wifi")
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(palette.panelAccent.color)
-                                Text("Downscaled & copied locally to your Quack over Wi-Fi · no cloud, GPS stripped.")
+                                Text("Choose an album to review before syncing to \(destination).")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
                             }
@@ -618,7 +738,7 @@ private struct ApplePhotosAlbumPickerSheet: View {
                                         LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
                                             ForEach(filteredAlbums.filter { $0.category == category }) { album in
                                                 AlbumGridTile(album: album, isDemoMode: isDemoMode) {
-                                                    onSelect(album)
+                                                    selection = album
                                                 }
                                             }
                                         }
@@ -629,6 +749,14 @@ private struct ApplePhotosAlbumPickerSheet: View {
                         .padding(18)
                     }
                 }
+            }
+            .navigationDestination(item: $selection) { album in
+                AppleAlbumReview(
+                    album: album, destination: destination, homeName: homeName,
+                    canShare: canShare, isDemoMode: isDemoMode,
+                    alreadyShared: sharedSlugs.contains(LinkedAlbum.makeSlug(label: album.title, identifier: album.id)),
+                    onSelect: onSelect
+                )
             }
             .navigationTitle("Choose Album")
             .navigationBarTitleDisplayMode(.inline)
@@ -658,6 +786,56 @@ private struct ApplePhotosAlbumPickerSheet: View {
         }
         .presentationDetents([.large])
         .presentationCornerRadius(QuackTokens.Radii.screen)
+    }
+}
+
+private struct AppleAlbumReview: View {
+    @Environment(\.quackPalette) private var palette
+    let album: PhotoAlbumInfo
+    let destination: String
+    let homeName: String
+    let canShare: Bool
+    let isDemoMode: Bool
+    let alreadyShared: Bool
+    let onSelect: (PhotoAlbumInfo, Bool) -> Void
+    @State private var shareWithHome = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                AlbumCover(assetId: album.coverAssetId, demoID: isDemoMode ? album.id : nil)
+                    .frame(height: 186)
+                    .clipShape(RoundedRectangle(cornerRadius: QuackTokens.Radii.plate))
+                    .accessibilityHidden(true)
+                    .privacySensitive()
+                Text(album.title).font(QuackFont.title())
+                Text("Photos are resized and copied without GPS metadata. New photos in this album will sync automatically.")
+                    .font(QuackFont.subheadline())
+                    .foregroundStyle(palette.idleInk.color)
+                QuackBentoCard(role: .panel, padding: 14) {
+                    VStack(spacing: 12) {
+                        QuackDestinationRow(title: "Destination", systemImage: "display", value: destination, showChevron: false)
+                        if alreadyShared {
+                            Label("Already shared with \(homeName)", systemImage: "person.2")
+                        } else if canShare {
+                            Toggle("Share with \(homeName)", isOn: $shareWithHome).tint(palette.warmAccent.color)
+                        } else {
+                            Text("Only on \(destination)")
+                        }
+                    }
+                }
+                QuackActionButton(
+                    title: "Sync \(album.assetCount) \(album.assetCount == 1 ? "photo" : "photos") to \(destination)",
+                    tone: .butter, fullWidth: true, isDisabled: album.assetCount == 0
+                ) {
+                    onSelect(album, canShare && !alreadyShared && shareWithHome)
+                }
+            }
+            .padding(18)
+        }
+        .background(palette.screenBg.color.ignoresSafeArea())
+        .navigationTitle("Review album")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -721,7 +899,7 @@ private struct AlbumGridTile: View {
 
     /// Deliberately generates non-square (3:4 portrait and 16:9 landscape) demo covers so Simulator QA
     /// exercises the exact same `scaledToFill` square cropping path as real iPhone Photos.
-    private static func makeNonSquareDemoCover(for id: String) -> UIImage {
+    fileprivate static func makeNonSquareDemoCover(for id: String) -> UIImage {
         let spec: (size: CGSize, top: UIColor, bottom: UIColor) = switch id {
         case "demo-favs":
             (CGSize(width: 240, height: 360), UIColor(red: 0.85, green: 0.62, blue: 0.34, alpha: 1), UIColor(red: 0.24, green: 0.20, blue: 0.16, alpha: 1))
@@ -751,7 +929,9 @@ private struct AlbumGridTile: View {
 
 private struct AddSharedAlbumLinkSheet: View {
     @Environment(\.quackPalette) private var palette
+    let destination: String
     let onSubmit: (String, String) async throws -> Void
+    @State private var reviewing = false
     @State private var saving = false
     @State private var failure: String?
     let onCancel: () -> Void
@@ -763,51 +943,71 @@ private struct AddSharedAlbumLinkSheet: View {
         NavigationStack {
             ZStack {
                 palette.screenBg.color.ignoresSafeArea()
-                VStack(alignment: .leading, spacing: 14) {
-                    QuackBentoCard(role: .panel) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            QuackSectionEyebrow(title: "iCloud or Google Photos Link")
-                            TextField("Paste shared album URL or iCloud token", text: $link)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.URL)
-                                .padding(12)
-                                .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
-                            TextField("Album name (optional)", text: $label)
-                                .padding(12)
-                                .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
-                            Text("Supports iCloud Shared Albums and Google Photos links.")
-                                .font(QuackFont.caption())
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanLink = link.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if reviewing {
+                            Text(cleanLabel.isEmpty ? "Shared album" : cleanLabel)
+                                .font(QuackFont.title())
+                            Text("The display will use the link to import this album. The photo count will be available after sync.")
+                                .font(QuackFont.body())
                                 .foregroundStyle(palette.idleInk.color)
+                        } else {
+                            Text("Add photos from a link").font(QuackFont.title())
+                            Text("Use a shared album from iCloud or Google Photos.")
+                                .font(QuackFont.body())
+                                .foregroundStyle(palette.idleInk.color)
+                            QuackBentoCard(role: .panel) {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    QuackSectionEyebrow(title: "Shared link")
+                                    TextField("Paste link or iCloud token", text: $link)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .privacySensitive()
+                                        .keyboardType(.URL)
+                                        .padding(12)
+                                        .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control))
+                                    TextField("Album name (optional)", text: $label)
+                                        .padding(12)
+                                        .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control))
+                                }
+                            }
+                        }
+                        QuackDestinationRow(title: "Destination", systemImage: "display", value: destination, showChevron: false)
+                        if let failure {
+                            QuackInlineNotice(message: failure, isError: true) { self.failure = nil }
+                        }
+                        if reviewing {
+                            QuackActionButton(
+                                title: saving ? "Syncing…" : "Sync to \(destination)",
+                                tone: .butter, fullWidth: true, isLoading: saving
+                            ) {
+                                saving = true
+                                failure = nil
+                                Task {
+                                    defer { saving = false }
+                                    do { try await onSubmit(cleanLabel, cleanLink) }
+                                    catch { failure = error.localizedDescription }
+                                }
+                            }
+                            Button("Edit link") {
+                                failure = nil
+                                reviewing = false
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                        } else {
+                            QuackActionButton(title: "Review album", tone: .butter, fullWidth: true, isDisabled: cleanLink.isEmpty) {
+                                reviewing = true
+                            }
                         }
                     }
-
-                    QuackActionButton(
-                        title: saving ? "Syncing…" : "Add & Sync Album",
-                        tone: .butter,
-                        fullWidth: true,
-                        isLoading: saving,
-                        isDisabled: saving || link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ) {
-                        saving = true
-                        failure = nil
-                        Task {
-                            defer { saving = false }
-                            do { try await onSubmit(label, link) }
-                            catch { failure = error.localizedDescription }
-                        }
-                    }
-                    if let failure {
-                        QuackInlineNotice(message: failure, isError: true) { self.failure = nil }
-                    }
-
-                    Spacer()
+                    .padding(18)
                 }
-                .padding(18)
             }
             .disabled(saving)
             .interactiveDismissDisabled(saving)
-            .navigationTitle("Add Shared Album")
+            .navigationTitle(reviewing ? "Review album" : "Shared album")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: onCancel).disabled(saving) }

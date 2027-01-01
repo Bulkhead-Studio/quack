@@ -4,14 +4,15 @@
 //! 0 dB headless visual & deterministic layout audit suite for Project Quack Media UI
 //! across Landscape (`1280×800`) and Portrait (`800×1280`).
 //!
-//! Renders and audits all 6 media UI states in both orientations (12 captures + 12 `audit_layout`
+//! Renders and audits all 7 media UI states in both orientations (14 captures + 14 `audit_layout`
 //! passes, zero audio output):
 //! 1. `music-ytm-active` — seekable YouTube Music playback, account badge, sleep timer, transfer rooms
 //! 2. `music-plain-lyrics-eof` — static plain-text lyrics pane + `progress_ms > duration_ms` EOF clamping
 //! 3. `music-airplay-readonly` — AirPlay timeline without interactive seek slider
 //! 4. `youtube-hud-rtl-captions` — playback HUD, chapter/SponsorBlock markers, Hebrew RTL captions
-//! 5. `youtube-listen-only` — Audio-Only "Listen Only" stage with poster + Resume Video control
+//! 5. `youtube-listen-only` — Audio-Only "Listen Only" stage with poster + Resume video control
 //! 6. `youtube-kids-blocked` — calm full-bleed Kids Mode blocked card, zero browse/scrubber chrome
+//! 7. `music-transfer` — room picker with separately selectable destinations
 
 #![cfg(feature = "qa")]
 
@@ -254,33 +255,36 @@ fn audit_media_states_for_orientation(
     let scrub_b = bounds_of(scrubber);
     let scrub_bottom = scrub_b[1] + scrub_b[3];
 
-    let divider = elements(&ytm.tree)
-        .iter()
-        .find(|el| {
-            el["is_divider"] == json!(true)
-                && el["bounds"][1].as_f64().is_some_and(|y| y > 100.0)
-        })
-        .unwrap_or_else(|| {
-            panic!("{orientation}-music-ytm-active: scrubber/transfer-rooms divider missing")
-        });
-    let div_b = bounds_of(divider);
-    assert!(
-        div_b[1] >= scrub_bottom + 4.0,
-        "{orientation}: divider y={} must sit strictly below scrubber bottom={scrub_bottom}",
-        div_b[1]
-    );
+    let tap = |tree: &Value, label: &str| {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let el = find_element(tree, "Button", label)
+            .unwrap_or_else(|| panic!("{orientation}: missing '{label}'"));
+        let [x, y, w, h] = bounds_of(el);
+        assert!(w >= 56.0 && h >= 56.0);
+        let position = slint::LogicalPosition::new((x + w / 2.0) as f32, (y + h / 2.0) as f32);
+        let button = PointerEventButton::Left;
+        screen.window().dispatch_event(WindowEvent::PointerMoved { position });
+        screen.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        screen.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        slint::platform::update_timers_and_animations();
+    };
+    let picker = find_element(&ytm.tree, "Button", "Move music").expect("room picker");
+    assert!(bounds_of(picker)[1] >= scrub_bottom + 4.0, "transfer must clear the timeline");
+    tap(&ytm.tree, "Move music");
+    let transfer = audit_and_capture(screen, out_dir, orientation, "music-transfer", size, "airplay");
+    let mut lower_edge = 0.0;
     for room_label in ["Move music to Living Room", "Move music to Bedroom"] {
-        let btn = find_element(&ytm.tree, "Button", room_label)
+        assert!(find_element(&ytm.tree, "Button", room_label).is_none());
+        let btn = find_element(&transfer.tree, "Button", room_label)
             .unwrap_or_else(|| panic!("{orientation}: transfer-room button '{room_label}' missing"));
         assert_eq!(btn["interactive"], json!(true));
-        let room_b = bounds_of(btn);
-        assert!(
-            room_b[1] >= div_b[1] + div_b[3] + 4.0,
-            "{orientation}: '{room_label}' y={} must sit strictly below divider bottom={}",
-            room_b[1],
-            div_b[1] + div_b[3]
-        );
+        let [_, y, _, height] = bounds_of(btn);
+        assert!(height >= 80.0 && y >= lower_edge + 4.0 && y + height <= f64::from(size.1));
+        lower_edge = y + height;
     }
+    tap(&transfer.tree, "Close");
+    let (closed, _) = screen.qa_ui_tree();
+    assert!(find_element(&closed, "Button", "Move music to Bedroom").is_none());
     assert_eq!(
         count_text_exact(&ytm.tree, "SLEEP"),
         0,
@@ -318,7 +322,7 @@ fn audit_media_states_for_orientation(
     assert_eq!(plain.snapshot["music_lyrics_open"], json!(true));
     assert_eq!(plain.snapshot["music_lyrics_is_plain"], json!(true));
     assert!(
-        find_element(&plain.tree, "Text", "LYRICS (STATIC)").is_some(),
+        find_element(&plain.tree, "Text", "Lyrics · Scroll to read").is_some(),
         "{orientation}: static lyrics badge missing"
     );
     assert!(
@@ -486,12 +490,12 @@ fn audit_media_states_for_orientation(
     assert_eq!(yt_listen.snapshot["youtube_captions_enabled"], json!(false));
     assert_eq!(yt_listen.snapshot["youtube_hud_shown"], json!(true));
     assert!(
-        find_element(&yt_listen.tree, "Text", "LISTEN ONLY").is_some(),
-        "{orientation}: LISTEN ONLY badge missing"
+        find_element(&yt_listen.tree, "Text", "Listen only").is_some(),
+        "{orientation}: Listen only badge missing"
     );
     assert!(
-        find_element(&yt_listen.tree, "Button", "Resume Video").is_some(),
-        "{orientation}: Resume Video button missing"
+        find_element(&yt_listen.tree, "Button", "Resume video").is_some(),
+        "{orientation}: Resume video button missing"
     );
     assert!(
         find_element(&yt_listen.tree, "Button", "Listen only on").is_some(),
@@ -528,14 +532,14 @@ fn audit_media_states_for_orientation(
         json!("Time's up for today. Videos are back tomorrow morning.")
     );
     assert!(
-        find_element(&yt_kids.tree, "Text", "Time's up for today").is_some(),
+        find_element(&yt_kids.tree, "Text", "Time for a break").is_some(),
         "{orientation}: Kids Mode blocked heading missing"
     );
     assert!(
         find_element(
             &yt_kids.tree,
             "Text",
-            "Ask a parent on the Quack phone app to unlock."
+            "A parent can unlock YouTube in the Quack app."
         )
         .is_some(),
         "{orientation}: Kids Mode blocked guidance text missing"
@@ -549,7 +553,7 @@ fn audit_media_states_for_orientation(
         "{orientation}: playback scrubber must be hidden when Kids Mode blocks YouTube"
     );
     assert!(
-        find_element(&yt_kids.tree, "Text", "LISTEN ONLY").is_none(),
+        find_element(&yt_kids.tree, "Text", "Listen only").is_none(),
         "{orientation}: listen-only stage must be hidden when Kids Mode blocks YouTube"
     );
 

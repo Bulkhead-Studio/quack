@@ -547,7 +547,8 @@ impl<S: Screen> Ui<S> {
             "chat" => self.refresh_chat(),
             "timers" => self.refresh_timers(),
             "settings" | "screen" => self.refresh_settings(),
-            "ha" => self.ha_send(crate::ha::setup::SetupCmd::Check, false),
+            "ha" if self.ha_linked.get() => self.ha_send(crate::ha::setup::SetupCmd::Check, false),
+            "ha" => self.render_ha(),
             _ => {}
         }
         // The mirroring card is there only while its page is not.

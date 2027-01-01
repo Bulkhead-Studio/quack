@@ -290,7 +290,7 @@ public enum QuackFocusMode: String, Codable, CaseIterable, Hashable, Sendable, I
     public var displayName: String {
         switch self {
         case .off: "Off"
-        case .doNotDisturb: "DND"
+        case .doNotDisturb: "Do not disturb"
         case .sleep: "Sleep"
         }
     }

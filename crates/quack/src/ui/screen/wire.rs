@@ -487,7 +487,12 @@ impl<S: Screen> Ui<S> {
         let ui = Rc::downgrade(self);
         self.screen.on_ha_check(move || {
             if let Some(ui) = ui.upgrade() {
-                ui.ha_send(crate::ha::setup::SetupCmd::Repair, true);
+                if ui.ha_linked.get() {
+                    ui.ha_send(crate::ha::setup::SetupCmd::Repair, true);
+                } else {
+                    ui.screen.set_page("setup");
+                    ui.on_page("setup");
+                }
             }
         });
         let ui = Rc::downgrade(self);

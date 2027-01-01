@@ -980,209 +980,42 @@ export component Chip inherits Rectangle {
         }
     }
     touch := TouchArea {
-        clicked => {
-            Feedback.tap();
-            root.clicked();
-        }
-    }
-}
-
-// A timer in the timers page: ring, name and when it ends, time left, pause/resume, cancel. 96 px;
-// 24 px between pause and cancel (a cancel has a 5 s "Annulla" chip, no question).
-export component TimerLine inherits Rectangle {
-    in property <string> name;
-    in property <string> detail;
-    in property <string> left;
-    in property <float> remaining;
-    in property <bool> paused: false;
-    in property <bool> first: false;
-    in property <bool> can-pause: true;
-    callback pause-resume();
-    callback cancel();
-    height: 96px;
-    if !root.first: Separator {
-        y: 0;
-        width: parent.width - 72px;
-    }
-    TimerRing {
-        x: 16px;
-        y: 24px;
-        remaining: root.remaining;
-        paused: root.paused;
-    }
-    Text {
-        x: 84px;
-        y: 12px;
-        width: parent.width - 84px - (root.can-pause ? 360px : 272px);
-        text: root.name;
-        font-size: 28px;
-        color: Theme.text;
-        overflow: elide;
-    }
-    Text {
-        x: 84px;
-        y: 52px;
-        width: parent.width - 84px - (root.can-pause ? 360px : 272px);
-        text: root.detail;
-        font-size: 24px;
-        color: Theme.text-2;
-        overflow: elide;
-    }
-    Text {
-        x: parent.width - (root.can-pause ? 184px : 96px) - self.width;
-        width: self.preferred-width;
-        height: parent.height;
-        text: root.left;
-        font-family: "DM Sans Tnum";
-        font-size: 40px;
-        color: root.paused ? Theme.text-2 : Theme.text;
-        vertical-alignment: center;
-    }
-    if root.can-pause: RingButton {
-        x: parent.width - 168px;
-        y: 16px;
-        icon: root.paused ? Icons.play-28 : Icons.pause-28;
-        clicked => {
-            Feedback.tap();
-            root.pause-resume();
-        }
-    }
-    GlyphButton {
-        x: parent.width - 80px;
-        y: 16px;
-        icon: Icons.close-36;
-        clicked => {
-            Feedback.tap();
-            root.cancel();
-        }
-    }
-}
-
-// An alarm: the time large, the days, on/off, delete. 88 px.
-export component AlarmLine inherits Rectangle {
-    in property <string> time;
-    in property <string> days;
-    in property <bool> on;
-    in property <bool> first: false;
-    callback toggled(bool);
-    callback delete();
-    height: 88px;
-    if !root.first: Separator {
-        y: 0;
-        width: parent.width - 72px;
-    }
-    Icon {
-        x: 26px;
-        y: 30px;
-        width: 28px;
-        height: 28px;
-        source: Icons.alarm-28;
-        color: root.on ? Theme.accent : Theme.text-3;
-    }
-    time-text := Text {
-        x: 72px;
-        height: parent.height;
-        text: root.time;
-        font-family: "DM Sans Tnum";
-        font-size: 40px;
-        color: root.on ? Theme.text : Theme.text-2;
-        vertical-alignment: center;
-    }
-    Text {
-        x: 72px + time-text.preferred-width + 24px;
-        width: parent.width - self.x - 200px;
-        height: parent.height;
-        text: root.days;
-        font-size: 24px;
-        color: Theme.text-2;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-    Toggle {
-        x: parent.width - 192px;
-        y: 12px;
-        on: root.on;
-        toggled(v) => {
-            root.toggled(v);
-        }
-    }
-    GlyphButton {
-        x: parent.width - 80px;
-        y: 12px;
-        icon: Icons.close-36;
-        clicked => {
-            Feedback.tap();
-            root.delete();
-        }
+        accessible-role: button; accessible-label: root.label;
+        accessible-checked: root.chosen; accessible-checkable: true;
+        clicked => { Feedback.tap(); root.clicked(); }
+        accessible-action-default => { self.clicked(); }
     }
 }
 
 // --- Conversations ---------------------------------------------------------------------------
 
-// What the user said: a bubble on the right (towards the user's side of the desk), as wide as
-// its text (at most 512 px), as tall as its lines.
-export component ChatUser inherits Rectangle {
+// Keep speaker and text together when a long reply wraps or the UI changes direction.
+export component ChatBubble inherits Rectangle {
     in property <string> text;
-    in property <bool> rtl: self.text.starts-with("\u{2067}");
-    property <length> max-text: min(520px, max(120px, root.width * 0.72));
-    measure := Text {
-        visible: false;
-        text: root.text;
-        font-size: 24px;
+    in property <string> speaker;
+    in property <bool> mine;
+    in property <bool> rtl;
+    private property <bool> right-side: root.mine != root.rtl;
+    private property <length> limit: min(root.width * 0.87, root.mine ? 714px : 864px);
+    height: body.preferred-height + 62px;
+    measure := Text { visible: false; text: root.text; font-size: 26px; }
+    Text {
+        x: 4px; width: parent.width - 8px; y: 0px; height: 28px;
+        text: root.speaker; font-size: 20px; font-weight: 700;
+        color: root.mine ? Theme.idle-ink : Theme.panel-accent;
+        horizontal-alignment: root.right-side ? right : left;
     }
-    property <length> text-width: min(root.max-text, measure.preferred-width + 1px);
-    height: body.preferred-height + 28px;
     Rectangle {
-        x: parent.width - root.text-width - 44px;
-        width: root.text-width + 44px;
-        height: parent.height;
-        background: Theme.surface-2;
-        border-top-left-radius: 22px;
-        border-top-right-radius: 22px;
-        border-bottom-left-radius: 22px;
-        border-bottom-right-radius: 6px;
+        x: root.right-side ? parent.width - self.width : 0px; y: 33px;
+        width: clamp(measure.preferred-width + 48px, 114px, root.limit);
+        height: body.preferred-height + 29px;
+        background: root.mine ? Theme.butter.with-alpha(0.13) : Theme.panel-alt;
+        border-radius: Grid.card-radius;
         body := Text {
-            x: 22px;
-            y: 14px;
-            width: root.text-width;
-            text: root.text;
-            font-size: 24px;
-            color: Theme.text;
-            horizontal-alignment: root.rtl ? right : left;
-            wrap: word-wrap;
-        }
-    }
-}
-
-// What the character answered: calm reading column with subtle card framing and a gold rule.
-export component ChatCharacter inherits Rectangle {
-    in property <string> text;
-    in property <bool> rtl: self.text.starts-with("\u{2067}");
-    property <length> max-text: min(680px, max(120px, root.width - 48px));
-    height: body.preferred-height + 24px;
-    Rectangle {
-        x: root.rtl ? parent.width - self.width : 0px;
-        width: min(parent.width, root.max-text + 40px);
-        height: parent.height;
-        border-radius: 16px;
-        background: Theme.surface.with-alpha(0.72);
-        Rectangle {
-            x: root.rtl ? parent.width - 15px : 12px;
-            y: 12px;
-            width: 3px;
-            height: min(parent.height - 24px, body.preferred-height);
-            border-radius: 1.5px;
-            background: Theme.accent.with-alpha(0.75);
-        }
-        body := Text {
-            x: root.rtl ? 14px : 26px;
-            y: 12px;
-            width: parent.width - 40px;
-            text: root.text;
-            font-size: 24px;
-            color: Theme.text;
-            horizontal-alignment: root.rtl ? right : left;
-            wrap: word-wrap;
+            x: 22px; width: parent.width - 44px; text: root.text;
+            font-size: 26px; color: Theme.ink-white;
+            horizontal-alignment: self.text.starts-with("\u{2067}") ? right : left;
+            vertical-alignment: center; wrap: word-wrap;
         }
     }
 }
@@ -1297,6 +1130,8 @@ export component Dialog inherits Rectangle {
     in property <bool> text-gold: false;
     in property <string> cancel;
     in property <string> confirm;
+    in property <string> confirm-name: root.confirm;
+    in property <bool> destructive;
     in property <image> confirm-icon;
     in property <bool> closable: false;
     // Working: the icon turns (a wait with nothing to touch); `busy-bar`: a light running
@@ -1305,6 +1140,7 @@ export component Dialog inherits Rectangle {
     in property <bool> busy-bar: false;
     in property <float> left: -1;
     in property <bool> scrim: true;
+    in property <bool> swipe-dismiss: false;
     in property <bool> still: Feedback.reduced-motion;
     in property <color> border: Theme.rule-bottom;
     in property <length> box-width: 672px;
@@ -1335,6 +1171,12 @@ export component Dialog inherits Rectangle {
     // Keep touch-blocking active across the full dismissal animation; only close when logically interactive.
     TouchArea {
         enabled: root.open-amt > 0.001;
+        pointer-event(ev) => {
+            if (root.swipe-dismiss && root.interactive && ev.kind == PointerEventKind.up
+                && self.pressed-y - self.mouse-y > max(28px, abs(self.mouse-x - self.pressed-x) * 1.15)) {
+                root.closed();
+            }
+        }
         clicked => {
             if (!root.scrim && root.interactive) {
                 root.closed();
@@ -1466,13 +1308,14 @@ export component Dialog inherits Rectangle {
             }
         }
         if root.confirm != "": confirm-btn := Rectangle {
-            property <color> ink: Theme.butter-ink;
+            property <color> ink: root.destructive ? Theme.danger : Theme.butter-ink;
             x: root.cancel != "" ? 48px + box.btn-w + 16px : 48px;
             y: box.buttons-y;
             width: box.btn-w;
             height: 80px;
             border-radius: Grid.track-radius;
-            background: confirm-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
+            background: root.destructive ? Theme.danger.with-alpha(confirm-touch.pressed ? 0.21 : 0.11)
+                : confirm-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
             border-width: 0px;
             HorizontalLayout {
                 alignment: center;
@@ -1489,6 +1332,8 @@ export component Dialog inherits Rectangle {
                 }
                 Text {
                     text: root.confirm;
+                    max-width: box.btn-w - (root.confirm-icon.width > 0 ? 76px : 24px);
+                    horizontal-alignment: center; wrap: word-wrap; overflow: elide;
                     font-size: 28px;
                     font-weight: 700;
                     color: confirm-btn.ink;
@@ -1499,7 +1344,7 @@ export component Dialog inherits Rectangle {
                 enabled: root.interactive;
                 accessible-role: button;
                 accessible-enabled: root.interactive;
-                accessible-label: root.confirm;
+                accessible-label: root.confirm-name;
                 clicked => {
                     if (root.interactive) {
                         Feedback.tap();
@@ -1546,334 +1391,132 @@ export component Dialog inherits Rectangle {
     }
 }
 
-// Push-down Volume HUD (Zero-Pill anatomy, mounted 165ms enter / 130ms exit, and pointer-drag
-// rescue: pressing/holding cancels any in-flight exit and suspends the 2.4s auto-hide timer).
-export component VolumeHud inherits Rectangle {
+// One level strip for the two physical controls. Holding the rail rescues a
+// disappearing HUD and keeps the auto-hide timer suspended until release.
+export component LevelHud inherits Rectangle {
     in property <int> level;
+    in property <bool> brightness;
     in property <bool> muted;
     in property <bool> shown;
-    in property <bool> preempted: false;
-    in property <bool> stacked: false;
+    in property <bool> preempted;
+    in property <bool> stacked;
     in property <bool> still: Feedback.reduced-motion;
-    callback volume-changed(int);
+    in property <length> offset;
+    in property <string> language: "en";
+    callback level-changed(int);
     callback mute-toggled();
     callback drag-state-changed(bool);
-
     out property <bool> dragging: false;
-    private property <int> drag-level: clamp(root.level, 0, 100);
-    private property <int> clamped-level: root.dragging ? clamp(root.drag-level, 0, 100) : clamp(root.level, 0, 100);
-    private property <bool> is-muted: (root.muted && !root.dragging) || root.clamped-level <= 0;
-    private property <int> stop: root.is-muted ? 0 : clamp(ceil(root.clamped-level / 10.0), 1, 10);
-    private property <float> target: root.is-muted ? 0.0 : root.clamped-level / 100.0;
-    private property <float> fill: root.target;
-    animate fill {
-        duration: (root.still || Theme.is-night || root.dragging || !root.effectively-shown) ? 0ms : 130ms;
-        easing: ease-out;
-    }
-
+    private property <bool> rtl: root.language == "he";
+    private property <int> minimum: root.brightness ? 5 : 0;
+    private property <int> drag-level;
+    private property <int> value: root.dragging ? root.drag-level : clamp(root.level, root.minimum, 100);
+    private property <bool> is-muted: !root.brightness && ((root.muted && !root.dragging) || root.value == 0);
+    private property <color> accent: root.brightness ? Theme.timer-ink : Theme.level-ink;
+    private property <string> name: root.brightness ? root.copy("Brightness", "Яркость", "בהירות")
+        : root.copy("Volume", "Громкость", "עוצמת קול");
+    private property <string> readout: root.is-muted ? root.copy("Muted", "Без звука", "מושתק") : root.value + "%";
+    private property <float> fill: root.is-muted ? 0.0 : root.value / 100.0;
     private property <bool> effectively-shown: root.shown || root.dragging;
     private property <float> reveal: root.effectively-shown ? 1.0 : 0.0;
+    pure function copy(en: string, ru: string, he: string) -> string {
+        return root.rtl ? he : root.language == "ru" ? ru : en;
+    }
+    function update-level(at: length, first: bool) {
+        let fraction = clamp(at / max(1px, track.width), 0.0, 1.0);
+        let pct = clamp(round((root.rtl ? 1.0 - fraction : fraction) * 100), root.minimum, 100);
+        if (first || root.drag-level != pct) {
+            root.drag-level = pct;
+            root.level-changed(pct);
+        }
+    }
+    animate fill {
+        duration: root.still || Theme.is-night || root.dragging || !root.effectively-shown ? 0ms : 130ms;
+        easing: ease-out;
+    }
     animate reveal {
-        duration: (root.still || Theme.is-night || root.preempted) ? 0ms
+        duration: root.still || Theme.is-night || root.preempted ? 0ms
             : root.effectively-shown ? Motion.top-bar-enter-ms : Motion.top-bar-exit-ms;
         easing: root.effectively-shown ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : ease-in;
     }
-
     height: root.stacked ? 64px : 70px;
-    y: -(1.0 - root.reveal) * self.height;
-    visible: root.effectively-shown || self.y > -self.height;
-    out property <length> inset-height: max(0px, self.height + self.y);
+    y: root.offset - (1.0 - root.reveal) * self.height;
+    opacity: root.offset > 0px ? root.reveal : 1.0;
+    visible: root.effectively-shown || root.reveal > 0;
+    out property <length> inset-height: self.height * root.reveal;
+    out property <bool> settled: root.effectively-shown ? self.reveal >= 0.999 : self.reveal <= 0.001;
     background: Theme.panel;
-    clip: true;
-
-    // Eat stray taps on the HUD bar so they never leak through to the stage beneath.
-    TouchArea { }
-
-    // Left mute/unmute squared key (0% <-> last_nonzero_volume).
-    mute-key := Rectangle {
-        x: 24px;
-        y: (parent.height - self.height) / 2;
-        width: root.stacked ? 44px : 48px;
-        height: root.stacked ? 44px : 48px;
-        border-radius: Grid.control-radius;
-        border-width: 1px;
-        border-color: root.is-muted ? Theme.orange : Theme.rule-top;
-        background: mute-touch.pressed
-            ? (root.is-muted ? Theme.orange.darker(0.12) : Theme.panel-alt)
-            : (root.is-muted ? Theme.orange : Theme.raised-bg);
-        transform-scale: mute-touch.pressed ? 0.96 : 1.0;
-        animate transform-scale {
-            duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
-            easing: cubic-bezier(0.2, 0.9, 0.3, 1.0);
-        }
+    border-radius: Grid.tile-radius;
+    border-width: 1px; border-color: Theme.rule-top;
+    TouchArea {}
+    badge := Rectangle {
+        x: root.rtl ? parent.width - self.width - 6px : 6px;
+        y: 3px; height: parent.height - 6px; width: 68px;
+        background: transparent;
+        border-radius: Grid.tile-radius;
         Icon {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: 26px;
-            height: 26px;
-            source: root.is-muted ? Icons.volume-off-28
-                : root.stop >= 7 ? Icons.volume-high-28
-                : root.stop >= 4 ? Icons.volume-medium-28 : Icons.volume-low-28;
-            color: root.is-muted ? Theme.orange-ink : Theme.ink-white;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: 36px; height: 36px;
+            source: root.brightness ? Icons.weather-sunny-32 : root.is-muted ? Icons.volume-off-28
+                : root.value > 60 ? Icons.volume-high-28 : root.value > 30 ? Icons.volume-medium-28 : Icons.volume-low-28;
+            color: root.is-muted ? Theme.ink-white : root.accent;
         }
-        mute-touch := TouchArea {
+        if !root.brightness: TouchArea {
             accessible-role: button;
-            accessible-label: root.is-muted ? "Unmute" : "Mute";
-            accessible-checkable: true;
-            accessible-checked: root.is-muted;
-            clicked => {
-                Feedback.tap();
-                root.mute-toggled();
-            }
+            accessible-label: root.is-muted ? root.copy("Unmute","Включить звук","ביטול השתקה")
+                : root.copy("Mute","Выключить звук","השתקה");
+            accessible-checkable: true; accessible-checked: root.is-muted;
+            clicked => { Feedback.tap(); root.mute-toggled(); }
+            accessible-action-default => { if (!root.brightness) { self.clicked(); } }
         }
     }
-
-    // Center Zero-Pill linear volume track with pointer-drag capture & mid-exit rescue.
-    track-area := Rectangle {
-        x: mute-key.x + mute-key.width + 16px;
-        y: 0px;
-        width: max(48px, readout.x - self.x - 16px);
+    name-label := Text {
+        x: root.rtl ? badge.x - self.width : badge.x + badge.width;
+        width: self.preferred-width; height: parent.height;
+        text: root.name; font-size: 24px; font-weight: 700; color: Theme.ink-white; vertical-alignment: center;
+    }
+    value-label := Text {
+        x: root.rtl ? 22px : parent.width - self.width - 22px;
+        width: root.language == "ru" ? 140px : 98px; height: parent.height;
+        text: root.readout; font-size: 26px; font-weight: 700; color: Theme.ink-white;
+        horizontal-alignment: root.rtl ? left : right; vertical-alignment: center;
+    }
+    track := Rectangle {
+        x: (root.rtl ? value-label.x + value-label.width : name-label.x + name-label.width) + 22px;
+        width: max(80px, (root.rtl ? name-label.x : value-label.x) - self.x - 22px);
         height: parent.height;
-
-        rail := Rectangle {
-            x: 0px;
-            y: (parent.height - self.height) / 2;
-            width: parent.width;
-            height: 6px;
-            border-radius: 0px;
-            background: Theme.rule-bottom;
-
+        Rectangle {
+            y: (parent.height - self.height) / 2; height: 14px;
+            border-radius: 7px; background: Theme.ink-white.with-alpha(0.20);
             Rectangle {
-                x: 0px;
-                y: 0px;
-                width: parent.width * root.fill;
-                height: parent.height;
-                border-radius: 0px;
-                background: Theme.panel-accent;
+                width: parent.width * root.fill; x: root.rtl ? parent.width - self.width : 0px;
+                height: parent.height; border-radius: 7px; background: root.accent;
             }
         }
-
-        // Squared industrial thumb (11x16 design units -> 12x20 native, 3px corner radius).
         Rectangle {
-            width: 12px;
-            height: 20px;
-            x: clamp(parent.width * root.fill - self.width / 2, 0px, max(0px, parent.width - self.width));
-            y: (parent.height - self.height) / 2;
-            border-radius: Grid.thumb-radius;
-            border-width: 1px;
-            border-color: Theme.panel;
+            width: root.dragging ? 42px : 35px; height: self.width;
+            x: parent.width * (root.rtl ? 1.0 - root.fill : root.fill) - self.width / 2;
+            y: (parent.height - self.height) / 2; border-radius: self.width / 2;
+            border-width: 2px; border-color: Theme.panel;
             background: root.is-muted ? Theme.idle-ink : Theme.ink-white;
         }
-
-        slider-touch := TouchArea {
-            accessible-role: slider;
-            accessible-label: "Volume";
-            accessible-value: root.is-muted ? "Muted" : root.clamped-level + "%";
-            accessible-value-minimum: 0;
-            accessible-value-maximum: 100;
+        TouchArea {
+            accessible-role: slider; accessible-label: root.name;
+            accessible-value: root.readout; accessible-value-minimum: root.minimum; accessible-value-maximum: 100;
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     root.dragging = true;
                     root.drag-state-changed(true);
-                    let pct = round(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0) * 100);
-                    root.drag-level = pct;
-                    root.volume-changed(pct);
+                    root.update-level(self.mouse-x, true);
                 } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                     root.dragging = false;
                     root.drag-state-changed(false);
                 }
             }
-            moved => {
-                if (self.pressed) {
-                    let pct = round(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0) * 100);
-                    root.drag-level = pct;
-                    root.volume-changed(pct);
-                }
-            }
+            moved => { if (self.pressed) { root.update-level(self.mouse-x, false); } }
         }
-    }
-
-    // Right fixed-width tabular readout ("55%" or "Muted" at 0%).
-    readout := Text {
-        width: 96px;
-        x: parent.width - 24px - self.width;
-        y: 0px;
-        height: parent.height;
-        text: root.is-muted ? "Muted" : root.clamped-level + "%";
-        font-family: "DM Sans Tnum";
-        font-size: 24px;
-        font-weight: 700;
-        color: Theme.ink-white;
-        horizontal-alignment: right;
-        vertical-alignment: center;
-    }
-
-    // Structural 1px bottom border.
-    Rectangle {
-        x: 0px;
-        y: parent.height - 1px;
-        width: parent.width;
-        height: 1px;
-        background: Theme.rule-top;
     }
 }
-
-// Push-down Brightness HUD (Zero-Pill anatomy matching VolumeHud, distinct warm sun badge &
-// accent fill, mounted 165ms enter / 130ms exit, and pointer-drag rescue suspending auto-hide).
-export component BrightnessHud inherits Rectangle {
-    in property <int> level: 80;
-    in property <bool> shown;
-    in property <bool> preempted: false;
-    in property <bool> stacked: false;
-    in property <bool> still: Feedback.reduced-motion;
-    callback brightness-changed(int);
-    callback drag-state-changed(bool);
-
-    out property <bool> dragging: false;
-    private property <int> drag-level: clamp(root.level, 5, 100);
-    private property <int> clamped-level: root.dragging ? clamp(root.drag-level, 5, 100) : clamp(root.level, 5, 100);
-    private property <float> target: root.clamped-level / 100.0;
-    private property <float> fill: root.target;
-    animate fill {
-        duration: (root.still || Theme.is-night || root.dragging || !root.effectively-shown) ? 0ms : 130ms;
-        easing: ease-out;
-    }
-
-    private property <bool> effectively-shown: root.shown || root.dragging;
-    private property <float> reveal: root.effectively-shown ? 1.0 : 0.0;
-    animate reveal {
-        duration: (root.still || Theme.is-night || root.preempted) ? 0ms
-            : root.effectively-shown ? Motion.top-bar-enter-ms : Motion.top-bar-exit-ms;
-        easing: root.effectively-shown ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : ease-in;
-    }
-
-    height: root.stacked ? 64px : 70px;
-    y: -(1.0 - root.reveal) * self.height;
-    visible: root.effectively-shown || self.y > -self.height;
-    out property <length> inset-height: max(0px, self.height + self.y);
-    out property <bool> settled: !self.effectively-shown
-        ? self.inset-height <= 0.5px
-        : self.inset-height >= self.height - 0.5px;
-    background: Theme.panel;
-    clip: true;
-
-    // Eat stray taps on the HUD bar so they never leak through to the stage beneath.
-    TouchArea { }
-
-    // Left squared sun badge (visually distinct from VolumeHud across all 4 palettes).
-    sun-badge := Rectangle {
-        x: 24px;
-        y: (parent.height - self.height) / 2;
-        width: root.stacked ? 44px : 48px;
-        height: root.stacked ? 44px : 48px;
-        border-radius: Grid.control-radius;
-        border-width: 1px;
-        border-color: Theme.rule-top;
-        background: Theme.butter;
-
-        Icon {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: 26px;
-            height: 26px;
-            source: Icons.weather-sunny-32;
-            color: Theme.butter-ink;
-        }
-    }
-
-    // Center Zero-Pill linear brightness track (5..=100%) with pointer-drag capture & rescue.
-    track-area := Rectangle {
-        x: sun-badge.x + sun-badge.width + 16px;
-        y: 0px;
-        width: max(48px, readout.x - self.x - 16px);
-        height: parent.height;
-
-        rail := Rectangle {
-            x: 0px;
-            y: (parent.height - self.height) / 2;
-            width: parent.width;
-            height: 6px;
-            border-radius: 0px;
-            background: Theme.rule-bottom;
-
-            Rectangle {
-                x: 0px;
-                y: 0px;
-                width: parent.width * root.fill;
-                height: parent.height;
-                border-radius: 0px;
-                background: Theme.is-night ? Theme.butter-ink
-                    : Theme.palette == "alabaster" ? Theme.panel-accent : Theme.butter;
-            }
-        }
-
-        // Squared industrial thumb (12x20 native, 3px corner radius).
-        Rectangle {
-            width: 12px;
-            height: 20px;
-            x: clamp(parent.width * root.fill - self.width / 2, 0px, max(0px, parent.width - self.width));
-            y: (parent.height - self.height) / 2;
-            border-radius: Grid.thumb-radius;
-            border-width: 1px;
-            border-color: Theme.panel;
-            background: Theme.ink-white;
-        }
-
-        slider-touch := TouchArea {
-            accessible-role: slider;
-            accessible-label: "Brightness";
-            accessible-value: root.clamped-level + "%";
-            accessible-value-minimum: 5;
-            accessible-value-maximum: 100;
-            pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
-                    root.dragging = true;
-                    root.drag-state-changed(true);
-                    let pct = clamp(round(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0) * 100), 5, 100);
-                    root.drag-level = pct;
-                    root.brightness-changed(pct);
-                } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
-                    root.dragging = false;
-                    root.drag-state-changed(false);
-                }
-            }
-            moved => {
-                if (self.pressed) {
-                    let pct = clamp(round(clamp(self.mouse-x / max(1px, self.width), 0.0, 1.0) * 100), 5, 100);
-                    if (pct != root.drag-level) {
-                        root.drag-level = pct;
-                        root.brightness-changed(pct);
-                    }
-                }
-            }
-        }
-    }
-
-    // Right fixed-width tabular readout ("80%").
-    readout := Text {
-        width: 96px;
-        x: parent.width - 24px - self.width;
-        y: 0px;
-        height: parent.height;
-        text: root.clamped-level + "%";
-        font-family: "DM Sans Tnum";
-        font-size: 24px;
-        font-weight: 700;
-        color: Theme.ink-white;
-        horizontal-alignment: right;
-        vertical-alignment: center;
-    }
-
-    // Structural 1px bottom border.
-    Rectangle {
-        x: 0px;
-        y: parent.height - 1px;
-        width: parent.width;
-        height: 1px;
-        background: Theme.rule-top;
-    }
-}
-
 
 // Zero-Pill Control Tray tile: solid butter when active, raised panel surface with hairline when off.
 export component ControlTile inherits Rectangle {

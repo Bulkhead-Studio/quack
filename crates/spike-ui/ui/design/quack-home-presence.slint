@@ -16,10 +16,10 @@
 
 import { Grid, Theme, Motion } from "tokens.slint";
 import { MotionMath } from "quack-transitions.slint";
-import { AppHeader } from "quack-libraries.slint";
+import { AppHeader, AppPhotoCorners } from "quack-libraries.slint";
 import { Icons } from "icons.slint";
 import { QuackBentoCard, QuackSegmentedTrack, QuackSegmentOption } from "quack-primitives.slint";
-import { QuackLoadingStage } from "quack-components.slint";
+import { QuackLoadingStage, ShellKey } from "quack-components.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
 
@@ -265,6 +265,7 @@ export struct MintControlSheet {
     min-kelvin: int,
     max-kelvin: int,
     supports-rgb: bool,
+    active-rgb: string,
     supports-position: bool,
     percentage-step: int,
 }
@@ -276,50 +277,49 @@ export struct MintPresence {
     home: bool,
 }
 
-component MintChip inherits Rectangle {
+// A shared row for room selection, scene activation and household presence.
+// Read-only presence rows never claim to be buttons.
+component HomeChoice inherits Rectangle {
     in property <string> label;
-    in property <bool> active: false;
-    callback clicked();
-
-    accessible-role: button;
-    accessible-label: root.label;
-
-    height: 44px;
-    width: txt.preferred-width + 16px;
-    border-radius: 8px;
-    background: touch.pressed ? Theme.panel-alt : transparent;
-
-    txt := Text {
-        x: 8px;
-        y: 0px;
-        width: parent.width - 16px;
-        height: parent.height - 4px;
-        text: root.label;
-        font-size: 19px;
-        font-weight: root.active ? 600 : 400;
-        color: root.active ? Theme.ink-white : Theme.idle-ink;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    in property <string> detail;
+    in property <string> identity: root.label;
+    in property <image> icon;
+    in property <bool> rtl;
+    in property <bool> selected;
+    in property <bool> interactive: true;
+    callback picked();
+    height: 84px; border-radius: Grid.tile-radius; background: Theme.raised-bg;
+    Icon {
+        x: root.rtl ? parent.width - self.width - 22px : 22px;
+        y: (parent.height - self.height) / 2; width: 34px; height: 34px;
+        source: root.icon; color: root.selected ? Theme.timer-ink : Theme.ink-white;
     }
-
-    if root.active: Rectangle {
-        x: 4px;
-        y: parent.height - 2px;
-        width: parent.width - 8px;
-        height: 2px;
-        border-radius: 1px;
-        background: Theme.accent;
+    Text {
+        x: root.rtl ? 230px : 76px; width: parent.width - 306px; height: parent.height;
+        text: root.label; color: root.selected ? Theme.timer-ink : Theme.ink-white; font-size: 26px;
+        font-weight: 600; vertical-alignment: center; horizontal-alignment: root.rtl ? right : left; overflow: elide;
     }
-
-    touch := TouchArea {
-        clicked => {
-            Feedback.tap();
-            root.clicked();
-        }
+    if root.detail != "": Text {
+        x: root.rtl ? 22px : parent.width - self.width - 22px; width: 200px; height: parent.height;
+        text: root.detail; color: root.selected ? Theme.level-ink : Theme.idle-ink; font-size: 23px;
+        horizontal-alignment: root.rtl ? left : right; vertical-alignment: center; overflow: elide;
+    }
+    if root.detail == "": Icon {
+        x: root.rtl ? 22px : parent.width - self.width - 22px; y: (parent.height - self.height) / 2;
+        width: 32px; height: 32px;
+        source: root.selected ? QuackIcons.check-small : root.rtl ? Icons.chevron-left-40 : Icons.chevron-right-28;
+        color: root.selected ? Theme.timer-ink : Theme.idle-ink;
+    }
+    if root.interactive: TouchArea {
+        accessible-role: button; accessible-label: root.label; accessible-description: root.detail;
+        accessible-checkable: true; accessible-checked: root.selected;
+        property <string> pressed-id;
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down) { self.pressed-id = root.identity; } }
+        clicked => { if (self.pressed-id == root.identity) { Feedback.tap(); root.picked(); } }
+        accessible-action-default => { root.picked(); }
     }
 }
 
-// A drawn padlock (no icon asset needed); closed shackle when `locked`.
 component LockGlyph inherits Path {
     in property <bool> locked: true;
     viewbox-width: 24;
@@ -345,6 +345,8 @@ component MintDeviceTile inherits QuackBentoCard {
 
     accessible-role: button;
     accessible-label: root.tile.name;
+    accessible-enabled: root.tappable;
+    accessible-action-default => { root.activate-tile(true); }
 
     property <bool> is-lock: root.tile.kind == "lock";
     property <bool> dimmable: root.tile.level >= 0 && root.controllable;
@@ -373,9 +375,10 @@ component MintDeviceTile inherits QuackBentoCard {
         || root.tile.tone == "error-heat" || root.tile.tone == "error2-heat";
     changed watched-id => {
         root.optimistic-active = false;
+        root.pressed-id = "";
     }
     changed watched-available => {
-        if !root.watched-available { root.optimistic-active = false; }
+        if !root.watched-available { root.optimistic-active = false; root.pressed-id = ""; }
     }
     changed watched-tone => {
         if root.is-error-tone {
@@ -429,41 +432,43 @@ component MintDeviceTile inherits QuackBentoCard {
     opacity: root.tile.available ? 1.0 : 0.45;
     animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : 110ms; easing: ease-out; }
 
+    // Restrict the warm tint to an illuminated lamp. State always has a text label.
+    if root.tile.kind == "light" && root.lit && !Theme.is-night && Theme.palette == "citrus": Rectangle {
+        width: parent.width; height: parent.height; border-radius: root.radius;
+        background: root.featured
+            ? @linear-gradient(120deg, Theme.cream, Theme.butter 68%, Theme.butter.darker(0.08))
+            : @linear-gradient(125deg, #ffb75b2c, #ffb75b00 85%);
+        AppPhotoCorners { radius: root.radius; }
+    }
+    // A refresh can replace the device at this slot while a finger is down.
+    property <string> pressed-id;
     property <bool> lp-fired: false;
+    function activate-tile(body: bool) {
+        if !root.tappable { return; }
+        Feedback.tap();
+        if root.is-lock { root.lock-requested(root.tile.id); }
+        else if body && root.tile.has-controls { root.controls-opened(root.tile.id); }
+        else { root.toggle-power(); }
+    }
     Timer {
         interval: 450ms;
-        running: badge-touch.pressed && root.tappable && root.tile.has-controls && !root.lp-fired;
+        running: badge-touch.pressed && root.tappable && root.tile.has-controls
+            && !root.lp-fired && root.pressed-id == root.tile.id;
         triggered => {
             root.lp-fired = true;
-            Feedback.tap();
-            root.controls-opened(root.tile.id);
+            root.activate-tile(true);
         }
     }
 
     touch := TouchArea {
         enabled: root.tappable;
         pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down) {
-                root.lp-fired = false;
-            }
+            if ev.kind == PointerEventKind.down { root.pressed-id = root.tile.id; }
         }
-        clicked => {
-            if (root.lp-fired) {
-                root.lp-fired = false;
-                return;
-            }
-            Feedback.tap();
-            if root.is-lock {
-                root.lock-requested(root.tile.id);
-            } else if root.tile.has-controls {
-                root.controls-opened(root.tile.id);
-            } else {
-                root.toggle-power();
-            }
-        }
+        clicked => { if root.pressed-id == root.tile.id { root.activate-tile(true); } }
     }
 
-    // Split hit target over icon badge: 1-tap power toggle, or long-press (>=450ms) to open controls sheet.
+    // A tap on the power badge toggles directly. Holding opens the controls.
     badge-touch := TouchArea {
         x: root.rtl ? (root.featured ? 20px : 6px) : parent.width - self.width - (root.featured ? 20px : 6px);
         y: root.featured ? 20px : 8px;
@@ -471,31 +476,26 @@ component MintDeviceTile inherits QuackBentoCard {
         height: self.width;
         enabled: root.tappable;
         pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down) {
+            if ev.kind == PointerEventKind.down {
+                root.pressed-id = root.tile.id;
                 root.lp-fired = false;
             }
         }
         clicked => {
-            if (root.lp-fired) {
-                root.lp-fired = false;
-                return;
-            }
-            Feedback.tap();
-            if root.is-lock {
-                root.lock-requested(root.tile.id);
-            } else {
-                root.toggle-power();
-            }
+            if !root.lp-fired && root.pressed-id == root.tile.id { root.activate-tile(false); }
         }
     }
 
-    if root.show-power: Rectangle {
+    if root.tappable && !root.is-lock: Rectangle {
+        accessible-role: button;
+        accessible-label: (root.effective-on ? @tr("Turn off") : @tr("Turn on")) + " " + root.tile.name;
+        accessible-action-default => { root.activate-tile(false); }
         x: badge-touch.x; y: badge-touch.y;
         width: badge-touch.width; height: self.width;
         border-radius: self.width / 2;
-        background: root.lit ? Theme.mic-bg : Theme.raised-bg;
+        background: !root.show-power ? transparent : root.lit ? Theme.mic-bg : Theme.raised-bg;
         transform-scale: badge-touch.pressed ? 0.9 : 1.0;
-        Path {
+        if root.show-power: Path {
             x: 22px; y: 22px; width: 36px; height: 36px;
             viewbox-width: 24; viewbox-height: 24;
             commands: "M12 2v10M7 5a9 9 0 1 0 10 0";
@@ -536,7 +536,7 @@ component MintDeviceTile inherits QuackBentoCard {
         height: root.featured ? min(190px, parent.height * 0.38) : min(80px, parent.height * 0.39);
         width: parent.width - 2 * root.pad;
         text: !root.tile.available ? "Offline"
-            : root.tile.pending ? "…"
+            : root.tile.pending ? @tr("Updating…")
             : root.dimmable && (track-touch.pressed || root.optimistic-level-active) ? (root.shown-level > 0 ? root.shown-level + "%" : "Off")
             : (root.tile.kind == "cover" || root.tile.kind == "blinds") && !root.effective-on ? "Closed"
             : root.optimistic-active ? (root.effective-on ? "On" : "Off")
@@ -549,6 +549,7 @@ component MintDeviceTile inherits QuackBentoCard {
         font-size: min(self.height * 0.80, self.width / (self.text.character-count > 6 ? 6.4 : self.text.character-count > 4 ? 3.5 : 2.55));
         font-weight: 500;
         color: !root.tile.available ? root.surface-ink.with-alpha(0.80)
+            : root.lit && !root.featured && root.tile.kind == "light" ? Theme.timer-ink
             : root.lit ? root.surface-ink
             : (root.is-lock && root.tile.available ? Theme.danger : root.surface-ink.with-alpha(0.80));
         horizontal-alignment: root.rtl ? right : left;
@@ -592,23 +593,37 @@ component MintDeviceTile inherits QuackBentoCard {
             animate width { duration: track-touch.pressed || root.still || Theme.is-night ? 0ms : 160ms; easing: ease-out; }
         }
     }
+    function commit-level(level: int) {
+        if (!root.dimmable || !root.tappable) { return; }
+        Feedback.tap();
+        root.optimistic-level = clamp(level, 0, 100);
+        root.optimistic-on = root.optimistic-level > 0;
+        root.optimistic-active = true;
+        rollback.restart();
+        root.level-changed(root.tile.id, root.optimistic-level);
+    }
     track-touch := TouchArea {
+        visible: root.dimmable;
         x: 0;
         y: parent.height - self.height;
         width: parent.width;
-        height: root.featured ? 96px : 44px;
+        height: root.featured ? 96px : 64px;
         enabled: root.dimmable && root.tappable;
+        accessible-role: slider; accessible-label: root.tile.name; accessible-enabled: self.enabled;
+        accessible-value: root.shown-level; accessible-value-minimum: 0; accessible-value-maximum: 100;
+        accessible-action-increment => { root.commit-level(root.shown-level + 5); }
+        accessible-action-decrement => { root.commit-level(root.shown-level - 5); }
+        property <string> pressed-id;
         pointer-event(ev) => {
             if ev.kind == PointerEventKind.down {
+                self.pressed-id = root.tile.id;
                 root.drag-level = clamp(round(((root.rtl ? self.width - self.mouse-x : self.mouse-x) - root.track-x) / root.track-w * 100), 0, 100);
             }
-            if ev.kind == PointerEventKind.up {
-                Feedback.tap();
-                root.optimistic-level = root.drag-level;
-                root.optimistic-on = root.drag-level > 0;
-                root.optimistic-active = true;
-                rollback.restart();
-                root.level-changed(root.tile.id, root.drag-level);
+            if ev.kind == PointerEventKind.up && self.pressed-id == root.tile.id {
+                root.commit-level(root.drag-level);
+            }
+            if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                self.pressed-id = "";
             }
         }
         moved => {
@@ -616,72 +631,6 @@ component MintDeviceTile inherits QuackBentoCard {
                 root.drag-level = clamp(round(((root.rtl ? self.width - self.mouse-x : self.mouse-x) - root.track-x) / root.track-w * 100), 0, 100);
             }
         }
-    }
-}
-
-component MintPresencePill inherits Rectangle {
-    in property <MintPresence> person;
-    in property <bool> still: false;
-
-    private property <color> bg: root.person.home ? Theme.panel-alt : transparent;
-    animate bg { duration: (root.still || Theme.is-night) ? 0ms : 240ms; easing: ease-out; }
-    height: 48px;
-    width: max(120px, name.preferred-width + 76px);
-    border-radius: 10px;
-    background: root.bg;
-
-    ring := Rectangle {
-        x: 8px;
-        y: 8px;
-        width: 32px;
-        height: 32px;
-        border-radius: 8px;
-        background: root.person.home ? Theme.raised-bg : Theme.panel-alt;
-        property <color> ink: root.person.home ? Theme.ok : Theme.idle-ink;
-
-        // Guest: a plain plus.
-        if root.person.kind == "guest": Text {
-            width: parent.width;
-            height: parent.height;
-            text: "+";
-            font-size: 20px;
-            color: ring.ink;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-        // Pet: a drawn paw (pad + four toes).
-        Rectangle {
-            visible: root.person.kind == "pet";
-            x: 0;
-            y: 0;
-            width: parent.width;
-            height: parent.height;
-            Rectangle { x: 10px; y: 14px; width: 12px; height: 9px; border-radius: 4.5px; background: ring.ink; }
-            Rectangle { x: 6px; y: 9px; width: 4.5px; height: 5.5px; border-radius: 2px; background: ring.ink; }
-            Rectangle { x: 11px; y: 6px; width: 4.5px; height: 5.5px; border-radius: 2px; background: ring.ink; }
-            Rectangle { x: 16.5px; y: 6px; width: 4.5px; height: 5.5px; border-radius: 2px; background: ring.ink; }
-            Rectangle { x: 21.5px; y: 9px; width: 4.5px; height: 5.5px; border-radius: 2px; background: ring.ink; }
-        }
-        Icon {
-            visible: root.person.kind != "guest" && root.person.kind != "pet";
-            x: 7px;
-            y: 7px;
-            width: 18px;
-            height: 18px;
-            source: QuackIcons.person;
-            color: ring.ink;
-        }
-    }
-    name := Text {
-        x: 48px;
-        width: parent.width - 48px - 14px;
-        height: parent.height;
-        text: root.person.name;
-        font-size: 18px;
-        font-weight: root.person.home ? 500 : 400;
-        color: root.person.home ? Theme.ink-white : Theme.idle-ink;
-        vertical-alignment: center;
-        overflow: elide;
     }
 }
 
@@ -755,6 +704,7 @@ component MintStateCard inherits QuackBentoCard {
             vertical-alignment: center;
         }
         act-touch := TouchArea {
+            accessible-role: button; accessible-label: root.action;
             clicked => {
                 Feedback.tap();
                 root.action-clicked();
@@ -780,51 +730,60 @@ component MintAction inherits QuackBentoCard {
             Icon { width: 31px; height: 31px; source: root.glyph; color: root.surface-ink; }
         }
         if !root.icon-only: Text {
-            text: root.label; font-size: 25px; font-weight: 700; color: root.surface-ink;
+            text: root.label; font-size: root.width < 274px ? 21px : 25px; font-weight: 700; color: root.surface-ink;
             vertical-alignment: center; overflow: elide;
         }
     }
 }
 
-component MintSheetPill inherits Rectangle {
+// Keep the reported value outside the drag state. Only commit on release.
+component DeviceLevel inherits Rectangle {
+    in property <int> level;
+    in property <string> device-id;
     in property <string> label;
-    in property <bool> active: false;
-    in property <color> tint: Theme.accent;
-    in property <bool> still: false;
-    callback clicked();
-
-    height: 44px;
-
+    in property <bool> enabled;
+    in property <bool> rtl;
+    in property <color> tone;
+    out property <int> value: touch.pressed ? touch.level : root.level;
+    callback committed(int);
+    height: 80px;
+    private property <length> travel: max(1px, root.width - 50px);
     Rectangle {
-        width: parent.width;
-        height: parent.height;
-        border-radius: Grid.key-radius;
-        transform-scale: touch.pressed ? 0.97 : 1.0;
-        background: root.active
-            ? (touch.pressed ? root.tint.darker(0.12) : root.tint)
-            : (touch.pressed ? Theme.raised-bg : Theme.panel-alt);
-        animate background { duration: (root.still || Theme.is-night) ? 0ms : 150ms; easing: ease-out; }
-        animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : 100ms; easing: ease-out; }
-
-        Text {
-            x: 6px;
-            width: parent.width - 12px;
-            height: parent.height;
-            text: root.label;
-            font-size: 16px;
-            font-weight: root.active ? 600 : 500;
-            color: root.active ? Theme.on-accent : Theme.idle-ink;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            overflow: elide;
+        x: 25px; y: 32px; width: root.travel; height: 16px;
+        background: Theme.ink-white.with-alpha(0.18); border-radius: 8px;
+        Rectangle {
+            x: root.rtl ? parent.width - self.width : 0px;
+            width: parent.width * root.value / 100; height: parent.height;
+            border-radius: 8px; background: root.tone;
         }
     }
-
+    Rectangle {
+        x: root.travel * (root.rtl ? 100 - root.value : root.value) / 100; y: 15px;
+        width: 50px; height: 50px; border-radius: 25px; background: Theme.ink-white;
+    }
     touch := TouchArea {
-        clicked => {
-            Feedback.tap();
-            root.clicked();
+        property <string> pressed-id;
+        property <int> level: 0;
+        enabled: root.enabled;
+        accessible-role: slider; accessible-label: root.label;
+        accessible-value: root.value; accessible-value-minimum: 0; accessible-value-maximum: 100;
+        accessible-action-increment => { if (root.enabled) { root.committed(min(100, root.value + 5)); } }
+        accessible-action-decrement => { if (root.enabled) { root.committed(max(0, root.value - 5)); } }
+        function update() {
+            let raw = clamp(round((self.mouse-x - 25px) / root.travel * 100), 0, 100);
+            self.level = root.rtl ? 100 - raw : raw;
         }
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                self.pressed-id = root.device-id;
+                self.update();
+            } else if ev.kind == PointerEventKind.up && self.pressed-id == root.device-id && root.enabled {
+                self.update();
+                Feedback.tap();
+                root.committed(self.level);
+            }
+        }
+        moved => { if self.pressed { self.update(); } }
     }
 }
 
@@ -853,8 +812,8 @@ component MintModeGroup inherits HorizontalLayout {
     }
 
     Text {
-        width: 82px; height: 52px;
-        text: root.label;
+        width: min(184px, max(104px, self.preferred-width + 8px)); height: 64px;
+        overflow: elide; text: root.label;
         font-size: 20px;
         font-weight: 700;
         letter-spacing: 1px;
@@ -862,13 +821,16 @@ component MintModeGroup inherits HorizontalLayout {
         vertical-alignment: center;
     }
     mode-scroll := Flickable {
-        height: 52px; horizontal-stretch: 1; content-height: self.height;
+        height: 64px; horizontal-stretch: 1; content-height: self.height;
         content-width: max(self.width, choices.preferred-width);
-        choices := HorizontalLayout { x: max(0px, mode-scroll.width - self.width); width: self.preferred-width; height: parent.height; spacing: 5px;
+        choices := HorizontalLayout {
+            x: 0px; width: max(mode-scroll.width, self.preferred-width); height: parent.height; spacing: 5px;
             for row in ceil(root.modes.length / 6): MintModeRow {
                 property <int> start: row * 6;
                 property <int> remaining: min(6,root.modes.length - self.start);
-                width: self.preferred-width; equal-width: false; key-pad-x: 16px;
+                horizontal-stretch: 1;
+                min-width: self.remaining * 152px; equal-width: root.modes.length <= 4;
+                key-pad-x: 20px;
                 options: self.remaining == 1 ? [root.option(self.start + 0)]
                 : self.remaining == 2 ? [root.option(self.start + 0), root.option(self.start + 1)]
                 : self.remaining == 3 ? [root.option(self.start + 0), root.option(self.start + 1), root.option(self.start + 2)]
@@ -878,8 +840,8 @@ component MintModeGroup inherits HorizontalLayout {
                 observed-id: root.active-id;
                 tone: root.tone;
                 still: root.still;
-                key-height: 44px;
-                font-size: 19px;
+                key-height: 56px;
+                font-size: 22px;
                 selected(id) => {
                     if root.usable { root.mode-picked(id); }
                     else { self.selected-id = root.active-id; }
@@ -933,7 +895,9 @@ component MintDeviceSheet inherits Rectangle {
     property <bool> level-dirty: false;
     property <int> opt-kelvin: root.sheet.color-temp-kelvin;
     property <bool> kelvin-dirty: false;
-    property <int> opt-rgb-idx: -1;
+    property <string> pending-rgb;
+    property <string> shown-rgb: root.pending-rgb != "" ? root.pending-rgb
+        : root.kelvin-dirty ? "" : root.sheet.active-rgb;
     property <length> card-drag-y: 0px;
     property <bool> card-dragging: false;
     property <bool> dismissing: false;
@@ -948,10 +912,10 @@ component MintDeviceSheet inherits Rectangle {
     property <string> watched-swing: root.sheet.swing-mode;
     property <int> watched-level: root.sheet.level;
     property <int> watched-kelvin: root.sheet.color-temp-kelvin;
+    property <string> watched-rgb: root.sheet.active-rgb;
 
     changed watched-id => {
         root.clear-optimism();
-        root.opt-rgb-idx = -1;
         root.more-controls = false;
         root.card-drag-y = 0px;
         root.card-dragging = false;
@@ -967,12 +931,13 @@ component MintDeviceSheet inherits Rectangle {
     changed watched-fan => { if root.watched-fan == root.opt-fan { root.fan-dirty = false; } }
     changed watched-swing => { if root.watched-swing == root.opt-swing { root.swing-dirty = false; } }
     changed watched-level => { if root.watched-level == root.opt-level { root.level-dirty = false; } }
+    changed watched-rgb => { if root.watched-rgb == root.pending-rgb { root.pending-rgb = ""; } }
     changed watched-kelvin => { if root.watched-kelvin == root.opt-kelvin { root.kelvin-dirty = false; } }
 
     rollback := Timer {
         interval: 2500ms;
         running: root.on-dirty || root.temp-dirty || root.hvac-dirty || root.fan-dirty
-            || root.swing-dirty || root.level-dirty || root.kelvin-dirty;
+            || root.swing-dirty || root.level-dirty || root.kelvin-dirty || root.pending-rgb != "";
         triggered => { root.clear-optimism(); }
     }
     function clear-optimism() {
@@ -983,6 +948,7 @@ component MintDeviceSheet inherits Rectangle {
         root.swing-dirty = false;
         root.level-dirty = false;
         root.kelvin-dirty = false;
+        root.pending-rgb = "";
     }
     function send-command(action: string, arg: string) {
         if !root.sheet.available || root.dismissing {
@@ -1017,9 +983,9 @@ component MintDeviceSheet inherits Rectangle {
         : root.is-light ? Theme.lamp
         : root.is-fan ? Theme.cool
         : Theme.accent;
-    property <bool> sheet-lit: root.is-climate
+    property <bool> sheet-lit: root.sheet.available && (root.is-climate
         ? (root.active-hvac != "" && root.active-hvac != "off")
-        : (root.on-dirty ? root.opt-on : root.sheet.on);
+        : (root.on-dirty ? root.opt-on : root.sheet.on));
 
     property <string> status-pill-text: root.is-climate
         ? (root.sheet.current-temp != "" && root.sheet.hvac-action != ""
@@ -1029,7 +995,30 @@ component MintDeviceSheet inherits Rectangle {
             ? (root.sheet.supports-position ? root.shown-level + "%" : (root.sheet.on ? "Open" : "Closed"))
             : (root.sheet-lit ? (root.shown-level > 0 ? root.shown-level + "%" : "On") : "Off");
 
-    property <[int]> kelvin-presets: [2200, 2700, 3200, 4000, 5500];
+    private property <int> min-k: root.sheet.min-kelvin > 0 ? root.sheet.min-kelvin : 2200;
+    private property <int> max-k: root.sheet.max-kelvin > root.min-k ? root.sheet.max-kelvin : max(root.min-k, 5500);
+    private property <bool> has-rail: !root.is-cover || root.sheet.supports-position;
+    private property <int> swatch-rows: (root.sheet.supports-color-temp ? 1 : 0) + (root.sheet.supports-rgb ? 1 : 0);
+    private property <length> controls-h: !root.sheet.available ? 0px : root.is-climate ? (root.show-modes ? 216px : 0px)
+        : root.is-light ? root.swatch-rows * 90px
+        : root.is-fan && root.fan-modes.length > 0 ? 160px : 76px;
+    private property <string> control-label: root.is-light ? root.tri("Brightness", "בהירות", "Яркость")
+        : root.is-fan ? root.tri("Fan speed", "מהירות המאוורר", "Скорость вентилятора")
+        : root.tri("Position", "מיקום", "Положение");
+    function set-level(pct: int) {
+        if !root.sheet.available || root.dismissing { return; }
+        root.opt-level = pct;
+        root.level-dirty = true;
+        if root.is-cover {
+            root.send-command("set_position", "" + pct);
+        } else {
+            root.opt-on = pct > 0;
+            root.on-dirty = true;
+            if root.is-light { root.send-command("on_brightness", "" + pct); }
+            else if pct == 0 { root.send-command("off", ""); }
+            else { root.send-command("set_percentage", "" + pct); }
+        }
+    }
     property <[color]> kelvin-colors: [#ffb15e, #ffc57e, #ffd8a8, #fff0dc, #dcebff];
     property <[color]> rgb-colors: [#ffb450, #ff705c, #ec70a8, #a882ff, #60b0ff, #6ed6a8];
     property <[string]> rgb-args: ["255,180,80", "255,112,92", "236,112,168", "168,130,255", "96,176,255", "110,214,168"];
@@ -1060,13 +1049,6 @@ component MintDeviceSheet inherits Rectangle {
         if m == "eco" { return "Eco"; }
         if m == "sleep" { return "Sleep"; }
         return m;
-    }
-
-    pure function clamp-kelvin(k: int, lo: int, hi: int) -> int {
-        if lo > 0 && hi >= lo {
-            return clamp(k, lo, hi);
-        }
-        return k;
     }
 
     // Inner scrim owns animated background so MintDeviceSheet stays a separate sub-component.
@@ -1107,8 +1089,9 @@ component MintDeviceSheet inherits Rectangle {
         : round((1.0 - root.amt) * 24px / 1px) * 1px;
 
     card := QuackBentoCard {
-        width: root.portrait ? parent.width - 48px : root.is-climate ? min(parent.width - 260px, 1040px) : 780px;
-        height: root.is-climate ? min(parent.height - 80px, 960px) : root.portrait ? 760px : 520px;
+        width: root.portrait ? parent.width - 48px : min(parent.width - 260px, 920px);
+        height: min(parent.height - 56px, !root.sheet.available ? 480px
+            : root.portrait ? (root.is-climate ? 928px : 824px) : 720px);
         x: root.portrait ? 24px : (parent.width - self.width) / 2;
         y: (root.bottom-sheet ? parent.height - self.height - 24px : (parent.height - self.height) / 2)
             + (root.portrait ? root.card-drag-y : 0px) + root.enter-dy;
@@ -1158,112 +1141,64 @@ component MintDeviceSheet inherits Rectangle {
         }
 
         Text {
-            x: 82px;
-            y: (root.portrait ? 26px : 18px) + (root.is-climate ? 10px : 0px);
-            width: parent.width - 82px - (root.is-climate ? 108px : 224px);
-            text: root.sheet.name;
-            font-size: 24px;
-            font-weight: 600;
-            color: Theme.ink-white;
-            overflow: elide;
+            x: 82px; y: root.portrait ? 24px : 16px; width: parent.width - 210px; height: 66px;
+            text: root.sheet.name; font-size: 29px; font-weight: 700;
+            color: Theme.ink-white; vertical-alignment: center; overflow: elide;
         }
-        if !root.is-climate: Text {
-            x: 82px;
-            y: root.portrait ? 56px : 48px;
-            width: parent.width - 82px - 224px;
-            text: root.sheet.room;
-            font-size: 16px;
-            color: Theme.idle-ink;
-            overflow: elide;
+        ShellKey {
+            width: 70px; height: 70px; y: root.portrait ? 22px : 14px;
+            x: parent.width - self.width - 24px; glyph: Icons.close-36; glyph-size: 34px;
+            name: root.tri("Close", "סגירה", "Закрыть");
+            activated => { root.closed(); }
         }
 
-        if !root.is-climate && root.status-pill-text != "": Rectangle {
-            x: close-btn.x - self.width - 12px;
-            y: root.portrait ? 30px : 22px;
-            width: clamp(status-txt.preferred-width + 24px, 68px, 196px);
-            height: 40px;
-            border-radius: 10px;
-            background: Theme.panel-alt;
-
-            status-txt := Text {
-                x: 12px;
-                width: parent.width - 24px;
-                height: parent.height;
-                text: root.status-pill-text;
-                font-family: "DM Sans Tnum";
-                font-size: 16px;
-                font-weight: 500;
-                color: root.sheet-lit ? root.sheet-tint : Theme.idle-ink;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-        }
-
-        close-btn := Rectangle {
-            x: parent.width - 24px - 44px;
-            y: root.portrait ? 28px : 20px;
-            width: 44px;
-            height: 44px;
-            border-radius: 10px;
-            transform-scale: close-touch.pressed ? 0.95 : 1.0;
-            background: close-touch.pressed ? Theme.raised-bg : Theme.panel-alt;
-
-            Icon {
-                x: 11px;
-                y: 11px;
-                width: 22px;
-                height: 22px;
-                source: Icons.close-36;
-                color: Theme.idle-ink;
-            }
-            close-touch := TouchArea {
-                clicked => {
-                    Feedback.back();
-                    root.closed();
-                }
-            }
-        }
-
-        // Hairline divider under header.
-        Rectangle {
-            x: 24px;
-            y: root.portrait ? 92px : 84px;
-            width: parent.width - 48px;
-            height: 1px;
-            background: Theme.track-border;
-        }
-
-        // ---- Body containers (2-col in Landscape, 1-col stack in Portrait) ----
         hero := Rectangle {
             x: 24px;
             y: root.portrait ? 112px : 104px;
-            width: root.is-climate || root.portrait ? parent.width - 48px : 310px;
-            height: root.is-climate ? parent.height - self.y - 112px - (root.show-modes ? 204px : 0px) : root.portrait ? 260px : 392px;
+            width: parent.width - 48px;
+            height: parent.height - self.y - 116px - root.controls-h - (root.controls-h > 0px ? 18px : 0px);
             border-radius: 22px;
-            background: !root.is-climate || !root.sheet-lit ? Theme.panel-alt
-                : root.active-hvac == "heat" ? Theme.butter : Theme.ice-blue;
+            background: !root.sheet-lit || Theme.is-night ? Theme.panel-alt
+                : root.is-climate ? (root.active-hvac == "heat" ? Theme.butter : Theme.ice-blue) : Theme.raised-bg;
+            if root.is-light && root.sheet-lit && !Theme.is-night: Rectangle {
+                border-radius: parent.border-radius;
+                background: @linear-gradient(125deg, #ffb75b26, #ffb75b00 80%);
+                AppPhotoCorners { radius: Grid.card-radius; surround: Theme.panel; }
+            }
 
-            // ---- CLIMATE HERO ----
-            if root.is-climate: Rectangle {
+            if !root.sheet.available: VerticalLayout {
+                x: 24px; width: parent.width - 48px; alignment: center; spacing: 12px;
+                Icon {
+                    width: 54px; height: 54px;
+                    source: Icons.wifi-strength-off-outline-32; color: Theme.timer-ink;
+                }
+                Text {
+                    text: root.tri("Offline", "לא מחובר", "Нет связи");
+                    font-size: 36px; font-weight: 700; color: Theme.ink-white;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.tri("Controls will return when this device reconnects.",
+                        "הפקדים יחזרו כשהמכשיר יתחבר מחדש.", "Управление вернётся после подключения устройства.");
+                    font-size: 25px; color: Theme.idle-ink;
+                    horizontal-alignment: center; wrap: word-wrap;
+                }
+            }
+            if root.is-climate && root.sheet.available: Rectangle {
                 width: parent.width;
                 height: parent.height;
 
-                property <color> ink: !root.sheet-lit ? Theme.ink-white
+                property <color> ink: !root.sheet-lit || Theme.is-night ? Theme.ink-white
                     : root.active-hvac == "heat" ? Theme.butter-ink : Theme.ice-ink;
                 property <length> key-size: self.height < 330px ? 70px : 96px;
                 property <length> key-margin: self.width * 0.13;
                 Text {
-                    x: root.rtl ? parent.width - self.width - 28px : 28px; y: 20px;
-                    width: parent.width / 2 - 48px;
-                    text: root.sheet.room; font-size: 26px; font-weight: 700;
-                    horizontal-alignment: root.rtl ? right : left; color: parent.ink; overflow: elide;
-                }
-                Text {
-                    x: root.rtl ? 28px : parent.width - self.width - 28px; y: 20px;
-                    width: min(parent.width / 2, self.preferred-width);
-                    text: root.sheet.available ? root.pretty-hvac(root.active-hvac) : @tr("Offline");
-                    font-size: 26px; font-weight: 700; color: parent.ink; overflow: elide;
+                    y: 14px; height: 44px; width: parent.width;
+                    text: root.active-hvac == "cool" ? root.tri("Cooling to", "קירור ל־", "Охлаждение до")
+                        : root.active-hvac == "heat" ? root.tri("Heating to", "חימום ל־", "Обогрев до")
+                        : root.pretty-hvac(root.active-hvac);
+                    color: parent.ink; font-size: 27px; font-weight: 700;
+                    vertical-alignment: center; horizontal-alignment: center;
                 }
                 Text {
                     x: parent.key-margin + parent.key-size + 8px;
@@ -1335,246 +1270,68 @@ component MintDeviceSheet inherits Rectangle {
                 }
             }
 
-            // ---- LIGHT HERO ----
-            if root.is-light: Rectangle {
-                width: parent.width;
-                height: parent.height;
-
+            if !root.is-climate && root.sheet.available: Rectangle {
+                property <color> ink: root.is-fan ? Theme.level-ink : Theme.timer-ink;
                 Text {
-                    x: 24px;
-                    y: root.portrait ? 28px : 40px;
-                    width: parent.width - 48px;
-                    text: root.sheet-lit ? (root.shown-level + "%") : "Off";
-                    font-family: "DM Sans Tnum";
-                    font-size: 56px;
-                    font-weight: 500;
-                    color: root.sheet-lit ? Theme.ink-white : Theme.idle-ink;
-                    horizontal-alignment: center;
+                    x: 24px; y: 12px; width: parent.width - 48px; height: 44px;
+                    text: !root.is-cover ? root.control-label
+                        : !root.sheet.supports-position ? root.sheet.room
+                        : track.value == 100 ? root.tri("Fully open", "פתוח לגמרי", "Полностью открыто")
+                        : track.value == 0 ? root.tri("Closed", "סגור", "Закрыто") : root.control-label;
+                    font-size: 27px; font-weight: 700; color: parent.ink;
+                    horizontal-alignment: center; vertical-alignment: center; overflow: elide;
                 }
-
-                // Brightness bar slider.
-                Rectangle {
-                    x: 24px;
-                    y: root.portrait ? 106px : 138px;
-                    width: parent.width - 48px;
-                    height: 64px;
-                    border-radius: 12px;
-                    background: Theme.raised-bg;
-                    clip: true;
-
-                    Rectangle {
-                        x: 0;
-                        y: 0;
-                        height: parent.height;
-                        width: parent.width * ((root.sheet-lit || light-slider.pressed) ? root.shown-level : 0) / 100;
-                        border-radius: 12px;
-                        background: Theme.lamp;
-                        animate width { duration: light-slider.pressed || root.still || Theme.is-night ? 0ms : 140ms; easing: ease-out; }
-                    }
-                    light-slider := TouchArea {
-                        enabled: root.sheet.available;
-                        pointer-event(ev) => {
-                            if ev.kind == PointerEventKind.down {
-                                root.opt-level = clamp(round(self.mouse-x / self.width * 100), 0, 100);
-                                root.level-dirty = true;
-                            }
-                            if ev.kind == PointerEventKind.up {
-                                Feedback.tap();
-                                root.opt-on = root.opt-level > 0;
-                                root.on-dirty = true;
-                                root.send-command("on_brightness", "" + root.opt-level);
-                            }
-                        }
-                        moved => {
-                            if self.pressed {
-                                root.opt-level = clamp(round(self.mouse-x / self.width * 100), 0, 100);
-                                root.level-dirty = true;
-                            }
-                        }
-                    }
+                status-txt := Text {
+                    x: 24px; y: 56px; width: parent.width - 48px;
+                    height: max(50px, parent.height - (root.has-rail ? 148px : 80px));
+                    text: root.is-cover && !root.has-rail ? (root.sheet.on ? @tr("Open") : @tr("Closed"))
+                        : root.is-cover || root.sheet-lit || track.value != root.shown-level ? track.value + "%" : @tr("Off");
+                    font-family: "DM Sans Tnum"; font-size: min(118px, self.height * 0.78);
+                    font-weight: 500; color: Theme.ink-white; vertical-alignment: center; horizontal-alignment: center;
                 }
-
-                // Power toggle button.
-                Rectangle {
-                    x: (parent.width - self.width) / 2;
-                    y: root.portrait ? 188px : 264px;
-                    width: root.portrait ? 220px : parent.width - 48px;
-                    height: 52px;
-                    border-radius: 12px;
-                    transform-scale: light-pwr.pressed ? 0.96 : 1.0;
-                    background: root.sheet-lit
-                        ? (light-pwr.pressed ? Theme.accent.darker(0.15) : Theme.accent)
-                        : (light-pwr.pressed ? Theme.panel : Theme.raised-bg);
-                    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : 110ms; easing: ease-out; }
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: root.sheet-lit ? "Turn Off" : "Turn On";
-                        font-size: 19px;
-                        font-weight: 600;
-                        color: root.sheet-lit ? Theme.on-accent : Theme.ink-white;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    light-pwr := TouchArea {
-                        enabled: root.sheet.available;
-                        clicked => {
-                            Feedback.tap();
-                            root.opt-on = !root.sheet-lit;
-                            root.on-dirty = true;
-                            root.send-command(root.opt-on ? "on" : "off", "");
-                        }
-                    }
-                }
-            }
-
-            // ---- FAN HERO ----
-            if root.is-fan: Rectangle {
-                width: parent.width;
-                height: parent.height;
-
-                Text {
-                    x: 24px;
-                    y: root.portrait ? 48px : 84px;
-                    width: parent.width - 48px;
-                    text: root.sheet-lit ? (root.shown-level + "%") : "Off";
-                    font-family: "DM Sans Tnum";
-                    font-size: 58px;
-                    font-weight: 500;
-                    color: root.sheet-lit ? Theme.ink-white : Theme.idle-ink;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    x: 24px;
-                    y: root.portrait ? 120px : 158px;
-                    width: parent.width - 48px;
-                    text: root.active-fan != "" ? root.pretty-mode(root.active-fan) : (root.sheet-lit ? "Running" : "Stopped");
-                    font-size: 18px;
-                    color: root.sheet-lit ? Theme.cool : Theme.idle-ink;
-                    horizontal-alignment: center;
-                }
-                Rectangle {
-                    x: (parent.width - self.width) / 2;
-                    y: root.portrait ? 174px : 264px;
-                    width: root.portrait ? 220px : parent.width - 48px;
-                    height: 52px;
-                    border-radius: 12px;
-                    transform-scale: fan-pwr.pressed ? 0.96 : 1.0;
-                    background: root.sheet-lit
-                        ? (fan-pwr.pressed ? Theme.accent.darker(0.15) : Theme.accent)
-                        : (fan-pwr.pressed ? Theme.panel : Theme.raised-bg);
-                    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : 110ms; easing: ease-out; }
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: root.sheet-lit ? "Turn Off" : "Turn On";
-                        font-size: 19px;
-                        font-weight: 600;
-                        color: root.sheet-lit ? Theme.on-accent : Theme.ink-white;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    fan-pwr := TouchArea {
-                        enabled: root.sheet.available;
-                        clicked => {
-                            Feedback.tap();
-                            root.opt-on = !root.sheet-lit;
-                            root.on-dirty = true;
-                            root.send-command(root.opt-on ? "on" : "off", "");
-                        }
-                    }
-                }
-            }
-
-            // ---- COVER HERO ----
-            if root.is-cover: Rectangle {
-                width: parent.width;
-                height: parent.height;
-
-                Text {
-                    x: 24px;
-                    y: root.portrait ? 38px : 72px;
-                    width: parent.width - 48px;
-                    text: root.sheet.supports-position ? (root.shown-level + "%") : (root.sheet.on ? "Open" : "Closed");
-                    font-family: "DM Sans Tnum";
-                    font-size: 58px;
-                    font-weight: 500;
-                    color: root.sheet-lit ? Theme.ink-white : Theme.idle-ink;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    x: 24px;
-                    y: root.portrait ? 110px : 146px;
-                    width: parent.width - 48px;
-                    text: !root.sheet.supports-position ? (root.sheet.on ? "Open" : "Closed")
-                        : root.shown-level == 0 ? "Closed" : root.shown-level == 100 ? "Fully Open" : "Partially Open";
-                    font-size: 18px;
-                    color: Theme.idle-ink;
-                    horizontal-alignment: center;
-                }
-
-                if root.sheet.supports-position: Rectangle {
-                    x: 24px;
-                    y: root.portrait ? 158px : 220px;
-                    width: parent.width - 48px;
-                    height: 64px;
-                    border-radius: 12px;
-                    background: Theme.raised-bg;
-                    clip: true;
-
-                    Rectangle {
-                        x: 0;
-                        y: 0;
-                        height: parent.height;
-                        width: parent.width * root.shown-level / 100;
-                        border-radius: 12px;
-                        background: Theme.accent;
-                        animate width { duration: cover-slider.pressed || root.still || Theme.is-night ? 0ms : 140ms; easing: ease-out; }
-                    }
-                    cover-slider := TouchArea {
-                        enabled: root.sheet.available;
-                        pointer-event(ev) => {
-                            if ev.kind == PointerEventKind.down {
-                                root.opt-level = clamp(round(self.mouse-x / self.width * 100), 0, 100);
-                                root.level-dirty = true;
-                            }
-                            if ev.kind == PointerEventKind.up {
-                                Feedback.tap();
-                                root.send-command("set_position", "" + root.opt-level);
-                            }
-                        }
-                        moved => {
-                            if self.pressed {
-                                root.opt-level = clamp(round(self.mouse-x / self.width * 100), 0, 100);
-                                root.level-dirty = true;
-                            }
-                        }
-                    }
+                track := DeviceLevel {
+                    x: 28px; y: parent.height - self.height - 12px; width: parent.width - 56px;
+                    visible: root.has-rail; enabled: root.sheet.available && !root.dismissing;
+                    label: root.control-label; device-id: root.sheet.id;
+                    level: root.shown-level; tone: parent.ink; rtl: root.rtl;
+                    committed(v) => { root.set-level(v); }
                 }
             }
         }
 
-        if root.is-climate && root.has-modes: MintAction {
+        if !root.is-climate || !root.sheet.available: ShellKey {
+            x: 24px; y: parent.height - 100px; width: parent.width - 48px; height: 76px;
+            label: root.is-cover || !root.sheet.available ? root.tri("Done", "סיום", "Готово")
+                : root.sheet-lit ? root.tri("Turn off", "כיבוי", "Выключить") : root.tri("Turn on", "הפעלה", "Включить");
+            action-key: root.sheet.id + self.label;
+            type-size: 26px; border-radius: Grid.tile-radius; fill: Theme.panel-alt;
+            activated => {
+                if (root.is-cover || !root.sheet.available) { root.closed(); }
+                else {
+                    root.opt-on = !root.sheet-lit;
+                    root.on-dirty = true;
+                    root.send-command(root.opt-on ? "on" : "off", "");
+                }
+            }
+        }
+        if root.is-climate && root.has-modes && root.sheet.available: MintAction {
             x: root.rtl ? parent.width - self.width - 24px : 24px;
-            y: parent.height - 88px; width: 314px; height: 64px;
+            y: parent.height - 100px; width: (parent.width - 64px) / 2; height: 76px;
             still: root.still; selected: root.show-modes;
             glyph: QuackIcons.sliders;
             role: self.selected ? "butter" : "panel-alt";
-            label: root.show-modes ? root.tri("Less", "פחות", "Свернуть") : root.tri("More controls", "בקרות נוספות", "Настройки");
+            label: root.show-modes ? root.tri("Fewer controls", "פחות", "Свернуть") : root.tri("More controls", "בקרות נוספות", "Настройки");
             clicked => { root.more-controls = !root.more-controls; }
         }
-        if root.is-climate: QuackBentoCard {
+        if root.is-climate && root.sheet.available: QuackBentoCard {
             property <bool> powered: root.on-dirty ? root.opt-on : root.sheet-lit;
-            x: root.rtl ? 24px : parent.width - self.width - 24px; y: parent.height - 88px;
-            width: 228px; height: 64px; radius: 14px;
+            x: root.rtl ? 24px : parent.width - self.width - 24px; y: parent.height - 100px;
+            width: root.has-modes ? (parent.width - 64px) / 2 : parent.width - 48px; height: 76px; radius: 14px;
             role: "panel-alt"; bordered: false; still: root.still;
-            interactive: root.sheet.available;
-            opacity: root.sheet.available ? 1.0 : 0.45;
+            interactive: true;
             accessible-name: self.powered ? root.tri("Turn off", "כיבוי", "Выключить") : root.tri("Turn on", "הפעלה", "Включить");
             Path {
-                x: 20px; y: 17px; width: 30px; height: 30px;
+                x: 20px; y: 23px; width: 30px; height: 30px;
                 viewbox-width: 24; viewbox-height: 24; commands: "M12 2v10M7 5a9 9 0 1 0 10 0";
                 stroke: parent.surface-ink; stroke-width: 1.6px; fill: transparent;
             }
@@ -1590,13 +1347,8 @@ component MintDeviceSheet inherits Rectangle {
             }
         }
 
-        // ---- Right / Bottom Controls Column ----
-        ctrl := Rectangle {
-            x: root.is-climate || root.portrait ? 24px : 350px;
-            y: root.is-climate ? hero.y + hero.height + 18px : root.portrait ? 388px : 104px;
-            width: root.is-climate || root.portrait ? parent.width - 48px : 406px;
-            height: root.is-climate ? (root.show-modes ? 184px : 0px) : root.portrait ? 348px : 392px;
-
+        if root.sheet.available: Rectangle {
+            x: 24px; y: hero.y + hero.height + 18px; width: parent.width - 48px; height: root.controls-h;
             if root.is-climate && root.show-modes: Flickable {
                 width: parent.width;
                 height: parent.height;
@@ -1651,228 +1403,106 @@ component MintDeviceSheet inherits Rectangle {
                 }
             }
 
-            // ---- LIGHT SWATCHES ----
+            // White temperature and color have separate rows. A device with only
+            // one capability gets one row, with no disabled placeholder.
             if root.is-light: Rectangle {
-                width: parent.width;
-                height: parent.height;
-
-                if root.sheet.supports-color-temp: Rectangle {
-                    x: 0;
-                    y: 12px;
-                    width: parent.width;
-                    height: 96px;
-
+                for rgb in [false, true]: swatch-row := Rectangle {
+                    visible: rgb ? root.sheet.supports-rgb : root.sheet.supports-color-temp;
+                    property <int> count: rgb ? root.rgb-colors.length : root.kelvin-colors.length;
+                    property <length> cell-w: (self.width - 158px) / self.count;
+                    x: 0px; width: parent.width; height: 84px;
+                    y: rgb && root.sheet.supports-color-temp ? 90px : 0px;
                     Text {
-                        x: 0;
-                        y: 0;
-                        width: parent.width;
-                        height: 20px;
-                        text: "WARMTH";
-                        font-size: 13px;
-                        font-weight: 600;
-                        letter-spacing: 1.2px;
-                        color: Theme.idle-ink;
-                        vertical-alignment: center;
+                        x: root.rtl ? parent.width - self.width : 0px; width: 150px; height: parent.height;
+                        text: rgb ? root.tri("Color", "צבע", "Цвет") : root.tri("Warmth", "חום האור", "Теплота");
+                        font-weight: 600; font-size: 24px; color: Theme.idle-ink;
+                        horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
                     }
-                    for kelvin[i] in root.kelvin-presets: k-swatch := Rectangle {
-                        property <int> target-k: root.clamp-kelvin(kelvin, root.sheet.min-kelvin, root.sheet.max-kelvin);
-                        property <bool> selected: root.opt-rgb-idx < 0 && root.shown-kelvin > 0
-                            && abs(root.shown-kelvin - self.target-k) <= 250;
-                        x: i * (52px + (parent.width - 5 * 52px) / 4);
-                        y: 28px;
-                        width: 52px;
-                        height: 52px;
-                        border-radius: 12px;
-                        background: root.kelvin-colors[i];
-                        border-width: self.selected ? 3px : 0px;
-                        border-color: Theme.ink-white;
-                        transform-scale: k-touch.pressed ? 0.92 : 1.0;
-
-                        k-touch := TouchArea {
-                            clicked => {
-                                Feedback.tap();
-                                root.opt-rgb-idx = -1;
-                                root.opt-kelvin = k-swatch.target-k;
-                                root.kelvin-dirty = true;
-                                root.opt-on = true;
-                                root.on-dirty = true;
-                                root.send-command("on_kelvin", "" + k-swatch.target-k);
+                    for i in swatch-row.count: swatch := Rectangle {
+                        property <int> kelvin: round(root.min-k + (root.max-k - root.min-k) * i / (swatch-row.count - 1));
+                        property <bool> chosen: rgb ? root.shown-rgb == root.rgb-args[i]
+                            : root.shown-rgb == "" && root.shown-kelvin > 0 && root.shown-kelvin >= root.min-k
+                                && i == round((root.shown-kelvin - root.min-k) * (swatch-row.count - 1) / max(1, root.max-k - root.min-k));
+                        width: swatch-row.cell-w; height: parent.height;
+                        x: root.rtl ? parent.width - 158px - (i + 1) * self.width : 158px + i * self.width;
+                        Rectangle {
+                            width: min(66px, parent.width - 8px); height: self.width;
+                            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                            background: rgb ? root.rgb-colors[i] : root.kelvin-colors[i]; border-radius: self.width / 2;
+                            if swatch.chosen: Icon {
+                                width: 36px; height: 36px; x: (parent.width - self.width) / 2; y: self.x;
+                                source: QuackIcons.check-small; color: #28221a;
                             }
                         }
-                    }
-                }
-
-                if root.sheet.supports-rgb: Rectangle {
-                    x: 0;
-                    y: root.sheet.supports-color-temp ? 132px : 12px;
-                    width: parent.width;
-                    height: 96px;
-
-                    Text {
-                        x: 0;
-                        y: 0;
-                        width: parent.width;
-                        height: 20px;
-                        text: "COLOR";
-                        font-size: 13px;
-                        font-weight: 600;
-                        letter-spacing: 1.2px;
-                        color: Theme.idle-ink;
-                        vertical-alignment: center;
-                    }
-                    for c[i] in root.rgb-colors: Rectangle {
-                        x: i * (52px + (parent.width - 6 * 52px) / 5);
-                        y: 28px;
-                        width: 52px;
-                        height: 52px;
-                        border-radius: 12px;
-                        background: c;
-                        border-width: root.opt-rgb-idx == i ? 3px : 0px;
-                        border-color: Theme.ink-white;
-                        transform-scale: rgb-touch.pressed ? 0.92 : 1.0;
-
-                        rgb-touch := TouchArea {
-                            clicked => {
-                                Feedback.tap();
-                                root.opt-rgb-idx = i;
-                                root.opt-on = true;
-                                root.on-dirty = true;
-                                root.send-command("on_rgb", root.rgb-args[i]);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // ---- FAN SPEEDS & PRESETS ----
-            if root.is-fan: Rectangle {
-                width: parent.width;
-                height: parent.height;
-
-                Text {
-                    x: 0;
-                    y: 0;
-                    width: parent.width;
-                    height: 20px;
-                    text: "SPEED";
-                    font-size: 13px;
-                    font-weight: 600;
-                    letter-spacing: 1.2px;
-                    color: Theme.idle-ink;
-                    vertical-alignment: center;
-                }
-                for pct[i] in (root.sheet.percentage-step >= 30 ? [0, 33, 66, 100] : [0, 25, 50, 75, 100]): MintSheetPill {
-                    property <int> cols: root.sheet.percentage-step >= 30 ? 4 : 5;
-                    property <length> gap: 8px;
-                    property <length> pill-w: (parent.width - (self.cols - 1) * self.gap) / self.cols;
-                    x: i * (self.pill-w + self.gap);
-                    y: 26px;
-                    width: self.pill-w;
-                    label: pct == 0 ? "Off" : (pct + "%");
-                    active: pct == 0 ? !root.sheet-lit : (root.sheet-lit && abs(root.shown-level - pct) <= 10);
-                    tint: Theme.cool;
-                    still: root.still || Theme.is-night;
-                    clicked => {
-                        root.opt-level = pct;
-                        root.level-dirty = true;
-                        root.opt-on = pct > 0;
-                        root.on-dirty = true;
-                        if pct == 0 {
-                            root.send-command("off", "");
-                        } else {
-                            root.send-command("set_percentage", "" + pct);
-                        }
-                    }
-                }
-
-                if root.fan-modes.length > 0: Rectangle {
-                    x: 0;
-                    y: 96px;
-                    width: parent.width;
-                    height: parent.height - 96px;
-
-                    Text {
-                        x: 0;
-                        y: 0;
-                        width: parent.width;
-                        height: 20px;
-                        text: "PRESET";
-                        font-size: 13px;
-                        font-weight: 600;
-                        letter-spacing: 1.2px;
-                        color: Theme.idle-ink;
-                        vertical-alignment: center;
-                    }
-                    for mode[i] in root.fan-modes: MintSheetPill {
-                        property <int> cols: root.fan-modes.length <= 4 ? max(1, root.fan-modes.length) : 3;
-                        property <length> gap: 8px;
-                        property <length> pill-w: (parent.width - (self.cols - 1) * self.gap) / self.cols;
-                        x: mod(i, self.cols) * (self.pill-w + self.gap);
-                        y: 26px + floor(i / self.cols) * 52px;
-                        width: self.pill-w;
-                        label: root.pretty-mode(mode);
-                        active: root.active-fan == mode;
-                        tint: Theme.cool;
-                        still: root.still || Theme.is-night;
-                        clicked => {
-                            root.opt-fan = mode;
-                            root.fan-dirty = true;
-                            root.send-command("set_fan_mode", mode);
-                        }
-                    }
-                }
-            }
-
-            // ---- COVER CONTROLS ----
-            if root.is-cover: Rectangle {
-                width: parent.width;
-                height: parent.height;
-
-                Text {
-                    x: 0;
-                    y: 0;
-                    width: parent.width;
-                    height: 20px;
-                    text: "POSITION";
-                    font-size: 13px;
-                    font-weight: 600;
-                    letter-spacing: 1.2px;
-                    color: Theme.idle-ink;
-                    vertical-alignment: center;
-                }
-                HorizontalLayout {
-                    x: 0;
-                    y: 28px;
-                    width: parent.width;
-                    height: 56px;
-                    spacing: 12px;
-
-                    for action[i] in ["open", "stop", "close"]: Rectangle {
-                        property <bool> lit: (action == "open" && root.shown-level == 100)
-                            || (action == "close" && (root.sheet.supports-position ? root.shown-level == 0 : !root.sheet.on));
-                        border-radius: 10px;
-                        background: self.lit
-                            ? (cov-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent)
-                            : (cov-touch.pressed ? Theme.raised-bg : Theme.panel-alt);
-
-                        Text {
-                            width: parent.width;
-                            height: parent.height;
-                            text: action == "open" ? "Open" : action == "stop" ? "Stop" : parent.lit ? "Closed" : "Close";
-                            font-size: 19px;
-                            font-weight: parent.lit ? 600 : 500;
-                            color: parent.lit ? Theme.on-accent : Theme.ink-white;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        cov-touch := TouchArea {
+                        TouchArea {
                             enabled: root.sheet.available;
+                            accessible-role: button;
+                            accessible-label: rgb ? [@tr("Amber"), @tr("Coral"), @tr("Pink"), @tr("Purple"), @tr("Blue"), @tr("Green")][i]
+                                : swatch.kelvin + " K";
+                            accessible-checkable: true; accessible-checked: swatch.chosen;
                             clicked => {
+                                if (!root.sheet.available) { return; }
                                 Feedback.tap();
-                                root.send-command(action, "");
+                                root.opt-on = true;
+                                root.on-dirty = true;
+                                if rgb {
+                                    root.kelvin-dirty = false;
+                                    root.pending-rgb = root.rgb-args[i];
+                                    root.send-command("on_rgb", root.pending-rgb);
+                                } else {
+                                    root.pending-rgb = "";
+                                    root.opt-kelvin = swatch.kelvin;
+                                    root.kelvin-dirty = true;
+                                    root.send-command("on_kelvin", "" + swatch.kelvin);
+                                }
                             }
+                            accessible-action-default => { self.clicked(); }
                         }
                     }
+                }
+            }
+            if root.is-fan: speeds := Rectangle {
+                property <int> steps: root.sheet.percentage-step >= 30 ? 3 : 4;
+                for i in (speeds.steps + 1): ShellKey {
+                    property <int> pct: i == parent.steps ? 100 : floor(100 * i / parent.steps);
+                    property <bool> selected: i == 0 ? !root.sheet-lit
+                        : root.sheet-lit && abs(root.shown-level - self.pct) <= 10;
+                    width: (parent.width - parent.steps * 8px) / (parent.steps + 1);
+                    x: (root.rtl ? parent.steps - i : i) * (self.width + 8px);
+                    y: 0px; height: 76px; label: i == 0 ? root.tri("Off","כבוי","Выкл.") : self.pct + "%";
+                    checkable: true; checked: self.selected;
+                    type-size: 24px; action-key: root.sheet.id;
+                    fill: self.selected ? Theme.sky : Theme.track-bg;
+                    ink: self.selected ? Theme.sky-ink : Theme.ink-white;
+                    activated => { root.set-level(self.pct); }
+                }
+                if root.fan-modes.length > 0: MintModeGroup {
+                    x: 0px; width: parent.width; y: 96px;
+                    label: root.tri("Preset", "מצב", "Режим");
+                    tone: "sky"; modes: root.fan-modes;
+                    active-id: root.active-fan; usable: root.sheet.available; still: root.still;
+                    display-name(mode) => { root.pretty-mode(mode) }
+                    mode-picked(mode) => {
+                        root.opt-fan = mode;
+                        root.fan-dirty = true;
+                        root.send-command("set_fan_mode", mode);
+                    }
+                }
+            }
+            if root.is-cover: Rectangle {
+                for action[i] in ["open", "stop", "close"]: ShellKey {
+                    property <bool> selected: (action == "open" && (root.sheet.supports-position ? root.shown-level == 100 : root.sheet.on))
+                        || (action == "close" && (root.sheet.supports-position ? root.shown-level == 0 : !root.sheet.on));
+                    width: (parent.width - 24px) / 3; height: 76px;
+                    x: (root.rtl ? 2 - i : i) * (self.width + 12px);
+                    label: action == "open" ? root.tri("Open","פתיחה","Открыть")
+                        : action == "stop" ? root.tri("Stop","עצירה","Стоп") : root.tri("Close","סגירה","Закрыть");
+                    name: action == "close" ? self.label + " " + root.sheet.name : self.label;
+                    checkable: action != "stop"; checked: self.selected;
+                    action-key: root.sheet.id;
+                    type-size: 25px; fill: self.selected ? Theme.butter : Theme.track-bg;
+                    ink: self.selected ? Theme.butter-ink : Theme.ink-white;
+                    activated => { root.send-command(action, ""); }
                 }
             }
         }
@@ -1883,7 +1513,7 @@ component MintDeviceSheet inherits Rectangle {
     if root.portrait: TouchArea {
         x: card.x;
         y: root.is-climate ? (parent.height - card.height) / 2 : parent.height - card.height - 24px;
-        width: card.width - 84px;
+        width: card.width - 104px;
         height: root.is-climate && !root.show-modes ? 248px : 84px;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
@@ -1976,9 +1606,6 @@ export component QuackMintHomeApp inherits Rectangle {
     in property <string> confirm-cancel: "Cancel";
     in property <string> lock-word: "Lock";
     in property <string> unlock-word: "Unlock";
-    // Cap rendered tiles per page (<= 16) so 120+ HA entities stay <16 ms per UI tick.
-    in property <int> page-size: 16;
-    in-out property <int> page-index: 0;
     in property <MintControlSheet> control-sheet;
     in property <[string]> sheet-hvac-modes: [];
     in property <[string]> sheet-fan-modes: [];
@@ -2001,40 +1628,54 @@ export component QuackMintHomeApp inherits Rectangle {
     property <bool> ready: root.connection == "ready";
     property <bool> empty: root.ready && root.devices.length == 0;
     property <bool> has-scenes: root.ready && root.scenes.length > 0;
-    property <bool> filters-open: false;
-    property <bool> has-filter-bar: root.ready && root.filters-open;
-    property <bool> scenes-open;
-    property <bool> show-scenes: root.has-scenes && (root.scenes-open || root.scene-undo-receipt != "");
+    in-out property <string> picker;
+    property <bool> browsing: root.selected-room != "" || root.browse-favorites;
+    property <bool> browse-favorites;
+    property <bool> has-filter-bar: root.ready && root.browsing;
+    property <bool> overview: !root.browsing;
     property <bool> all-devices: root.selected-room == "__all__";
-    property <bool> overview: !root.all-devices && root.clamped-page == 0
-        && !(root.filters-open && root.page-tile-count > 3);
+    property <bool> specific-room: root.selected-room != "" && !root.selected-room.starts-with("__");
+    function choose-room(room: string, browsing: bool) {
+        root.grid-scroll-y = 0px;
+        root.picker = "";
+        root.browse-favorites = room == "" && browsing;
+        root.selected-room = room;
+        root.room-selected(room);
+    }
     property <string> room-label: root.selected-room == "" || root.all-devices ? @tr("Rooms")
         : root.selected-room == "__active__" ? root.active-label
         : root.selected-room == "__recent__" ? root.recent-label : root.selected-room;
     property <bool> show-presence-strip: root.guest-available || root.people.length > 0 || root.guest-mode;
     property <bool> portrait: root.width < root.height;
-    property <int> safe-page-size: root.portrait ? min(8, clamp(root.page-size, 4, 24)) : clamp(root.page-size, 4, 24);
-    property <int> total-pages: max(1, ceil(root.devices.length / root.safe-page-size));
-    property <int> clamped-page: clamp(root.page-index, 0, root.total-pages - 1);
-    property <int> page-start: root.clamped-page * root.safe-page-size;
-    property <int> page-tile-count: clamp(root.devices.length - root.page-start, 0, root.safe-page-size);
-    property <int> grid-cols: 2;
+    // Buttons and scrolling use the same viewports. The overview has three
+    // favorites, followed by a grid of six devices in landscape or eight in portrait.
+    property <int> grid-cols: root.portrait ? 2 : 3;
+    property <int> grid-rows: root.portrait ? 4 : 2;
+    property <int> per-page: root.grid-cols * root.grid-rows;
+    property <int> featured-count: root.overview ? min(3, root.devices.length) : 0;
+    property <int> total-pages: max(1, (root.overview ? 1 : 0)
+        + ceil((root.devices.length - root.featured-count) / root.per-page));
+    property <length> page-step: root.grid-h + root.tile-gap;
+    property <length> grid-scroll-y: 0px;
+    property <float> scroll-page: clamp(-root.grid-scroll-y / root.page-step, 0, root.total-pages - 1);
     property <length> band-x: 36px;
     property <length> band-w: root.width - root.band-x * 2;
     property <length> tile-gap: 18px;
-    property <length> tile-w: (root.band-w - root.tile-gap) / 2;
-    property <length> tile-h: max(162px, (root.grid-h - 2 * root.tile-gap) / 3);
-    property <length> presence-y: root.height - 100px;
-    property <length> grid-y: 110px + (root.show-scenes ? 64px : 0px) + (root.has-filter-bar ? 60px : 0px);
+    property <length> tile-w: (root.band-w - (root.grid-cols - 1) * root.tile-gap) / root.grid-cols;
+    property <length> tile-h: root.page-step / root.grid-rows - root.tile-gap;
+    property <length> presence-y: root.height - 108px;
+    property <length> grid-y: root.has-filter-bar ? 192px : 110px;
     property <length> grid-h: root.presence-y - 24px - root.grid-y;
-    property <length> feature-w: root.portrait || root.page-tile-count < 2 ? root.band-w : (root.band-w - root.tile-gap) * 0.57;
-    property <length> feature-h: !root.portrait || root.page-tile-count < 2 ? root.grid-h : (root.grid-h - root.tile-gap) * 0.59;
+    property <length> feature-w: root.portrait || root.featured-count < 2 ? root.band-w : (root.band-w - root.tile-gap) * 0.57;
+    property <length> feature-h: !root.portrait || root.featured-count < 2 ? root.grid-h : (root.grid-h - root.tile-gap) * 0.59;
     property <length> neighbor-w: root.portrait
-        ? (root.page-tile-count > 2 ? root.tile-w : root.band-w)
+        ? (root.featured-count > 2 ? root.tile-w : root.band-w)
         : root.band-w - root.feature-w - root.tile-gap;
     property <length> neighbor-h: root.portrait ? root.grid-h - root.feature-h - root.tile-gap
-        : root.page-tile-count > 2 ? (root.grid-h - root.tile-gap) / 2 : root.grid-h;
-    changed page-index => { root.grid-scroll-y = 0px; }
+        : root.featured-count > 2 ? (root.grid-h - root.tile-gap) / 2 : root.grid-h;
+    changed total-pages => {
+        root.grid-scroll-y = clamp(root.grid-scroll-y, -(root.total-pages - 1) * root.page-step, 0px);
+    }
     changed overview => { root.grid-scroll-y = 0px; }
     changed portrait => {
         root.sheet-snapped = true;
@@ -2042,7 +1683,7 @@ export component QuackMintHomeApp inherits Rectangle {
         root.grid-scroll-y = 0px;
     }
     changed mount-device-tiles => {
-        if !root.mount-device-tiles { root.presence-open = false; }
+        if !root.mount-device-tiles { root.picker = ""; root.confirm-open = false; }
     }
 
     // Inline error toast surfaced immediately when a Home command fails.
@@ -2055,7 +1696,7 @@ export component QuackMintHomeApp inherits Rectangle {
     }
 
     // Lock confirm sheet.
-    property <bool> confirm-open: false;
+    in-out property <bool> confirm-open: false;
     property <string> confirm-id;
     property <int> confirm-index: -1;
     property <string> confirm-name;
@@ -2078,279 +1719,135 @@ export component QuackMintHomeApp inherits Rectangle {
 
     in property <string> clock;
     AppHeader {
-        title: root.title; clock: root.total-pages > 1 || root.portrait ? "" : root.clock;
+        title: root.title;
+        clock: root.total-pages > 1 || root.portrait || root.error-toast-visible ? "" : root.clock;
         rtl: root.rtl; show-talk: true; talk-label: root.talk-label;
         talk-clicked => { root.talk-clicked(); }
         back => { root.back(); }
     }
-    if root.ready: QuackBentoCard {
-        property <length> inset: root.total-pages > 1 ? 290px : root.portrait || root.clock == "" ? 104px : 230px;
+    if root.ready && !root.browsing && !root.error-toast-visible: QuackBentoCard {
+        property <length> inset: root.total-pages > 1 ? 344px : root.portrait || root.clock == "" ? 104px : 230px;
         x: root.rtl ? self.inset : parent.width - self.inset - self.width;
-        y: 14px; width: min(270px, max(156px, room-name.preferred-width + 70px));
-        height: 60px; radius: 14px; role: root.filters-open ? "butter" : "panel-alt";
+        y: 12px; width: min(270px, max(156px, room-name.preferred-width + 70px));
+        height: 64px; radius: 14px; role: root.picker == "rooms" ? "butter" : "panel-alt";
         still: root.still; interactive: true; accessible-name: @tr("Rooms"); bordered: false;
-        clicked => { root.filters-open = !root.filters-open; root.scenes-open = false; }
+        clicked => { root.picker = "rooms"; }
         room-name := Text {
             x: root.rtl ? 44px : 14px; width: parent.width - 58px;
             text: root.room-label; horizontal-alignment: center; vertical-alignment: center;
             color: parent.surface-ink; font-size: 24px; font-weight: 700; overflow: elide;
         }
         Path {
-            x: root.rtl ? 17px : parent.width - 35px; y: 20px;
+            x: root.rtl ? 17px : parent.width - 35px; y: 22px;
             width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
-            commands: root.filters-open ? "M4 16l8-8 8 8" : "M4 8l8 8 8-8";
+            commands: root.picker == "rooms" ? "M4 16l8-8 8 8" : "M4 8l8 8 8-8";
             stroke: parent.surface-ink; stroke-width: 2px; fill: transparent;
         }
     }
 
-    // Compact pagination controls (top-right, visible only when devices exceed one page).
-    if root.ready && root.total-pages > 1: HorizontalLayout {
-        x: root.rtl ? 104px : parent.width - self.preferred-width - 104px;
-        y: 22px;
-        width: self.preferred-width;
-        height: 44px;
-        spacing: 8px;
-
-        Rectangle {
-            width: 44px;
-            height: 44px;
-            border-radius: 10px;
-            background: prev-touch.pressed && root.clamped-page > 0 ? Theme.raised-bg : Theme.panel-alt;
-            opacity: root.clamped-page > 0 ? 1.0 : 0.35;
-            Text {
-                width: parent.width;
-                height: parent.height;
-                text: "‹";
-                font-size: 24px;
-                font-weight: 500;
-                color: Theme.ink-white;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            prev-touch := TouchArea {
-                enabled: root.clamped-page > 0;
-                clicked => {
-                    Feedback.tap();
-                    root.page-index = max(0, root.clamped-page - 1);
-                }
-            }
-        }
-
+    if root.ready && root.total-pages > 1 && !root.error-toast-visible: Rectangle {
+        x: root.rtl ? 104px : parent.width - self.width - 104px;
+        y: 12px; width: 224px; height: 64px;
         Text {
-            width: 64px;
-            height: 44px;
-            text: (root.clamped-page + 1) + " / " + root.total-pages;
-            font-family: "DM Sans Tnum";
-            font-size: 17px;
-            font-weight: 500;
+            x: 64px; width: 96px; height: parent.height;
+            text: (round(root.scroll-page) + 1) + " / " + root.total-pages;
+            font-family: "DM Sans Tnum"; font-size: 20px; font-weight: 500;
             color: Theme.idle-ink;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+            horizontal-alignment: center; vertical-alignment: center;
         }
-
-        Rectangle {
-            width: 44px;
-            height: 44px;
-            border-radius: 10px;
-            background: next-touch.pressed && root.clamped-page + 1 < root.total-pages ? Theme.raised-bg : Theme.panel-alt;
-            opacity: root.clamped-page + 1 < root.total-pages ? 1.0 : 0.35;
-            Text {
-                width: parent.width;
-                height: parent.height;
-                text: "›";
-                font-size: 24px;
-                font-weight: 500;
-                color: Theme.ink-white;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            next-touch := TouchArea {
-                enabled: root.clamped-page + 1 < root.total-pages;
-                clicked => {
-                    Feedback.tap();
-                    root.page-index = min(root.total-pages - 1, root.clamped-page + 1);
-                }
-            }
+        for step in [-1, 1]: ShellKey {
+            property <bool> left-key: (step < 0) != root.rtl;
+            x: self.left-key ? 0px : parent.width - self.width;
+            width: 64px; height: parent.height; fill: Theme.panel-alt;
+            glyph: self.left-key ? Icons.chevron-left-40 : Icons.chevron-right-28;
+            glyph-size: 38px;
+            name: step < 0 ? root.tri("Previous page", "העמוד הקודם", "Предыдущая страница")
+                : root.tri("Next page", "העמוד הבא", "Следующая страница");
+            property <int> target: step < 0 ? ceil(root.scroll-page) - 1 : floor(root.scroll-page) + 1;
+            enabled: self.target >= 0 && self.target < root.total-pages;
+            opacity: self.enabled ? 1 : 0.35;
+            activated => { root.grid-scroll-y = -self.target * root.page-step; }
         }
     }
 
-    pure function scene-option(index: int) -> QuackSegmentOption {
-        if index >= root.scenes.length { return { id: "", label: "" }; }
-        let scene = root.scenes[index];
-        return { id: scene.id, label: scene.name };
-    }
-    pure function scene-active(index: int) -> bool {
-        return index < root.scenes.length && root.scenes[index].active;
-    }
-
-    if root.show-scenes: Flickable {
-        x: root.band-x;
-        y: 96px;
-        width: root.band-w - (root.scene-undo-receipt != "" ? 124px : 0px);
-        height: 52px;
-        content-width: max(self.width, scene-row.preferred-width);
-        scene-row := HorizontalLayout {
-            x: 0px; y: 0px; width: self.preferred-width;
-            height: 52px;
-            spacing: 8px;
-            for group in ceil(root.scenes.length / 4): MintModeRow {
-                property <int> start: group * 4;
-                property <int> remaining: min(4, root.scenes.length - self.start);
-                options: self.remaining == 1 ? [root.scene-option(self.start)]
-                    : self.remaining == 2 ? [root.scene-option(self.start), root.scene-option(self.start + 1)]
-                    : self.remaining == 3 ? [root.scene-option(self.start), root.scene-option(self.start + 1), root.scene-option(self.start + 2)]
-                    : [root.scene-option(self.start), root.scene-option(self.start + 1), root.scene-option(self.start + 2), root.scene-option(self.start + 3)];
-                observed-id: root.scene-active(self.start) ? root.scenes[self.start].id
-                    : root.scene-active(self.start + 1) ? root.scenes[self.start + 1].id
-                    : root.scene-active(self.start + 2) ? root.scenes[self.start + 2].id
-                    : root.scene-active(self.start + 3) ? root.scenes[self.start + 3].id : "";
-                equal-width: false;
-                tone: "orange";
-                still: root.still || Theme.is-night;
-                selected(id) => {
-                    self.selected-id = self.observed-id;
-                    root.scene-activated(id);
-                }
-            }
-        }
-    }
-    if root.has-scenes && root.scene-undo-receipt != "": QuackBentoCard {
-        x: root.band-x + root.band-w - self.width;
-        y: 96px;
-        width: 116px;
-        height: 52px;
-        radius: Grid.control-radius;
-        role: "raised";
-        interactive: true;
-        still: root.still || Theme.is-night;
-        accessible-name: root.undo-label;
-        clicked => { root.undo-scene(root.scene-undo-receipt); }
-        Text {
-            text: root.undo-label;
-            color: Theme.ink-white;
-            font-size: 18px;
-            font-weight: 700;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-    }
-
-    // ---- Band 2: Typographic Underlined Room Filter Tabs ----
     if root.has-filter-bar: Rectangle {
-        x: root.band-x;
-        y: root.show-scenes ? 166px : 96px;
-        width: root.band-w;
-        height: 45px;
-
-        Rectangle {
-            x: 0;
-            y: parent.height - 1px;
-            width: parent.width;
-            height: 1px;
-            background: Theme.track-border;
-        }
-
-        Flickable {
-            x: 0;
-            y: 0;
-            width: parent.width;
-            height: 44px;
-            content-width: max(self.width, room-row.preferred-width);
-            room-row := HorizontalLayout {
-                height: 44px;
-                spacing: 16px;
-                MintChip {
-                    label: root.favorites-label;
-                    active: root.selected-room == "";
-                    clicked => {
-                        root.page-index = 0;
-                        root.grid-scroll-y = 0px;
-                        root.selected-room = "";
-                        root.room-selected("");
-                    }
-                }
-                MintChip {
-                    label: root.active-label;
-                    active: root.selected-room == "__active__";
-                    clicked => {
-                        root.page-index = 0;
-                        root.grid-scroll-y = 0px;
-                        root.selected-room = "__active__";
-                        root.room-selected("__active__");
-                    }
-                }
-                MintChip {
-                    label: root.recent-label;
-                    active: root.selected-room == "__recent__";
-                    clicked => {
-                        root.page-index = 0;
-                        root.grid-scroll-y = 0px;
-                        root.selected-room = "__recent__";
-                        root.room-selected("__recent__");
-                    }
-                }
-                for r in root.rooms: MintChip {
-                    label: r.name;
-                    active: root.selected-room == r.id;
-                    clicked => {
-                        root.page-index = 0;
-                        root.grid-scroll-y = 0px;
-                        root.selected-room = r.id;
-                        root.room-selected(r.id);
-                    }
-                }
+        x: root.band-x; y: 96px; width: root.band-w; height: 78px;
+        background: Theme.track-bg; border-radius: Grid.tile-radius;
+        for id[i] in ["__all__", "", "__active__", "__recent__", "rooms"]: ShellKey {
+            property <bool> selected: id == "rooms" ? root.specific-room : root.selected-room == id;
+            width: (parent.width - 32px) / 5; height: 66px; y: 6px;
+            x: 6px + (root.rtl ? 4 - i : i) * (self.width + 5px);
+            label: i == 0 ? root.tri("All","הכול","Все") : i == 1 ? root.tri(root.favorites-label,"מועדפים","Избранное")
+                : i == 2 ? root.tri(root.active-label,"פעילים","Активные")
+                : i == 3 ? root.tri(root.recent-label,"אחרונים","Недавние")
+                : root.specific-room ? root.room-label : root.tri("Rooms","חדרים","Комнаты");
+            name: i == 4 ? "Rooms" : self.label;
+            checkable: true; checked: self.selected;
+            type-size: root.portrait ? 21px : 24px; border-radius: Grid.control-radius;
+            ink: self.selected ? Theme.butter-ink : Theme.idle-ink;
+            fill: self.selected ? Theme.butter : transparent;
+            activated => {
+                if (id == "rooms") { root.picker = "rooms"; }
+                else { root.choose-room(id, true); }
             }
         }
     }
 
-    property <length> grid-scroll-y: 0px;
-
-    if root.ready && root.page-tile-count > 0: Flickable {
+    // Flickable delays a press until it can distinguish a tap from a scroll. Keep
+    // it with this page's model so a replacement cannot inherit a pending tap.
+    // Live level and power readbacks update rows in place and keep the gesture.
+    for list in (root.ready && !root.empty
+        ? [{ tiles: root.devices, overview: root.overview, columns: root.grid-cols }] : []): Flickable {
         x: root.band-x;
         y: root.grid-y;
         width: root.band-w;
         height: root.grid-h;
         content-y <=> root.grid-scroll-y;
-        property <int> regular-count: max(0, root.page-tile-count - (root.overview ? 3 : 0));
-        content-height: max(self.height, (root.overview ? root.grid-h + root.tile-gap : 0px)
-            + ceil(self.regular-count / root.grid-cols) * (root.tile-h + root.tile-gap) - root.tile-gap);
-        for slot in (root.mount-device-tiles ? root.page-tile-count : 0): MintDeviceTile {
-            property <int> dev-idx: root.page-start + slot;
-            property <MintDevice> dev: root.devices[self.dev-idx];
-            property <bool> neighbor: root.overview && slot > 0 && slot < 3;
-            property <int> regular: slot - (root.overview ? 3 : 0);
-            property <length> leading: self.featured ? 0px : self.neighbor
-                ? (root.portrait ? (slot - 1) * (root.tile-w + root.tile-gap) : root.feature-w + root.tile-gap)
-                : mod(self.regular, root.grid-cols) * (root.tile-w + root.tile-gap);
-            featured: root.overview && slot == 0;
-            rtl: root.rtl;
-            width: self.featured ? root.feature-w : self.neighbor ? root.neighbor-w : root.tile-w;
-            height: self.featured ? root.feature-h : self.neighbor ? root.neighbor-h : root.tile-h;
-            x: root.rtl ? root.band-w - self.width - self.leading : self.leading;
-            y: self.featured ? 0px : self.neighbor
-                ? (root.portrait ? root.feature-h + root.tile-gap : (slot - 1) * (root.neighbor-h + root.tile-gap))
-                : (root.overview ? root.grid-h + root.tile-gap : 0px)
-                    + floor(self.regular / root.grid-cols) * (root.tile-h + root.tile-gap);
-            tile: self.dev;
-            still: root.still || Theme.is-night;
-            locks-controllable: root.locks-controllable;
-            toggled(id) => { root.device-toggled(id); }
-            power-toggled(id, next-on) => {
-                root.device-command(id, next-on ? "on" : "off", "");
-            }
-            failed(name) => {
-                root.error-toast-text = "Couldn't update " + name;
-                root.error-toast-visible = true;
-                error-toast-timer.restart();
-            }
-            controls-opened(id) => { root.device-sheet-opened(id); }
-            level-changed(id, level) => { root.device-level-changed(id, level); }
-            lock-requested(id) => {
-                root.confirm-index = self.dev-idx;
-                root.confirm-id = id;
-                root.confirm-name = self.dev.name;
-                root.confirm-locked-now = self.dev.on;
-                root.confirm-open = true;
+        content-height: root.total-pages * root.page-step - root.tile-gap;
+        // Mount only the pages intersecting the viewport, at most 16 tiles.
+        for index in root.total-pages: page := Rectangle {
+            y: index * root.page-step; width: parent.width; height: root.grid-h;
+            visible: self.y + root.grid-scroll-y < root.grid-h && self.y + root.grid-scroll-y > -self.height;
+            property <bool> featured: list.overview && index == 0;
+            property <int> start: index == 0 ? 0
+                : root.featured-count + (index - (list.overview ? 1 : 0)) * root.per-page;
+            property <int> count: self.featured ? root.featured-count : min(root.per-page, list.tiles.length - self.start);
+            for slot in (root.mount-device-tiles && page.visible ? page.count : 0): MintDeviceTile {
+                property <int> dev-idx: page.start + slot;
+                property <MintDevice> dev: list.tiles[self.dev-idx];
+                property <bool> neighbor: page.featured && slot > 0;
+                property <length> leading: self.featured ? 0px : self.neighbor
+                    ? (root.portrait ? (slot - 1) * (root.tile-w + root.tile-gap) : root.feature-w + root.tile-gap)
+                    : mod(slot, list.columns) * (root.tile-w + root.tile-gap);
+                featured: page.featured && slot == 0;
+                rtl: root.rtl;
+                width: self.featured ? root.feature-w : self.neighbor ? root.neighbor-w : root.tile-w;
+                height: self.featured ? root.feature-h : self.neighbor ? root.neighbor-h : root.tile-h;
+                x: root.rtl ? root.band-w - self.width - self.leading : self.leading;
+                y: self.featured ? 0px : self.neighbor
+                    ? (root.portrait ? root.feature-h + root.tile-gap : (slot - 1) * (root.neighbor-h + root.tile-gap))
+                    : floor(slot / list.columns) * (root.tile-h + root.tile-gap);
+                tile: self.dev;
+                still: root.still || Theme.is-night;
+                locks-controllable: root.locks-controllable;
+                toggled(id) => { root.device-toggled(id); }
+                power-toggled(id, next-on) => {
+                    root.device-command(id, next-on ? "on" : "off", "");
+                }
+                failed(name) => {
+                    root.error-toast-text = root.tri("Couldn’t update ", "העדכון נכשל עבור ", "Не удалось обновить ") + name;
+                    root.error-toast-visible = true;
+                    error-toast-timer.restart();
+                }
+                controls-opened(id) => { root.device-sheet-opened(id); }
+                level-changed(id, level) => { root.device-level-changed(id, level); }
+                lock-requested(id) => {
+                    root.confirm-index = self.dev-idx;
+                    root.confirm-id = id;
+                    root.confirm-name = self.dev.name;
+                    root.confirm-locked-now = self.dev.on;
+                    root.confirm-open = true;
+                }
             }
         }
     }
@@ -2376,81 +1873,147 @@ export component QuackMintHomeApp inherits Rectangle {
             : root.selected-room != "" ? root.empty-room-hint : root.empty-hint;
         action: root.connection == "reauth" ? root.reauth-action
             : root.connection == "offline" ? root.offline-action
-            : "";
+            : root.empty && root.rooms.length > 0 ? root.tri("Choose a room", "בחירת חדר", "Выберите комнату")
+            : root.empty && !root.all-devices ? root.tri("All devices", "כל המכשירים", "Все устройства") : "";
         action-clicked => {
             if root.connection == "reauth" {
                 root.reauth-clicked();
+            } else if root.connection == "ready" && root.empty {
+                if (root.rooms.length > 0) { root.picker = "rooms"; } else { root.choose-room("__all__", true); }
             } else {
                 root.retry-clicked();
             }
         }
     }
 
-    // Keep only the three destinations visible. Guest controls live with household presence.
-    property <bool> presence-open: false;
-    if root.ready: Rectangle {
-        x: root.band-x; y: root.presence-y; width: root.band-w; height: 70px;
+    // Use the companion's destination order: icon, name, reported value, action.
+    if root.ready: destinations := Rectangle {
+        x: root.band-x; y: root.presence-y; width: root.band-w; height: 80px;
+        property <int> count: 1 + (root.has-scenes ? 1 : 0) + (root.show-presence-strip ? 1 : 0);
+        property <length> button-w: (self.width - (self.count - 1) * 16px) / self.count;
         if root.has-scenes: MintAction {
+            width: destinations.button-w; height: parent.height;
             x: root.rtl ? parent.width - self.width : 0px;
-            width: 194px; height: parent.height;
-            label: root.tri("Scenes", "תרחישים", "Сцены");
-            glyph: QuackIcons.sparkle;
-            still: root.still; selected: root.show-scenes;
-            role: self.selected ? "butter" : "panel-alt";
-            clicked => { root.scenes-open = !root.scenes-open; root.filters-open = false; }
+            label: root.tri("Scenes", "תרחישים", "Сцены"); glyph: QuackIcons.sparkle;
+            still: root.still; selected: root.picker == "scenes"; role: self.selected ? "butter" : "panel-alt";
+            clicked => { root.picker = "scenes"; }
         }
         MintAction {
-            property <length> inset: root.has-scenes ? 204px : 0px;
+            property <length> inset: root.has-scenes ? destinations.button-w + 16px : 0px;
             x: root.rtl ? parent.width - self.width - self.inset : self.inset;
-            width: root.portrait ? 245px : 280px; height: parent.height;
-            label: root.all-devices ? root.tri("Overview", "מבט כללי", "Обзор")
-                : root.portrait ? root.tri("Devices", "מכשירים", "Устройства")
+            width: destinations.button-w; height: parent.height;
+            label: root.browsing ? root.tri("Overview", "מבט כללי", "Обзор")
                 : root.tri("All devices", "כל המכשירים", "Все устройства");
-            glyph: root.all-devices ? QuackIcons.home-house : QuackIcons.view-switch;
-            selected: root.all-devices; still: root.still;
-            clicked => {
-                root.page-index = 0;
-                root.grid-scroll-y = 0px;
-                root.filters-open = false;
-                root.scenes-open = false;
-                root.selected-room = root.all-devices ? "" : "__all__";
-                root.room-selected(root.selected-room);
+            glyph: root.browsing ? QuackIcons.home-house : QuackIcons.view-switch;
+            still: root.still; role: "panel-alt";
+            clicked => { root.choose-room(root.browsing ? "" : "__all__", !root.browsing); }
+        }
+        if root.show-presence-strip: MintAction {
+            x: root.rtl ? 0px : parent.width - self.width;
+            width: destinations.button-w; height: parent.height;
+            label: root.tri(root.presence-label, "מי בבית", "Кто дома");
+            glyph: QuackIcons.person;
+            still: root.still; selected: root.guest-mode || root.picker == "people";
+            role: self.selected ? "butter" : "panel-alt";
+            clicked => { root.picker = "people"; }
+        }
+    }
+    if root.ready && root.picker != "": chooser := Rectangle {
+        background: Theme.scrim;
+        property <bool> room: root.picker == "rooms";
+        property <bool> people: root.picker == "people";
+        property <bool> guest: self.people && (root.guest-available || root.guest-mode);
+        property <int> rows: self.room ? root.rooms.length + 1 : self.people ? max(1, root.people.length) : root.scenes.length;
+        TouchArea { clicked => { root.picker = ""; } }
+        chooser-card := Rectangle {
+            width: min(864px, root.band-w);
+            height: min(root.height - 100px, 132px + chooser.rows * 96px + (chooser.guest ? 112px : 0px));
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            background: Theme.panel; border-radius: Grid.card-radius; border-color: Theme.rule-top; border-width: 1px;
+            TouchArea {}
+            Text {
+                x: root.rtl ? 106px : 30px; y: 18px; width: parent.width - 136px; height: 70px;
+                text: chooser.room ? root.tri("Rooms", "חדרים", "Комнаты")
+                    : chooser.people ? root.tri(root.presence-label, "מי בבית", "Кто дома")
+                    : root.tri("Scenes", "תרחישים", "Сцены");
+                color: Theme.ink-white; font-size: 34px; font-weight: 700;
+                horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
+            }
+            ShellKey {
+                x: root.rtl ? 22px : parent.width - self.width - 22px; y: 18px; width: 70px; height: 70px;
+                glyph: Icons.close-36; glyph-size: 32px; name: root.tri("Close","סגירה","Закрыть");
+                activated => { root.picker = ""; }
+            }
+            for choices in [{ rooms: root.rooms, scenes: root.scenes }]: Flickable {
+                x: 22px; y: 110px; width: parent.width - 44px;
+                height: parent.height - 134px - (chooser.guest ? 112px : 0px);
+                content-height: max(self.height, chooser.rows * 96px - 12px);
+                if chooser.room: Rectangle {
+                    width: parent.width; height: (choices.rooms.length + 1) * 96px;
+                    HomeChoice {
+                        y: 0px; width: parent.width; rtl: root.rtl; selected: !root.specific-room;
+                        label: root.tri("All rooms","כל החדרים","Все комнаты"); icon: QuackIcons.home-house;
+                        picked => { root.choose-room("__all__", true); }
+                    }
+                    for room[i] in choices.rooms: HomeChoice {
+                        y: (i + 1) * 96px; width: parent.width;
+                        label: room.name; identity: room.id; selected: room.id == root.selected-room;
+                        rtl: root.rtl; icon: QuackIcons.home-house;
+                        picked => { root.choose-room(room.id, true); }
+                    }
+                }
+                if root.picker == "scenes": Rectangle {
+                    width: parent.width; height: choices.scenes.length * 96px;
+                    for scene[i] in choices.scenes: HomeChoice {
+                        y: i * 96px; width: parent.width;
+                        label: scene.name; identity: scene.id; selected: scene.active; rtl: root.rtl;
+                        icon: QuackIcons.sparkle;
+                        picked => { root.scene-activated(scene.id); root.picker = ""; }
+                    }
+                }
+                if chooser.people: Rectangle {
+                    width: parent.width; height: max(1, root.people.length) * 96px;
+                    if root.people.length == 0: Text {
+                        height: 84px; text: root.tri("No presence information", "אין מידע על נוכחות", "Нет данных о присутствии");
+                        color: Theme.idle-ink; font-size: 24px; horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    for person[i] in root.people: HomeChoice {
+                        y: i * 96px; width: parent.width; rtl: root.rtl; icon: QuackIcons.person;
+                        label: person.name; selected: person.home; interactive: false;
+                        detail: person.home ? root.tri("At home","בבית","Дома") : root.tri("Away","מחוץ לבית","Не дома");
+                    }
+                }
+            }
+            if chooser.guest: HomeChoice {
+                x: 22px; y: parent.height - 106px; width: parent.width - 44px;
+                rtl: root.rtl; icon: QuackIcons.person;
+                label: root.tri(root.guest-label,"מצב אורחים","Гостевой режим");
+                interactive: root.guest-available; selected: root.guest-mode;
+                detail: root.guest-mode ? root.tri("On","פעיל","Вкл.") : root.tri("Off","כבוי","Выкл.");
+                identity: self.detail;
+                picked => { root.guest-mode-toggled(!root.guest-mode); }
             }
         }
     }
-    if root.show-presence-strip: MintAction {
-        x: root.rtl ? root.band-x : parent.width - self.width - root.band-x;
-        y: root.presence-y; width: root.portrait ? 82px : 270px; height: 70px;
-        label: root.tri(root.presence-label, "מי בבית", "Кто дома");
-        glyph: QuackIcons.person; icon-only: root.portrait;
-        still: root.still; selected: root.guest-mode || root.presence-open;
-        clicked => { root.presence-open = !root.presence-open; }
-    }
-    if root.presence-open: Rectangle {
-        background: Theme.scrim;
-        TouchArea { clicked => { root.presence-open = false; } }
-        QuackBentoCard {
-            property <length> guest-h: root.guest-available || root.guest-mode ? 78px : 0px;
-            x: root.rtl ? root.band-x : root.width - self.width - root.band-x;
-            y: root.presence-y - self.height - 12px; width: min(root.band-w, 560px);
-            height: min(root.height * 0.6, max(84px, root.people.length * 54px + 28px) + self.guest-h);
-            role: "panel"; still: root.still;
+    // Name the confirmed scene from the projection. The opaque receipt is only an action key.
+    if root.has-scenes && root.scene-undo-receipt != "" && root.picker == "": Rectangle {
+        x: (parent.width - self.width) / 2; y: root.presence-y - 116px;
+        width: min(root.band-w, 712px); height: 100px;
+        for scene in root.scenes: Rectangle {
+            visible: scene.active; background: Theme.panel; border-radius: Grid.card-radius;
+            border-color: Theme.rule-top; border-width: 1px;
             TouchArea {}
-            if root.people.length == 0: Text {
-                height: parent.height - parent.guest-h;
-                text: @tr("No presence information"); color: Theme.ink-white; font-size: 22px;
-                horizontal-alignment: center; vertical-alignment: center;
+            Text {
+                x: root.rtl ? 198px : 24px; width: parent.width - 222px; height: parent.height;
+                text: root.tri(scene.name + " scene applied", "התרחיש הופעל · " + scene.name, "Сценарий включён · " + scene.name);
+                horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
+                font-size: 25px; font-weight: 600; color: Theme.ink-white; overflow: elide;
             }
-            if root.people.length > 0: Flickable {
-                x: 14px; y: 14px; width: parent.width - 28px; height: parent.height - 28px - parent.guest-h;
-                content-height: root.people.length * 54px;
-                for p[i] in root.people: MintPresencePill { y: i * 54px; person: p; still: root.still; }
-            }
-            if root.guest-available || root.guest-mode: MintAction {
-                x: 16px; y: parent.height - 78px; width: parent.width - 32px; height: 62px;
-                still: root.still; interactive: root.ready && root.guest-available;
-                label: root.guest-label; glyph: QuackIcons.person; selected: root.guest-mode;
-                clicked => { root.guest-mode-toggled(!root.guest-mode); }
+            ShellKey {
+                width: 162px; height: 76px; y: 12px; x: root.rtl ? 12px : parent.width - self.width - 12px;
+                label: root.undo-label; type-size: 25px; ink: Theme.butter-ink; fill: Theme.butter;
+                action-key: root.scene-undo-receipt;
+                activated => { if (scene.active) { root.undo-scene(root.scene-undo-receipt); } }
             }
         }
     }
@@ -2532,8 +2095,8 @@ export component QuackMintHomeApp inherits Rectangle {
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2 + round((1.0 - root.lock-eff) * 14px / 1px) * 1px;
-            width: 600px;
-            height: 280px;
+            width: min(842px, parent.width - 64px);
+            height: 388px;
             transform-scale: 0.965 + 0.035 * root.lock-eff;
             opacity: clamp(root.lock-eff / 0.72, 0.0, 1.0);
             border-radius: 20px;
@@ -2543,108 +2106,90 @@ export component QuackMintHomeApp inherits Rectangle {
             TouchArea {}  // swallow taps on the card
 
             LockGlyph {
-                x: (parent.width - 36px) / 2;
-                y: 32px;
-                width: 36px;
-                height: 36px;
-                locked: !root.confirm-locked-now;
-                stroke: Theme.accent;
+                x: (parent.width - self.width) / 2; y: 34px;
+                width: 54px; height: 54px; locked: !root.confirm-locked-now;
+                stroke: Theme.timer-ink;
             }
             Text {
-                x: 40px;
-                y: 88px;
-                width: parent.width - 80px;
+                x: 32px; y: 100px; width: parent.width - 64px; height: 90px;
                 text: (root.confirm-locked-now ? root.unlock-word : root.lock-word) + " " + root.confirm-name + "?";
-                font-size: 30px;
-                color: Theme.ink-white;
-                horizontal-alignment: center;
-                wrap: word-wrap;
+                font-size: 33px; font-weight: 700; color: Theme.ink-white; wrap: word-wrap; overflow: elide;
+                horizontal-alignment: center; vertical-alignment: center;
             }
-            HorizontalLayout {
-                x: 48px;
-                y: parent.height - 88px;
-                width: parent.width - 96px;
-                height: 52px;
-                spacing: 16px;
-                Rectangle {
-                    border-radius: 10px;
-                    background: cancel-touch.pressed ? Theme.raised-bg : Theme.panel-alt;
-                    Text {
-                        text: root.confirm-cancel;
-                        font-size: 20px;
-                        font-weight: 500;
-                        color: Theme.ink-white;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    cancel-touch := TouchArea {
-                        clicked => {
+            Text {
+                x: 32px; y: 196px; width: parent.width - 64px; height: 48px;
+                text: (root.confirm-device.room != "" ? root.confirm-device.room + " · " : "")
+                    + (root.confirm-locked-now ? root.tri("Currently locked","נעול כעת","Сейчас закрыто")
+                        : root.tri("Currently unlocked","פתוח כעת","Сейчас открыто"));
+                font-size: 24px; color: Theme.idle-ink; overflow: elide;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+            ShellKey {
+                x: root.rtl ? parent.width - self.width - 28px : 28px;
+                y: 268px; width: 202px; height: 92px; type-size: 25px;
+                label: root.confirm-cancel; activated => { root.confirm-open = false; }
+            }
+            Rectangle {
+                x: root.rtl ? 28px : 248px; width: parent.width - 276px; y: 268px; height: 92px;
+                background: confirm-touch.pressed ? Theme.butter.darker(0.1) : Theme.butter;
+                border-radius: Grid.tile-radius;
+                lock-action := Text {
+                    x: 16px; width: parent.width - 32px; height: parent.height;
+                    text: (root.confirm-locked-now ? root.unlock-word : root.lock-word) + " " + root.confirm-name;
+                    font-size: 25px; font-weight: 700; color: Theme.butter-ink; wrap: word-wrap;
+                    horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                }
+                confirm-touch := TouchArea {
+                    enabled: root.lock-confirm-shown && root.lock-eff >= 0.85;
+                    accessible-role: button; accessible-label: lock-action.text;
+                    clicked => {
+                        if (root.lock-confirm-shown && root.confirm-valid) {
                             Feedback.tap();
                             root.confirm-open = false;
+                            root.lock-confirmed(root.confirm-id, !root.confirm-locked-now);
                         }
                     }
-                }
-                Rectangle {
-                    border-radius: 10px;
-                    background: ok-touch.pressed ? Theme.accent.darker(0.15) : Theme.accent;
-                    Text {
-                        text: root.confirm-locked-now ? root.unlock-word : root.lock-word;
-                        font-size: 20px;
-                        font-weight: 600;
-                        color: Theme.on-accent;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    ok-touch := TouchArea {
-                        enabled: root.lock-confirm-shown;
-                        clicked => {
-                            if (root.lock-confirm-shown && root.confirm-valid) {
-                                Feedback.tap();
-                                root.confirm-open = false;
-                                root.lock-confirmed(root.confirm-id, !root.confirm-locked-now);
-                            }
-                        }
-                    }
+                    accessible-action-default => { self.clicked(); }
                 }
             }
         }
-        if !root.lock-confirm-shown: TouchArea {}
+        TouchArea { enabled: !root.lock-confirm-shown || root.lock-eff < 0.85; }
     }
 
-    // ---- Inline Home command failure toast (self-contained inside QuackMintHomeApp) ----
-    if root.error-toast-visible && root.error-toast-text != "": Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: 22px;
-        width: clamp(toast-label.preferred-width + 52px, 240px, root.width - 120px);
-        height: 48px;
-        border-radius: 12px;
+    // The failure temporarily occupies the Rooms and pagination space. Keep
+    // Back and Talk available even with a long device name in portrait.
+    if root.error-toast-visible: Rectangle {
+        property <length> leading: max(208px, (parent.width - self.width) / 2);
+        x: root.rtl ? parent.width - self.leading - self.width : self.leading;
+        y: 8px;
+        width: clamp(toast-label.preferred-width + 112px, 298px, root.width - 312px);
+        height: 72px;
+        border-radius: Grid.control-radius;
         background: Theme.panel-alt;
         border-width: 1px;
         border-color: Theme.danger.with-alpha(0.45);
         z: 100;
 
-        Rectangle {
-            x: 16px;
-            y: (parent.height - 8px) / 2;
-            width: 8px;
-            height: 8px;
-            border-radius: 4px;
-            background: Theme.danger;
+        Icon {
+            x: root.rtl ? parent.width - 44px : 14px;
+            width: 30px; height: 30px; source: Icons.alert-circle-64; color: Theme.danger;
         }
         toast-label := Text {
-            x: 34px;
-            y: 0px;
-            width: parent.width - 48px;
-            height: parent.height;
-            text: root.error-toast-text;
-            font-size: 17px;
-            font-weight: 500;
-            color: Theme.ink-white;
-            vertical-alignment: center;
-            overflow: elide;
+            x: root.rtl ? 44px : 52px; width: parent.width - 96px; height: parent.height;
+            text: root.error-toast-text; wrap: word-wrap; max-lines: 2;
+            font-size: 23px; font-weight: 600; color: Theme.ink-white;
+            horizontal-alignment: root.rtl ? right : left;
+            vertical-alignment: center; overflow: elide;
+        }
+        Icon {
+            x: root.rtl ? 14px : parent.width - 38px;
+            width: 24px; height: 24px; source: Icons.close-36; color: Theme.idle-ink;
         }
         TouchArea {
+            accessible-role: button;
+            accessible-label: root.tri("Dismiss error", "סגירת הודעת השגיאה", "Закрыть ошибку");
             clicked => { root.error-toast-visible = false; }
+            accessible-action-default => { self.clicked(); }
         }
     }
 }

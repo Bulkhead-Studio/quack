@@ -12,6 +12,7 @@ pub struct ScreensaverAlbumView {
     pub id: String,
     pub label: String,
     pub photo_count: i32,
+    pub cover: Image,
     pub selected: bool,
     pub status: String,
     pub removable: bool,

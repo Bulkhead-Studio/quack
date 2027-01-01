@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2027 Guy Dahan
+interface:
+  display_name: "Quack Design System"
+  short_description: "Design and review Quack displays and companion screens"
+  default_prompt: "Use $quack-design to compare this Quack interaction with a proposed design and explain the principle behind each change."

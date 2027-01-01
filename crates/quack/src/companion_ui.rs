@@ -24,7 +24,7 @@ pub enum CompanionQrMsg {
         url: String,
         qr: SharedPixelBuffer<Rgba8Pixel>,
     },
-    Failed(String),
+    Failed { url: String },
 }
 
 /// Manages an `avahi-publish-service` child process advertising `_quack._tcp` on the LAN.
@@ -126,7 +126,7 @@ pub struct CompanionUiState {
     last_qr_url: Option<String>,
     last_qr_image: Option<Image>,
     last_qr_failed: Option<String>,
-    last_pending_open: bool,
+    displayed_request: Option<String>,
     last_poll: Instant,
     dirty: Arc<AtomicBool>,
     tokio_handle: tokio::runtime::Handle,
@@ -150,7 +150,7 @@ impl CompanionUiState {
             last_qr_url: None,
             last_qr_image: None,
             last_qr_failed: None,
-            last_pending_open: false,
+            displayed_request: None,
             last_poll: Instant::now() - PERIODIC_REFRESH_INTERVAL,
             dirty,
             tokio_handle,
@@ -186,6 +186,7 @@ impl CompanionUiState {
 
     fn enqueue_qr_render(&mut self, url: String) {
         self.last_qr_url = Some(url.clone());
+        self.last_qr_image = None;
         self.last_qr_failed = None;
         let tx = self.qr_tx.clone();
         let dirty = Arc::clone(&self.dirty);
@@ -199,7 +200,7 @@ impl CompanionUiState {
             .flatten();
             let msg = match encoded {
                 Some(qr) => CompanionQrMsg::Ready { url, qr },
-                None => CompanionQrMsg::Failed("failed to encode QR bitmap".into()),
+                None => CompanionQrMsg::Failed { url },
             };
             let _ = tx.send(msg);
             dirty.store(true, Ordering::Release);
@@ -207,6 +208,8 @@ impl CompanionUiState {
     }
 
     fn prepare_projection(&mut self, snap: &CompanionUiSnapshot) -> (String, String, Option<Image>) {
+        // Resolve the request that was actually drawn, even if the next poll has a new one.
+        self.displayed_request = snap.pending_request.as_ref().map(|p| p.request_id.clone());
         if let Some(ref url) = snap.qr_pair_url {
             if self.last_qr_url.as_ref() != Some(url)
                 || (self.last_qr_image.is_none() && self.last_qr_failed.is_none())
@@ -222,7 +225,9 @@ impl CompanionUiState {
         let status = if snap.pending_request.is_some() {
             "Match the 6-digit code in the Quack app".to_string()
         } else if let Some(ref err) = self.last_qr_failed {
-            format!("QR unavailable: {err}")
+            format!("QR unavailable. {err}")
+        } else if snap.qr_pair_url.is_none() {
+            "Choose New QR to get a fresh code.".to_string()
         } else if snap.paired_count > 0 {
             "Paired · Open Quack on another iPhone to add it".to_string()
         } else {
@@ -233,6 +238,9 @@ impl CompanionUiState {
 
     /// Wire all 6 `CompanionWindow` callbacks onto `state`.
     pub fn wire_callbacks(state: &Arc<Mutex<Self>>, screen: &impl Screen) {
+        if let Some(handle) = &state.lock().unwrap().handle {
+            screen.set_companion_display_name(handle.display_name());
+        }
         {
             let st = Arc::clone(state);
             let s = screen.clone_handle();
@@ -243,7 +251,6 @@ impl CompanionUiState {
                         let host = guard.qr_host();
                         let snap = handle.start_qr_pairing(&host);
                         let (address, status, qr) = guard.prepare_projection(&snap);
-                        guard.last_pending_open = snap.pending_request.is_some();
                         Some((snap, address, status, qr))
                     } else {
                         None
@@ -308,11 +315,11 @@ impl CompanionUiState {
         {
             let st = Arc::clone(state);
             screen.on_quack_companion_approve_pairing(move || {
-                let guard = st.lock().unwrap();
-                if let Some(ref handle) = guard.handle
-                    && let Some(pending) = handle.snapshot().pending_request
+                let mut guard = st.lock().unwrap();
+                if let Some(id) = guard.displayed_request.take()
+                    && let Some(handle) = &guard.handle
                 {
-                    if let Err(err) = handle.approve_pending(&pending.request_id) {
+                    if let Err(err) = handle.approve_pending(&id) {
                         log::warn!("companion approve_pending failed: {err}");
                     }
                     guard.dirty.store(true, Ordering::Release);
@@ -322,11 +329,11 @@ impl CompanionUiState {
         {
             let st = Arc::clone(state);
             screen.on_quack_companion_deny_pairing(move || {
-                let guard = st.lock().unwrap();
-                if let Some(ref handle) = guard.handle
-                    && let Some(pending) = handle.snapshot().pending_request
+                let mut guard = st.lock().unwrap();
+                if let Some(id) = guard.displayed_request.take()
+                    && let Some(handle) = &guard.handle
                 {
-                    if let Err(err) = handle.deny_pending(&pending.request_id) {
+                    if let Err(err) = handle.deny_pending(&id) {
                         log::warn!("companion deny_pending failed: {err}");
                     }
                     guard.dirty.store(true, Ordering::Release);
@@ -370,16 +377,18 @@ impl CompanionUiState {
                         got_qr = true;
                     }
                 }
-                CompanionQrMsg::Failed(err) => {
-                    self.last_qr_image = None;
-                    self.last_qr_failed = Some(err);
-                    got_qr = true;
+                CompanionQrMsg::Failed { url } => {
+                    if self.last_qr_url.as_ref() == Some(&url) {
+                        self.last_qr_image = None;
+                        self.last_qr_failed = Some("Choose New QR to try again.".into());
+                        got_qr = true;
+                    }
                 }
             }
         }
 
         let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
-        let periodic_due = (self.last_pending_open || screen.get_quack_companion_open())
+        let periodic_due = (self.displayed_request.is_some() || screen.get_quack_companion_open())
             && self.last_poll.elapsed() >= PERIODIC_REFRESH_INTERVAL;
         if !was_dirty && !got_qr && !periodic_due {
             return false;
@@ -387,14 +396,13 @@ impl CompanionUiState {
         self.last_poll = Instant::now();
 
         let Some(handle) = self.handle.clone() else {
-            self.last_pending_open = false;
+            self.displayed_request = None;
             screen.set_companion_snapshot("", "Phone Companion is turned off", 0, false, "", "");
             screen.set_companion_qr(None);
             return was_dirty;
         };
 
         let snap = handle.snapshot();
-        self.last_pending_open = snap.pending_request.is_some();
         let (address, status, qr) = self.prepare_projection(&snap);
         apply_snapshot_to_screen(screen, &snap, &address, &status, qr);
         was_dirty

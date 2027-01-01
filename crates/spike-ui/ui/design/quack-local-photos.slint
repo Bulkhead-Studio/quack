@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+import { Grid, Theme } from "tokens.slint";
+import { AppHeader, AppPhotoCorners } from "quack-libraries.slint";
+import { QuackPhotoCard } from "quack-primitives.slint";
+import { QuackLoadingStage, ShellKey } from "quack-components.slint";
+import { Icons } from "icons.slint";
+import { Icon, Feedback } from "components.slint";
+
+export struct LocalPhotoThumb { picture: image, caption: string }
+
+// Keep the full 4:3 frame stationary between preview, countdown, capture and review.
+export component LocalPhotoPage inherits Rectangle {
+    in property <bool> detail;
+    in property <image> picture;
+    in property <string> title;
+    in property <string> clock;
+    in property <string> talk-label;
+    in property <string> photos-label;
+    in property <string> cancel-label;
+    in property <string> delete-label;
+    in property <string> language;
+    in property <string> stage;
+    in property <string> count;
+    in property <string> caption;
+    in property <bool> still;
+    callback back();
+    callback talk();
+    callback photos();
+    callback shoot();
+    callback remove();
+
+    private property <bool> rtl: root.language == "he";
+    private property <bool> portrait: root.width < root.height;
+    private property <bool> live: !root.detail && root.stage == "live" && root.picture.width > 0;
+    private property <bool> taking: !root.detail && root.stage == "taking";
+    private property <bool> saved: !root.detail && root.stage == "photo";
+    private property <bool> visible-frame: root.detail || root.live || root.taking || root.saved;
+    private property <bool> counting: root.live && root.count != "";
+    private property <bool> covered: root.stage == "covered";
+    private property <bool> denied: root.stage == "disabled";
+    private property <bool> failed: root.stage == "failed";
+    pure function tr3(en: string, he: string, ru: string) -> string {
+        return root.rtl ? he : root.language == "ru" ? ru : en;
+    }
+
+    background: Theme.screen-bg;
+    AppHeader {
+        title: root.title; rtl: root.rtl; clock: root.portrait ? "" : root.clock;
+        show-talk: true; talk-label: root.talk-label;
+        talk-clicked => { root.talk(); }
+        back => { root.back(); }
+    }
+    frame := Rectangle {
+        x: root.rtl ? parent.width - self.width - 32px : 32px; y: 112px;
+        width: min(parent.width - (root.portrait ? 64px : 374px), (parent.height - 144px) * 4 / 3);
+        height: self.width * 0.75;
+        background: root.visible-frame ? #000000 : Theme.track-bg; clip: true;
+        border-radius: Grid.card-radius;
+        if root.visible-frame: Image {
+            width: parent.width; height: parent.height; image-fit: contain; source: root.picture;
+            opacity: Theme.is-night ? 0.45 : 1.0;
+        }
+        if !root.visible-frame: VerticalLayout {
+            alignment: center; spacing: 20px;
+            Rectangle {
+                height: 86px;
+                if root.covered || root.denied: Path {
+                    width: 76px; height: 76px; viewbox-width: 24; viewbox-height: 24;
+                    commands: "M5 10H19V21H5Z M8 10V7A4 4 0 0 1 16 7V10 M12 14V17";
+                    stroke-width: 5px; stroke: Theme.timer-ink; fill: transparent;
+                }
+                if !root.covered && !root.denied: Icon {
+                    width: 78px; height: 78px; source: root.failed ? Icons.close-48 : Icons.camera-44;
+                    color: root.failed ? Theme.danger : Theme.timer-ink;
+                }
+            }
+            Text {
+                text: root.covered ? root.tr3("Lens cover closed","כיסוי העדשה סגור","Шторка камеры закрыта")
+                    : root.denied ? root.tr3("Camera off","המצלמה כבויה","Камера выключена")
+                    : root.failed ? root.tr3("Photo failed","הצילום נכשל","Снимок не сохранён")
+                    : root.tr3("Starting camera…","המצלמה מופעלת…","Запуск камеры…");
+                font-size: 36px; font-weight: 700; color: Theme.ink-white; horizontal-alignment: center;
+            }
+            Text {
+                text: root.covered ? root.tr3("Slide the cover open to see the preview.","יש להחליק את הכיסוי כדי לראות תצוגה מקדימה.","Откройте шторку для предпросмотра.")
+                    : root.denied ? root.tr3("Allow camera access in Settings.","יש לאפשר גישה למצלמה בהגדרות.","Разрешите доступ к камере в настройках.")
+                    : root.failed ? root.tr3("Wait for the preview, then try again.","יש להמתין לתצוגה המקדימה ולנסות שוב.","Дождитесь предпросмотра и повторите попытку.")
+                    : root.tr3("Wait for the live preview before taking a photo.","יש להמתין לתצוגה המקדימה לפני הצילום.","Дождитесь изображения перед съёмкой.");
+                font-size: 24px; color: Theme.idle-ink; horizontal-alignment: center; wrap: word-wrap;
+            }
+        }
+        if root.counting: Rectangle {
+            width: 188px; height: 188px; border-radius: 94px;
+            background: #090a0ca8; border-width: 4px; border-color: white;
+            Text {
+                text: root.count; color: white; font-size: 112px; font-weight: 700;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        if root.taking: Rectangle {
+            border-radius: Grid.card-radius; border-width: 6px; border-color: Theme.cream;
+            Rectangle {
+                y: parent.height - 98px; width: msg.preferred-width + 52px; height: 68px;
+                background: #080808cd; border-radius: Grid.tile-radius;
+                msg := Text {
+                    text: root.tr3("Taking photo…","מצלם…","Снимаю…"); color: white; font-size: 25px;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+        }
+        AppPhotoCorners { radius: Grid.card-radius; }
+    }
+    rail := Rectangle {
+        x: root.rtl || root.portrait ? 32px : frame.width + 60px;
+        y: root.portrait ? frame.y + frame.height + 36px : frame.y;
+        width: root.portrait ? parent.width - 64px : parent.width - frame.width - 92px;
+        height: root.portrait ? parent.height - self.y - 32px : frame.height;
+        if root.live || root.saved: Rectangle {
+            y: root.portrait ? 8px : 48px; width: status.preferred-width + 46px; height: 60px;
+            border-radius: Grid.control-radius; background: root.saved ? #164737 : #111712;
+            status := Text {
+                text: root.saved ? root.tr3("Saved","נשמרה","Сохранено") : root.tr3("● Live","● שידור חי","● В эфире");
+                color: #b9f7d7; font-size: 25px; font-weight: 700;
+                vertical-alignment: center; horizontal-alignment: center;
+            }
+        }
+        if root.live: VerticalLayout {
+            alignment: center; padding-bottom: 44px; spacing: 18px;
+            Rectangle {
+                height: 164px;
+                Rectangle {
+                    width: 156px; height: 156px; border-radius: 78px; border-width: 4px;
+                    border-color: root.counting ? Theme.cream : Theme.butter;
+                    Rectangle {
+                        width: 132px; height: 132px; border-radius: 66px;
+                        background: root.counting ? Theme.cream : Theme.butter;
+                        opacity: shutter.pressed ? 0.74 : 1.0;
+                        Icon {
+                            width: 64px; height: 64px; source: root.counting ? Icons.close-48 : Icons.camera-44;
+                            color: root.counting ? Theme.cream-ink : Theme.butter-ink;
+                        }
+                    }
+                    shutter := TouchArea {
+                        accessible-role: button; accessible-label: shoot-label.text;
+                        property <bool> cancelling;
+                        pointer-event(ev) => { if ev.kind == PointerEventKind.down { self.cancelling = root.counting; } }
+                        clicked => { if root.live && self.cancelling == root.counting { Feedback.tap(); root.shoot(); } }
+                        accessible-action-default => { if root.live { root.shoot(); } }
+                    }
+                }
+            }
+            shoot-label := Text {
+                text: root.counting ? root.cancel-label : root.tr3("Take photo","צילום תמונה","Сделать фото");
+                color: Theme.ink-white; font-size: 32px; font-weight: 700; horizontal-alignment: center;
+            }
+            Text {
+                text: root.counting ? root.count + root.tr3(" s left"," שניות"," с")
+                    : root.tr3("3-second timer","טיימר של 3 שניות","Таймер на 3 секунды");
+                color: Theme.idle-ink; font-size: 23px; horizontal-alignment: center;
+            }
+        }
+        if root.detail || root.saved || root.taking: VerticalLayout {
+            alignment: center; spacing: 16px; padding-bottom: 64px;
+            Text {
+                text: root.detail ? root.tr3("Local photo","תמונה מקומית","Фото на устройстве")
+                    : root.taking ? root.tr3("Please hold still","נא לא לזוז","Не двигайтесь") : root.caption;
+                color: Theme.ink-white; font-size: 29px; font-weight: 700;
+                horizontal-alignment: center; wrap: word-wrap;
+            }
+            if !root.taking: Text {
+                text: root.saved ? root.tr3("Returning to preview…","חזרה לתצוגה המקדימה…","Возврат к камере…")
+                    : root.tr3("Stored on this display","שמורה בצג הזה","Хранится на этом экране");
+                color: Theme.idle-ink; font-size: 22px; horizontal-alignment: center; wrap: word-wrap;
+            }
+        }
+        if root.detail: ShellKey {
+            y: parent.height * 0.61; width: min(336px, parent.width); height: 84px; type-size: 24px;
+            label: root.delete-label; fill: Theme.raised-bg; ink: Theme.danger;
+            activated => { root.remove(); }
+        }
+        if !root.detail: ShellKey {
+            y: root.visible-frame ? parent.height - self.height : (parent.height - self.height) / 2;
+            width: min(328px, parent.width); height: 86px; type-size: 25px;
+            glyph: Icons.image-multiple-48; glyph-size: 30px; label: root.photos-label;
+            activated => { root.photos(); }
+        }
+    }
+}
+
+export component LocalGallery inherits Rectangle {
+    in property <[LocalPhotoThumb]> photos;
+    in property <bool> loading;
+    in property <bool> still;
+    in property <string> clock;
+    in property <string> language;
+    in property <string> talk-label;
+    in property <string> camera-label;
+    callback talk();
+    callback back();
+    callback open(int);
+    callback camera();
+    private property <bool> rtl: root.language == "he";
+    private property <bool> portrait: root.width < root.height;
+    private property <int> columns: root.portrait ? 2 : 3;
+    pure function tr3(en: string, he: string, ru: string) -> string {
+        return root.rtl ? he : root.language == "ru" ? ru : en;
+    }
+    background: Theme.screen-bg;
+    AppHeader {
+        title: root.tr3("Local photos","תמונות מקומיות","Мои снимки"); rtl: root.rtl;
+        clock: root.portrait ? "" : root.clock;
+        show-talk: true; talk-label: root.talk-label;
+        back => { root.back(); }
+        talk-clicked => { root.talk(); }
+    }
+    if root.photos.length > 0: ShellKey {
+        property <length> offset: root.portrait ? 112px : 228px;
+        x: root.rtl ? self.offset : parent.width - self.width - self.offset;
+        y: 12px; width: 194px; height: 64px; glyph: Icons.camera-32; glyph-size: 28px;
+        label: root.camera-label; type-size: 24px;
+        activated => { root.camera(); }
+    }
+    if root.loading: QuackLoadingStage {
+        label: root.tr3("Loading photos…","טוען תמונות…","Загрузка снимков…"); still: root.still;
+    }
+    if !root.loading && root.photos.length == 0: VerticalLayout {
+        spacing: 24px; alignment: center;
+        Rectangle {
+            height: 104px;
+            Icon { width: 96px; height: 96px; source: Icons.image-multiple-48; color: Theme.timer-ink; }
+        }
+        Text {
+            text: root.tr3("No photos yet","עדיין אין תמונות","Пока нет снимков");
+            horizontal-alignment: center; color: Theme.ink-white; font-size: 38px; font-weight: 700;
+        }
+        Text {
+            text: root.tr3("Photos taken on this display will appear here.","תמונות שצולמו בצג הזה יופיעו כאן.","Здесь появятся снимки с этого экрана.");
+            horizontal-alignment: center; color: Theme.idle-ink; font-size: 25px; wrap: word-wrap;
+        }
+        Rectangle {
+            height: 134px;
+            ShellKey {
+                width: 340px; height: 90px; glyph: Icons.camera-32; glyph-size: 36px;
+                label: root.tr3("Open camera","פתיחת המצלמה","Открыть камеру"); type-size: 27px;
+                fill: Theme.butter; ink: Theme.butter-ink; activated => { root.camera(); }
+            }
+        }
+    }
+    if root.photos.length > 0: grid := Flickable {
+        x: 32px; width: parent.width - 64px; y: 112px; height: parent.height - self.y - 24px;
+        property <length> tile-width: (self.width - 18px * (root.columns - 1)) / root.columns;
+        property <length> tile-height: self.tile-width * 0.75;
+        content-height: max(self.height, ceil(root.photos.length / root.columns) * (self.tile-height + 18px) - 18px);
+        for photo[i] in root.photos: QuackPhotoCard {
+            width: grid.tile-width; height: grid.tile-height;
+            x: (root.rtl ? root.columns - 1 - mod(i,root.columns) : mod(i,root.columns)) * (self.width + 18px);
+            y: floor(i/root.columns) * (self.height + 18px);
+            source: photo.picture; radius: Grid.tile-radius; still: root.still; interactive: true;
+            accessible-name: root.tr3("Photo ","תמונה ","Снимок ") + (i + 1) + " · " + photo.caption;
+            clicked => { root.open(i); }
+            if photo.caption != "": Text {
+                x: 20px; width: parent.width - 40px; y: parent.height - 54px; height: 42px;
+                text: photo.caption; font-size: 23px; font-weight: 700; color: white;
+                horizontal-alignment: root.rtl ? right : left; overflow: elide;
+            }
+            AppPhotoCorners { radius: Grid.tile-radius; }
+        }
+    }
+}

@@ -81,6 +81,7 @@ pub(super) fn build_stage_view(
     let mut story_illustration = Image::default();
     let mut hint_text = String::new();
     let mut options = Vec::new();
+    let mut feedback = snap.feedback.clone();
 
     match snap.payload.as_ref() {
         Some(FastPackPayload::ChoiceQuiz(quiz)) => {
@@ -93,6 +94,10 @@ pub(super) fn build_stage_view(
                 };
 
                 let revealing_choice_id = snap.revealing.as_ref().map(|r| r.choice_id.as_str());
+                // Use only the revealed choice. Never copy a hidden answer to the UI.
+                if let Some(winner) = round.choices.iter().find(|ch| Some(ch.id.as_str()) == revealing_choice_id) {
+                    feedback = format!("{} {}", feedback, winner.label).trim().to_string();
+                }
                 let is_revealing = snap.revealing.is_some();
                 let last_choice_id = snap
                     .latest_ui_state
@@ -122,7 +127,8 @@ pub(super) fn build_stage_view(
                             id: ch.id.clone(),
                             label: ch.label.clone(),
                             sublabel: ch.sublabel.clone(),
-                            emoji: String::new(),
+                            art_key: ch.id.clone(),
+                            scaled: false,
                             selected: matches!(state, "correct" | "wrong"),
                             state: state.to_string(),
                         }
@@ -148,12 +154,19 @@ pub(super) fn build_stage_view(
                     } else {
                         "hidden"
                     };
-                    let _ = mem.pairs.iter().find(|p| p.id == *pair_id);
+                    if revealed && !matched && snap.memory_revealed.len() == 1 && feedback.is_empty() {
+                        feedback = match snap.lang.as_str() {
+                            "he" => format!("מצאו עוד {label}"),
+                            "ru" => format!("Найди пару для «{label}»"),
+                            _ => format!("Find the other {label}."),
+                        };
+                    }
                     CanvasOptionItemView {
                         id: idx.to_string(),
-                        label: label.clone(),
+                        label: if matched || revealed { label.clone() } else { String::new() },
                         sublabel: String::new(),
-                        emoji: String::new(),
+                        art_key: if matched || revealed { pair_id.clone() } else { String::new() },
+                        scaled: false,
                         selected: matched || revealed,
                         state: state.to_string(),
                     }
@@ -176,7 +189,8 @@ pub(super) fn build_stage_view(
                         id: ch.id.clone(),
                         label: ch.label.clone(),
                         sublabel: String::new(),
-                        emoji: ch.emoji.clone(),
+                        art_key: String::new(),
+                        scaled: false,
                         selected: false,
                         state: "idle".to_string(),
                     })
@@ -210,6 +224,7 @@ pub(super) fn build_stage_view(
                     id: row.id.clone(),
                     label: row.label.clone(),
                     sublabel: row.display_value(&snap.progress),
+                    scaled: row.scalable && snap.progress.scale.is_some_and(|scale| scale > 1),
                     selected: snap.progress.checked.contains(&row.id),
                     state: match row.kind {
                         RowKind::Check => "check",
@@ -221,6 +236,19 @@ pub(super) fn build_stage_view(
                     ..Default::default()
                 })
                 .collect();
+            if doc.steps.is_empty() {
+                let mut checks = board.rows.iter().filter(|row| row.state == "check").peekable();
+                if checks.peek().is_some() {
+                    let (done, total) = checks.fold((0, 0), |(done, total), row| {
+                        (done + usize::from(row.selected), total + 1)
+                    });
+                    board.checklist = match snap.lang.as_str() {
+                        "he" => format!("{done} מתוך {total} סומנו"),
+                        "ru" => format!("Отмечено {done} из {total}"),
+                        _ => format!("{done} of {total} checked"),
+                    };
+                }
+            }
             if let Some(step) = doc.steps.get(idx) {
                 prompt = step.heading.clone();
                 story_body = step.body.clone();
@@ -266,7 +294,8 @@ pub(super) fn build_stage_view(
                     id: cmd.name.clone(),
                     label: cmd.name.replace('_', " "),
                     sublabel: cmd.description.clone(),
-                    emoji: String::new(),
+                    art_key: String::new(),
+                    scaled: false,
                     selected: false,
                     state: "idle".to_string(),
                 })
@@ -283,10 +312,12 @@ pub(super) fn build_stage_view(
         template_kind,
         prompt,
         story_body,
-        feedback: snap.feedback.clone(),
+        feedback,
         hint_text,
         hint_shown: snap.hint_shown,
         has_audio: snap.can_replay(),
+        audio_quiz: matches!(&snap.payload, Some(FastPackPayload::ChoiceQuiz(q))
+            if !q.rounds.is_empty() && q.rounds.iter().all(|round| round.audio_cue.is_some())),
         clue_playing: false,
         revealing: snap.revealing.is_some(),
         score: snap.score as i32,
@@ -321,11 +352,12 @@ pub(super) fn board_wire_state(snap: &CanvasSessionSnapshot, view: &CanvasStageV
         .rows
         .iter()
         .map(|r| {
-            json!({"id":r.id,"kind":r.state,"label":r.label,"value":r.sublabel,"checked":r.selected})
+            json!({"id":r.id,"kind":r.state,"label":r.label,"value":r.sublabel,"checked":r.selected,"scaled":r.scaled})
         })
         .collect();
     json!({"session":snap.session_id,"round":snap.round_id,"title":view.title,"subtitle":view.subtitle,
-        "stay":board.stay_on,"rows":rows,"section":board.section,"scale":board.scale,"units":board.units,
+        "stay":board.stay_on,"rows":rows,"section":board.section,"checklist":board.checklist,
+        "scale":board.scale,"units":board.units,
         "index":view.round_index,"total":view.total_rounds,"heading":view.prompt,"body":view.story_body,
         "detail":board.detail,"next":board.next,"timer":board.timer,"timer_command":board.timer_command})
 }

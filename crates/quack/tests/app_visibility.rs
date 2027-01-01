@@ -155,17 +155,10 @@ fn open_grid_app(screen: &CompanionWindow, label: &str, width: f32, height: f32)
         .next().unwrap_or_else(|| panic!("missing launcher tile {label}")));
 }
 
-fn first_row_y(screen: &CompanionWindow, name: &str) -> f32 {
-    let items = items(screen, name);
-    let row = items.first().expect("page rows mounted");
-    row.map_to_window(row.geometry().origin).y
-}
-
 #[test]
 fn home_rows_leave_clock_and_return_at_the_same_scroll() {
     let _guard = SLINT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     init_no_event_loop();
-    let mut retained = Vec::new();
     for (width, height) in [(1280, 800), (800, 1280)] {
         let screen = screen_with_back_route();
         screen.window().set_size(PhysicalSize::new(width, height));
@@ -197,53 +190,65 @@ fn home_rows_leave_clock_and_return_at_the_same_scroll() {
         }
         assert_eq!(screen.get_orient_settle_progress(), 1.0);
 
-        let expected = if width > height { 16 } else { 8 };
+        let per_page = if width > height { 6 } else { 8 };
+        let device_y = |index| {
+            let label = format!("Family Room Light {index}");
+            ElementHandle::find_by_accessible_label(&screen, &label)
+                .next().map(|el| el.absolute_position().y)
+        };
+        screen.on_home_tile_toggled(|_| panic!("paging toggled a device"));
+        screen.on_home_device_command(|_, _, _| panic!("paging sent a device command"));
+        screen.on_home_level_changed(|_, _| panic!("paging changed a level"));
         let open = || {
             open_grid_app(&screen, "Home", width as f32, height as f32);
             assert_eq!(screen.get_page(), "home-app");
             settle(&screen, "QuackMintHomeApp");
-            assert_eq!(items(&screen, "MintDeviceTile").len(), expected);
         };
         open();
+        assert_eq!(items(&screen, "MintDeviceTile").len(), 3, "favorites overview");
+        assert!(device_y(0).is_some() && device_y(2).is_some() && device_y(3).is_none());
         let rooms_btn = ElementHandle::find_by_accessible_label(&screen, "Rooms")
             .next().expect("Rooms filter toggle");
         let rpos = rooms_btn.absolute_position();
         let rsz = rooms_btn.size();
-        // Tap lower half of the 44px header button (y=46px), cleanly below the 36px subpage tray drag strip.
+        // Tap below the subpage tray drag strip.
         touch(&screen, &[(rpos.x + rsz.width / 2.0, rpos.y + rsz.height - 8.0)]);
         tick(32);
-        let _ = items(&screen, "MintChip");
+        assert_eq!(items(&screen, "HomeChoice").len(), 2, "All rooms and Family Room");
         tap_element(&screen, ElementHandle::find_by_accessible_label(&screen, "Family Room")
             .next().expect("Family Room filter"));
         tick(32);
         assert_eq!(screen.get_home_room(), "family-room");
-        let before = first_row_y(&screen, "MintDeviceTile");
-        // The portrait Home page fits its eight tiles without scrolling.
-        if width > height {
-            touch(&screen, &[(590.0, 520.0), (590.0, 475.0), (590.0, 425.0), (590.0, 360.0)]);
-            tick(1000);
-        }
-        let after = first_row_y(&screen, "MintDeviceTile");
-        if width > height {
-            assert!(after < before - 20.0, "Home did not scroll, {before} -> {after}");
-        }
+        assert_eq!(items(&screen, "MintDeviceTile").len(), per_page);
+        let top = device_y(0).expect("first device on the first room page");
+        tap_element(&screen, ElementHandle::find_by_accessible_label(&screen, "Next page")
+            .next().expect("Home page control"));
+        tick(32);
+        assert_eq!(items(&screen, "MintDeviceTile").len(), per_page);
+        assert!(device_y(0).is_none(), "previous page still mounted");
+        assert_eq!(device_y(per_page), Some(top), "second page starts at the same inset");
+
+        // A partial swipe can expose two adjacent pages. Both the device
+        // identities and their offsets must survive leaving Home.
+        touch(&screen, &[(590.0, 520.0), (590.0, 475.0), (590.0, 425.0), (590.0, 360.0)]);
+        tick(1000);
+        let after = (0..24).map(device_y).collect::<Vec<_>>();
+        assert!(after[per_page].is_none_or(|y| y < top - 20.0), "Home did not scroll");
+        let mounted = items(&screen, "MintDeviceTile").len();
+        assert!((per_page..=per_page * 2).contains(&mounted));
+        assert_eq!(after.iter().flatten().count(), mounted);
 
         touch(&screen, &[(50.0, 50.0)]);
         assert_eq!(screen.get_page(), "home");
         settle(&screen, "QuackMintHomeApp");
-        let count = items(&screen, "MintDeviceTile").len();
-        assert_eq!(count, 0, "Home retained its rows after Back settled");
-        if count > 0 {
-            retained.push((width, height, count));
-        }
+        assert!(items(&screen, "MintDeviceTile").is_empty(), "Clock retained Home tiles");
         open();
         assert_eq!(screen.get_home_room(), "family-room");
-        assert!((first_row_y(&screen, "MintDeviceTile") - after).abs() < 1.0, "Home lost scroll");
+        assert_eq!((0..24).map(device_y).collect::<Vec<_>>(), after, "Home lost scroll");
         touch(&screen, &[(50.0, 50.0)]);
         assert_eq!(screen.get_page(), "home");
         settle(&screen, "QuackMintHomeApp");
     }
-    assert!(retained.is_empty(), "Clock retained retired rows: {retained:?}");
 }
 
 #[test]

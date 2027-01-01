@@ -22,30 +22,41 @@ struct VersionHistoryTab: View {
     }
 
     private var filteredEvents: [EventEnvelope] {
-        let ordered = eventsSnap.recentEvents.sorted { $0.seq > $1.seq }
+        let ordered = eventsSnap.recentEvents.sorted {
+            $0.timestamp == $1.timestamp ? $0.seq > $1.seq : $0.timestamp > $1.timestamp
+        }
         guard selectedCategory != .all else { return ordered }
         return ordered.filter { $0.event.category == selectedCategory }
     }
 
     var body: some View {
-        ZStack {
-            palette.screenBg.color
-                .ignoresSafeArea()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    QuackCoordinatorNotices(coordinator: coordinator)
-                    recentActivityCard
-                    flockSyncHistoryCard
-                    versionIdentityCard
+        QuackRoomPage(coordinator: coordinator) {
+            flockSyncHistoryCard
+        } secondary: {
+            recentActivityCard
+            QuackBentoCard(role: .panel, padding: 16) {
+                VStack(spacing: 12) {
+                    DisclosureGroup {
+                        versionIdentityCard
+                    } label: {
+                        Text("Device information")
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    if state?.isOwner == true {
+                        Divider().overlay(palette.ruleTop.color)
+                        NavigationLink {
+                            DeviceLogsView(coordinator: coordinator, initialUnit: unit, homeId: unit.homeId)
+                        } label: {
+                            QuackDestinationRow(title: "Activity Log", systemImage: "waveform.path.ecg")
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 20)
             }
-            .refreshable {
-                await coordinator.refreshUnit(unit, includeSecondary: true)
-            }
+        }
+        .refreshable {
+            await coordinator.refreshUnit(unit, includeSecondary: true)
         }
         .navigationTitle("Activity & Device")
         .navigationBarTitleDisplayMode(.inline)
@@ -198,7 +209,7 @@ struct VersionHistoryTab: View {
 
                 if let moment = eventsSnap.activeMoment {
                     HStack(spacing: 8) {
-                        QuackLiveDot(color: palette.butter.color, size: 7)
+                        QuackLiveDot(color: palette.warmAccent.color, size: 7)
                         Text("Active Moment · \(moment.app.capitalized)")
                             .font(QuackFont.caption())
                         Spacer()
@@ -243,10 +254,18 @@ struct VersionHistoryTab: View {
 
     private var flockSyncHistoryCard: some View {
         let peers = state?.family.peers ?? []
+        let online = coordinator.unitStore.isOnline(unit, discovered: coordinator.discovery.discoveredUnits)
+        let route = coordinator.activeRoute(for: unit)?.kind.shortLabel
         return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    QuackSectionEyebrow(title: "Flock Sync Peers")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(unit.friendlyName, systemImage: "display")
+                            .font(QuackFont.headline())
+                        Text(online ? route.map { "Connected over \($0)" } ?? "Connected" : "Offline")
+                            .font(QuackFont.subheadline())
+                            .foregroundStyle(online ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
+                    }
                     Spacer()
                     if !peers.isEmpty {
                         QuackActionButton(title: "Sync Now", tone: .panel, compact: true) {
@@ -255,8 +274,12 @@ struct VersionHistoryTab: View {
                     }
                 }
 
-                if peers.isEmpty {
-                    Text("Not linked yet. Use Flock Sync on Home.")
+                if state == nil {
+                    Text("Waiting for sync status.")
+                        .font(QuackFont.subheadline())
+                        .foregroundStyle(palette.idleInk.color)
+                } else if peers.isEmpty {
+                    Text("No linked displays. Set up sync in Manage Homes.")
                         .font(QuackFont.subheadline())
                         .foregroundStyle(palette.idleInk.color)
                 } else {
@@ -267,13 +290,14 @@ struct VersionHistoryTab: View {
                                 Text(peer.name).font(QuackFont.headline())
                                 Spacer()
                                 QuackStampBadge(
-                                    text: peer.scope == "same_home" ? "Same Home" : "Linked Home",
+                                    text: peer.lastSyncError != nil ? "Check sync"
+                                        : peer.lastSyncedAtUnix != nil ? "Synced" : "Waiting",
                                     color: peer.lastSyncError == nil ? QuackTokens.Semantic.ok.color : QuackTokens.Semantic.danger.color
                                 )
                             }
 
                             HStack(spacing: 8) {
-                                Text("\(peer.syncedPhotoCount) photos · \(peer.syncedEventCount) events")
+                                Text("\(peer.scope == "same_home" ? "Same home" : "Linked home") · \(peer.syncedPhotoCount) photos · \(peer.syncedEventCount) events")
                                     .font(QuackFont.tabular(12, bold: false))
                                     .foregroundStyle(palette.idleInk.color)
                                 Spacer()

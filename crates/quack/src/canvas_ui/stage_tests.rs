@@ -118,6 +118,21 @@ fn count_green_reveal_pixels(buf: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) 
         .count()
 }
 
+fn button(screen: &impl Screen, label: &str) -> (f32, f32) {
+    let (tree, _) = screen.qa_ui_tree();
+    let entries: Vec<_> = tree["elements"].as_array().unwrap().iter()
+        .filter(|el| el["label"] == label && el["role"] == "Button" && el["enabled"] != false)
+        .collect();
+    assert_eq!(entries.len(), 1, "expected a single {label} button");
+    let center = &entries[0]["center"];
+    (center[0].as_f64().unwrap() as f32, center[1].as_f64().unwrap() as f32)
+}
+
+fn tap_button(screen: &impl Screen, label: &str) {
+    let (x, y) = button(screen, label);
+    tap_at(screen, x, y);
+}
+
 fn tap_at(screen: &impl Screen, x: f32, y: f32) {
     let pos = slint::LogicalPosition::new(x, y);
     let win = Screen::window(screen);
@@ -165,6 +180,8 @@ fn game_library_and_finish_use_the_duck_and_numbered_actions() {
     });
     let opened = Arc::clone(&events);
     Screen::on_quack_play_open_pack(&screen, move |id| opened.lock().unwrap().push(id));
+    let pins = Arc::clone(&events);
+    Screen::on_quack_play_toggle_pin(&screen, move |id| pins.lock().unwrap().push(format!("pin-{id}")));
     let actions = Arc::clone(&events);
     Screen::on_quack_canvas_interact(&screen, move |cmd, _| actions.lock().unwrap().push(cmd));
     let out = std::env::var_os("QUACK_GAME_VISUAL_DIR").map(PathBuf::from);
@@ -207,6 +224,37 @@ fn game_library_and_finish_use_the_duck_and_numbered_actions() {
             tap_at(&screen, w as f32 * x, h as f32 * y);
             assert_eq!(std::mem::take(&mut *events.lock().unwrap()), [id]);
         }
+        let mut saved = cards.to_vec();
+        for (i, name) in ["Bird Calls", "Ocean Pairs", "At the Farm"].iter().enumerate() {
+            saved.push(CanvasLibraryCardView {
+                id: format!("saved-{i}"),
+                title: name.to_string(),
+                subtitle: if i == 1 { "Memory" } else { "Sound quiz" }.into(),
+                pinned: i == 0,
+                ..Default::default()
+            });
+        }
+        screen.set_play_cards(&saved);
+        let _ = capture("games-all");
+        Screen::window(&screen).dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(175.0, 580.0),
+            delta_x: 0.0,
+            delta_y: -1500.0,
+        });
+        let _ = capture("games-saved");
+        tap_button(&screen, "Unpin Bird Calls");
+        assert_eq!(std::mem::take(&mut *events.lock().unwrap()), ["pin-saved-0"]);
+        screen.set_quack_settings(&crate::ui::QuackSettingsView {
+            focus_mode: quack_agent::state::FocusMode::Sleep,
+            ..Default::default()
+        });
+        let _ = capture("games-sleep");
+        tap_at(&screen, w as f32 - 56.0, 44.0);
+        tap_at(&screen, w as f32 / 2.0, h as f32 / 2.0);
+        assert!(events.lock().unwrap().is_empty(), "Sleep disables talk and play");
+        screen.set_quack_settings(&Default::default());
+        screen.set_play_cards(&cards);
+
         for (_, title, kind) in games {
             screen.set_canvas_stage(&CanvasStageView {
                 active: true,
@@ -214,6 +262,7 @@ fn game_library_and_finish_use_the_duck_and_numbered_actions() {
                 tier: "builtin_template".into(),
                 template_kind: kind.into(),
                 total_rounds: 3,
+                audio_quiz: kind == "choice_quiz",
                 score: 3,
                 completed: true,
                 ..Default::default()
@@ -285,7 +334,7 @@ fn stage_led_game_visual_parity_landscape_and_portrait_en_he_ru() {
         snap.hint_shown = false;
         snap.feedback.clear();
 
-        // Active clue playing (soundwave banner + Stage Mic Answer button)
+        // Active clue playing, one Replay control and one Answer button.
         let mut active_view = build_stage_view(&snap, &[], &Image::default(), None);
         active_view.clue_playing = true;
         assert!(active_view.has_audio);
@@ -333,15 +382,18 @@ fn stage_led_game_visual_parity_landscape_and_portrait_en_he_ru() {
             assert!(count_band_ink(&active_buf, 100, 230) > 2_000, "{lang} {w}x{h} banner blank");
             assert!(count_band_ink(&active_buf, 260, h - 40) > 100_000, "{lang} {w}x{h} grid blank");
 
+            let first = active_view.options[0].label.as_str();
+            let first_card = button(&screen, &format!("1. {first}"));
+            assert_eq!(first_card.0 > w as f32 / 2.0, lang == "he");
             if lang == "en" {
-                tap_at(&screen, w as f32 / 2.0, 165.0);
-                tap_at(&screen, w as f32 - 154.0, 58.0);
+                tap_button(&screen, "Replay");
+                tap_button(&screen, "Hint");
                 assert_eq!(
                     std::mem::take(&mut *interact_cmds.lock().unwrap()),
                     ["replay_sound", "show_hint"]
                 );
-                tap_at(&screen, w as f32 - 74.0, 58.0);
-                assert_eq!(talk_hits.swap(0, Ordering::SeqCst), 1, "tap duck to answer");
+                tap_button(&screen, "Answer");
+                assert_eq!(talk_hits.swap(0, Ordering::SeqCst), 1, "tap Answer");
             }
 
             if let Some(dir) = &out {
@@ -352,9 +404,32 @@ fn stage_led_game_visual_parity_landscape_and_portrait_en_he_ru() {
                 .unwrap();
             }
 
+            if lang == "en" {
+                screen.set_canvas_stage(&second_hint_view);
+                Screen::window(&screen).take_snapshot().unwrap();
+                assert_eq!(button(&screen, "1. Duck"), first_card, "hint moved the answers");
+                if let Some(dir) = &out {
+                    crate::ui::screen::save_png(&screen, &dir.join(format!("quiz-hint-{w}x{h}.png"))).unwrap();
+                }
+                screen.set_canvas_stage(&active_view);
+                Screen::set_state(&screen, "listening");
+                Screen::window(&screen).take_snapshot().unwrap();
+                let (tree, _) = screen.qa_ui_tree();
+                let labels = tree["elements"].as_array().unwrap();
+                assert!(labels.iter().any(|el| el["label"] == "Listening"));
+                assert!(labels.iter().any(|el| el["label"] == "Say a name or number."));
+                assert!(!labels.iter().any(|el| el["label"] == "Answer" && el["role"] == "Button"));
+                if let Some(dir) = &out {
+                    crate::ui::screen::save_png(&screen, &dir.join(format!("quiz-voice-{w}x{h}.png"))).unwrap();
+                }
+                Screen::set_state(&screen, "home");
+            }
             screen.set_canvas_stage(&reveal_view);
             let reveal_buf = Screen::window(&screen).take_snapshot().unwrap();
             assert_eq!((reveal_buf.width(), reveal_buf.height()), (w, h));
+            assert!(reveal_view.feedback.contains(first));
+            tap_at(&screen, first_card.0, first_card.1);
+            assert!(interact_cmds.lock().unwrap().is_empty(), "reveal must ignore answer taps");
             assert!(
                 count_green_reveal_pixels(&reveal_buf) > count_green_reveal_pixels(&active_buf) + 1_500,
                 "{lang} {w}x{h} reveal frame must visibly highlight the winning card in Theme.ok green"
@@ -430,6 +505,9 @@ fn stage_led_game_visual_parity_landscape_and_portrait_en_he_ru() {
     mem_snap.memory_has_audio = true;
     let mem_view = memory(&mem_snap);
     assert!(mem_view.has_audio);
+    assert!(mem_view.feedback.contains("Cow"));
+    assert!(mem_view.options[2].label.is_empty() && mem_view.options[2].art_key.is_empty());
+    assert_eq!(mem_view.options[1].art_key, "cow");
 
     let story_payload = build_default_story_pack("he");
     let story_snap = CanvasSessionSnapshot {
@@ -448,19 +526,212 @@ fn stage_led_game_visual_parity_landscape_and_portrait_en_he_ru() {
     };
     let story_view = build_stage_view(&story_snap, &[], &Image::default(), None);
 
-    for (name, view) in [("memory-en", &mem_view), ("story-he", &story_view)] {
+    let mut matching = mem_snap.clone();
+    matching.memory_matched.extend([1, 4]);
+    matching.memory_revealed.clear();
+    matching.score = 2;
+    matching.feedback = "Great job!".into();
+    let mut memory_hint = mem_snap.clone();
+    memory_hint.feedback = "Remember card 2 and look for its twin.".into();
+    let mut miss = memory(&CanvasSessionSnapshot {
+        memory_matched: Vec::new(),
+        memory_revealed: vec![0, 1],
+        feedback: "Nice try! Pick another one.".into(),
+        total_rounds: 2,
+        score: 0,
+        ..mem_snap
+    });
+    miss.options.truncate(4);
+    miss.options[0].label = "Dump Truck".into();
+    miss.options[1].label = "Duck".into();
+    let photo = |name: &str| {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../spike-ui/fixtures/sounds/thumbs")
+            .join(format!("{name}.png"));
+        Image::load_from_path(&file).unwrap()
+    };
+    miss.option_art = vec![photo("dump-truck"), photo("mallard-duck")];
+    let mut patterns = build_stage_view(&CanvasSessionSnapshot {
+        active: true, title: "Musical Patterns".into(), lang: "en".into(),
+        tier: "builtin_template".into(), template_kind: Some(TemplateKind::ChoiceQuiz),
+        total_rounds: 4, payload: Some(sample_quiz("en")), ..Default::default()
+    }, &[], &Image::default(), None);
+    patterns.prompt = "Which tune did you hear?".into();
+    for (i, label) in ["Single beep", "Quick pair", "Rising trio", "Four-note fanfare"].iter().enumerate() {
+        let option = &mut patterns.options[i];
+        option.id = format!("pattern-{}", i + 1);
+        option.art_key = option.id.clone();
+        option.label = label.to_string();
+    }
+    let mut quiz_photo = patterns.clone();
+    quiz_photo.title = "Guess the Sound".into();
+    quiz_photo.prompt = "What made that sound?".into();
+    for (i, (id, label)) in
+        [("dump-truck", "Dump Truck"), ("mallard-duck", "Duck"), ("hammer", "Hammer"), ("jet", "Fighter Jet")]
+            .iter()
+            .enumerate()
+    {
+        quiz_photo.options[i].id = id.to_string();
+        quiz_photo.options[i].label = label.to_string();
+        quiz_photo.options[i].art_key = id.to_string();
+        quiz_photo.option_art.push(photo(id));
+    }
+    let mut partial = quiz_photo.clone();
+    partial.completed = true;
+    partial.score = 3;
+    let chapter = |index: u32, score| {
+        let pack = build_default_story_pack("en");
+        build_stage_view(&CanvasSessionSnapshot {
+            rtl: false, lang: "en".into(), title: pack.title().into(), payload: Some(pack),
+            score, round_index: index, ..story_snap.clone()
+        }, &[], &Image::default(), None)
+    };
+    for (name, view) in [
+        ("memory-en", &mem_view), ("memory-hint", &memory(&memory_hint)), ("memory-miss", &miss),
+        ("memory-match", &memory(&matching)), ("quiz-pattern", &patterns), ("quiz-photos", &quiz_photo),
+        ("quiz-partial", &partial), ("story-he", &story_view), ("story-en", &chapter(0, 0)),
+        ("story-pond", &chapter(1, 1)), ("story-meadow", &chapter(2, 1)), ("story-end", &chapter(3, 2)),
+    ] {
         for (w, h) in [(1280u32, 800u32), (800u32, 1280u32)] {
             Screen::window(&screen).set_size(slint::LogicalSize::new(w as f32, h as f32));
             Screen::set_palette(&screen, "citrus");
             screen.set_canvas_stage(view);
             let buf = Screen::window(&screen).take_snapshot().unwrap();
             assert_eq!((buf.width(), buf.height()), (w, h));
-            assert!(count_band_ink(&buf, 12, 84) > 2_000, "{name} {w}x{h} header blank");
+            if view.completed {
+                button(&screen, "1. Play again");
+                button(&screen, "2. Done");
+            } else {
+                assert!(count_band_ink(&buf, 12, 84) > 2_000, "{name} {w}x{h} header blank");
+            }
             assert!(count_band_ink(&buf, 120, h - 40) > 80_000, "{name} {w}x{h} content blank");
+            if name == "quiz-photos" || name == "quiz-pattern" {
+                let (tree, _) = screen.qa_ui_tree();
+                let boxes = |suffix: &str| tree["elements"].as_array().unwrap().iter()
+                    .filter(|e| e["id"].as_str().is_some_and(|id| id.ends_with(suffix)))
+                    .map(|e| serde_json::from_value::<[f32; 4]>(e["bounds"].clone()).unwrap())
+                    .collect::<Vec<_>>();
+                let labels = boxes("::answer-label");
+                let numbers = boxes("::answer-number");
+                let photos = boxes("::quiz-photo");
+                assert_eq!(boxes("::opt-touch").len(), 4);
+                assert_eq!(labels.len(), 4);
+                assert_eq!(numbers.len(), 4);
+                assert_eq!(photos.len(), view.option_art.len());
+                let mut seen: Vec<[f32; 4]> = Vec::new();
+                for [x, y, width, height] in labels.into_iter().chain(numbers).chain(photos) {
+                    assert!(width >= 24.0 && height >= 24.0 && x >= 0.0 && y >= 0.0);
+                    assert!(x + width <= w as f32 + 0.2 && y + height <= h as f32 + 0.2);
+                    for [a, b, c, d] in &seen {
+                        assert!(x + width <= a + 0.2 || a + c <= x + 0.2 ||
+                            y + height <= b + 0.2 || b + d <= y + 0.2, "{name} answer, number or photo overlap");
+                    }
+                    seen.push([x, y, width, height]);
+                }
+            }
+            if name == "story-en" || name == "story-he" {
+                let (x1, y1) = button(&screen, &format!("1. {}", view.options[0].label));
+                let (x2, y2) = button(&screen, &format!("2. {}", view.options[1].label));
+                if w > h {
+                    assert_eq!(x1 > x2, view.rtl);
+                } else {
+                    assert!(y2 > y1 + 104.0, "portrait story choices stack in reading order");
+                }
+            }
             if let Some(dir) = &out {
                 crate::ui::screen::save_png(&screen, &dir.join(format!("{name}-{w}x{h}.png")))
                     .unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn canvas_states_show_real_actions_and_keep_embedded_touches_separate() {
+    let screen = renderer::prepare_fb(renderer::Kind::Headless, Path::new(""), 0).unwrap().screen;
+    Screen::set_still(&screen, true);
+    Screen::set_state(&screen, "home");
+    Screen::set_page(&screen, "home");
+    let out = std::env::var_os("QUACK_GAME_VISUAL_DIR").map(PathBuf::from);
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cmds = hits.clone();
+    Screen::on_quack_canvas_interact(&screen, move |cmd, _| cmds.lock().unwrap().push(cmd));
+    let pins = hits.clone();
+    Screen::on_quack_canvas_save_pack(&screen, move || pins.lock().unwrap().push("pin".into()));
+    let closes = hits.clone();
+    Screen::on_quack_canvas_close(&screen, move || closes.lock().unwrap().push("back".into()));
+    let web = hits.clone();
+    Screen::on_quack_canvas_wpe_touch(&screen, move |kind, _, _| web.lock().unwrap().push(format!("web-{kind}")));
+    let base = CanvasStageView {
+        active: true, title: "Choose a color".into(), subtitle: "Pick a color for the sun.".into(),
+        tier: "creative_html".into(),
+        options: ["Gold", "Peach", "Pink"].into_iter().map(|label| crate::ui::CanvasOptionItemView {
+            id: label.to_lowercase(), label: label.into(), ..Default::default()
+        }).collect(),
+        ..Default::default()
+    };
+    for (width, height) in [(1280u32, 800u32), (800, 1280)] {
+        let window = Screen::window(&screen);
+        window.set_size(slint::LogicalSize::new(width as f32, height as f32));
+        let capture = |name: &str, stage: &CanvasStageView| {
+            screen.set_canvas_stage(stage);
+            let image = window.take_snapshot().unwrap();
+            assert_eq!((image.width(), image.height()), (width, height));
+            if let Some(dir) = &out {
+                std::fs::create_dir_all(dir).unwrap();
+                crate::ui::screen::save_png(&screen, &dir.join(format!("{name}-{width}x{height}.png"))).unwrap();
+            }
+        };
+        capture("canvas-native", &base);
+        for label in ["Gold", "Peach", "Pink"] {
+            tap_button(&screen, label);
+        }
+        assert_eq!(std::mem::take(&mut *hits.lock().unwrap()), ["gold", "peach", "pink"]);
+        let mut frame = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
+        for (i, pixel) in frame.make_mut_slice().iter_mut().enumerate() {
+            let x = i as i32 % width as i32 - width as i32 / 2;
+            let y = i as i32 / width as i32 - height as i32 / 2;
+            *pixel = if x*x + y*y < 140*140 {
+                slint::Rgba8Pixel { r: 255, g: 207, b: 77, a: 255 }
+            } else {
+                slint::Rgba8Pixel { r: 12, g: (68 + y / 22 - x / 30) as u8, b: (132 - y / 13) as u8, a: 255 }
+            };
+        }
+        capture("canvas-web", &CanvasStageView {
+            has_wpe_frame: true, wpe_frame: Image::from_rgba8(frame), pinned: true, ..base.clone()
+        });
+        tap_button(&screen, "Unpin");
+        tap_button(&screen, "Stay on");
+        tap_at(&screen, width as f32 / 2.0, height as f32 / 2.0);
+        assert_eq!(std::mem::take(&mut *hits.lock().unwrap()), ["pin", "stay_on", "web-0", "web-2"]);
+        let mut stage = CanvasStageView {
+            active: true, title: "Fluffy pancakes".into(), tier: "loading".into(),
+            template_kind: "board".into(),
+            board: crate::ui::BoardView { loading: true, ..Default::default() },
+            ..Default::default()
+        };
+        capture("board-load", &stage);
+        tap_button(&screen, "Back");
+        assert_eq!(std::mem::take(&mut *hits.lock().unwrap()), ["back"]);
+        stage.board.loading = false;
+        stage.title = "Drawing".into();
+        stage.template_kind = "picture".into();
+        stage.tier = "drawing".into();
+        stage.subtitle = "Drawing your picture…".into();
+        capture("canvas-draw", &stage);
+        stage.tier = "picture".into();
+        stage.subtitle.clear();
+        stage.story_illustration = Image::load_from_path(&Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../spike-ui/ui/design/play/pond.svg")).unwrap();
+        capture("canvas-picture", &stage);
+        stage.template_kind.clear();
+        stage.tier = "error".into();
+        stage.title = "Canvas".into();
+        capture("canvas-error", &stage);
+        let (tree, _) = screen.qa_ui_tree();
+        let back = tree["elements"].as_array().unwrap().iter().find(|el|
+            el["label"] == "Back" && el["role"] == "Button" && el["bounds"][2].as_f64().unwrap_or_default() >= 240.0
+        ).expect("prominent recovery action");
+        tap_at(&screen, back["center"][0].as_f64().unwrap() as f32, back["center"][1].as_f64().unwrap() as f32);
+        assert_eq!(std::mem::take(&mut *hits.lock().unwrap()), ["back"]);
     }
 }

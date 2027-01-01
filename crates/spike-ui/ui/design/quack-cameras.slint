@@ -2,12 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-import { ScrollView } from "std-widgets.slint";
-import { Theme, Type, Grid, Motion } from "tokens.slint";
+import { Theme, Grid, Motion } from "tokens.slint";
 import { MotionMath } from "quack-transitions.slint";
 import { QuackPhotoCard, QuackSegmentedTrack } from "quack-primitives.slint";
 import { AppPhotoCorners } from "quack-libraries.slint";
-import { QuackLoadingStage } from "quack-components.slint";
+import { QuackLoadingStage, ShellKey } from "quack-components.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
@@ -37,11 +36,12 @@ export struct CameraChoice {
 export struct CameraPresetItem {
     id: string,
     name: string,
-    layout: int,
+    count: int,
 }
 
 component CameraButton inherits Rectangle {
     in property <string> label;
+    in property <string> name: root.label;
     in property <image> icon;
     in property <bool> has-icon;
     in property <bool> selected;
@@ -88,8 +88,8 @@ component CameraButton inherits Rectangle {
     }
 
     accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { root.activate(); }
+    accessible-label: root.name;
+    accessible-action-default => { if root.interactive { root.activate(); } }
 
     touch := TouchArea {
         enabled: root.interactive;
@@ -128,6 +128,9 @@ component CameraButton inherits Rectangle {
 component CameraWallTile inherits Rectangle {
     in property <CameraTile> tile;
     in property <bool> side-label;
+    in property <bool> single-side;
+    in property <bool> show-fit-controls;
+    in property <string> return-label;
     in property <bool> interactive;
     in property <bool> still;
     in property <bool> compact;
@@ -144,27 +147,34 @@ component CameraWallTile inherits Rectangle {
     private property <bool> live: root.tile.status == "live";
     private property <bool> snapshot: root.tile.status == "snapshot";
     private property <bool> covered: root.tile.status == "shutter_closed";
-    private property <bool> frame-visible: root.tile.has-frame && !root.covered
+    // A buffered frame can survive a status change. Only a confirmed image is displayable.
+    private property <bool> frame-visible: !root.empty && (root.live || root.snapshot) && root.tile.has-frame
         && root.tile.frame.width > 0 && root.tile.frame.height > 0;
     in property <bool> expanded;
     callback collapse();
+    private property <bool> waiting: !root.empty && !root.frame-visible
+        && (root.tile.status == "connecting" || root.live || root.snapshot);
+    private property <bool> asleep: root.tile.status == "asleep";
     private property <string> hint: root.empty ? @tr("Choose a camera")
-        : root.covered ? @tr("Shutter closed")
-        : root.tile.status == "asleep" ? @tr("Tap for live")
+        : root.covered ? @tr("Shutter closed") : root.asleep ? @tr("Asleep")
+        : root.waiting ? @tr("Connecting…") : root.tile.status == "offline" ? @tr("Offline")
+        : root.frame-visible ? "" : @tr("Inactive");
+    private property <string> recovery: root.covered ? @tr("Choose another camera")
+        : root.asleep ? @tr("Tap to wake")
         : root.tile.status == "offline" ? (root.tile.retry-seconds > 0
-            ? @tr("Offline · Retrying in {}s", root.tile.retry-seconds)
-            : @tr("Offline · Tap to retry"))
-        : root.tile.status == "connecting" ? @tr("Connecting…") : "";
-
-    private property <bool> audio: root.tile.has-audio && !root.covered && !root.empty;
-    private property <length> audio-width: !root.audio ? 0px : root.compact ? 72px : 218px;
+            ? @tr("Retry in {}s · Tap to retry now", root.tile.retry-seconds)
+            : @tr("Tap to retry now"))
+        : root.tile.status == "inactive" && !root.empty ? @tr("Choose a camera") : "";
+    private property <bool> audio: root.tile.has-audio && root.live && !root.empty;
+    private property <length> audio-width: !root.audio ? 0px : root.compact ? 72px : 202px;
     private property <length> audio-inset: root.side-label ? 7px : root.compact ? 12px : 19px;
     private property <length> label-inset: root.side-label ? root.image-width + 27px : 24px;
     private property <length> footer-mid: root.side-label ? root.height / 2 : (frame.height + root.height) / 2;
     private property <color> surface: root.side-label ? Theme.screen-bg : Theme.raised-bg;
 
     accessible-role: groupbox;
-    accessible-label: root.empty ? root.hint : root.tile.name + (root.live ? " · " + @tr("Live") : "");
+    accessible-label: root.empty ? root.hint : root.tile.name + " · "
+        + (root.frame-visible ? (root.live ? @tr("Live") : @tr("Snapshot")) : root.hint);
     clip: true;
     border-radius: root.expanded ? 0px : 21px;
     background: root.expanded ? #000000 : root.surface;
@@ -183,69 +193,72 @@ component CameraWallTile inherits Rectangle {
             opacity: Theme.is-night ? 0.40 : 1.0;
         }
         if !root.expanded: AppPhotoCorners { radius: 17px; surround: root.surface; }
-        if !root.empty && root.tile.status == "connecting": QuackLoadingStage {
+        if root.waiting: QuackLoadingStage {
             label: root.hint; compact: !root.expanded; still: root.still;
             ink: root.expanded ? white : Theme.ink-white;
         }
-        if root.hint != "" && (root.tile.status != "connecting" || root.empty): VerticalLayout {
-            x: 16px; width: parent.width - 32px; alignment: center; spacing: 12px;
-            if root.covered || root.empty: Rectangle {
+        if !root.frame-visible && !root.waiting: VerticalLayout {
+            x: 16px; width: parent.width - 32px; alignment: center; spacing: 8px;
+            Rectangle {
                 height: 44px;
-                Icon {
-                    x: (parent.width - self.width) / 2; width: 44px; height: 44px;
-                    source: Icons.camera-44; color: Theme.idle-ink;
+                if root.covered: Path {
+                    width: 40px; height: 40px; viewbox-width: 24; viewbox-height: 24;
+                    commands: "M5 10H19V21H5Z M8 10V7A4 4 0 0 1 16 7V10 M12 14V17";
+                    stroke-width: 3px; stroke: Theme.timer-ink; fill: transparent;
+                }
+                if !root.covered: Icon {
+                    width: 42px; height: 42px;
+                    source: root.empty ? Icons.plus-48 : root.asleep ? QuackIcons.focus-moon : Icons.wifi-strength-off-outline-32;
+                    color: root.empty ? Theme.timer-ink : Theme.level-ink;
                 }
             }
             Text {
                 text: root.hint; color: root.expanded ? white : Theme.ink-white;
-                font-size: Type.caption; horizontal-alignment: center; overflow: elide;
+                font-size: root.compact ? 24px : 29px; font-weight: 700;
+                horizontal-alignment: center; overflow: elide;
+            }
+            if root.recovery != "": Text {
+                text: root.recovery; color: Theme.idle-ink; font-size: root.compact ? 19px : 23px;
+                horizontal-alignment: center; wrap: word-wrap;
             }
         }
-        // A still frame must never be mistaken for a live stream, even in Fit.
-        if root.snapshot && !root.side-label: Rectangle {
-            x: root.rtl ? parent.width - self.width - 16px : 16px;
-            y: 14px; width: min(parent.width - 32px, status.preferred-width + 34px); height: 42px;
-            background: #151311d9; border-radius: Grid.control-radius;
+        // Snapshot stays identified when the other full-screen controls fade.
+        if root.frame-visible && (!root.expanded || root.show-fit-controls || root.snapshot): Rectangle {
+            x: root.rtl != root.expanded ? parent.width - self.width - 16px : 16px;
+            y: root.expanded ? 28px : 14px; width: status.preferred-width + 52px; height: 46px;
+            background: #121110df; border-radius: Grid.control-radius;
+            Rectangle {
+                x: 15px; width: 12px; height: 12px; border-radius: 6px;
+                background: root.live ? #74e3a5 : #ffda87;
+            }
             status := Text {
-                x: 12px; width: parent.width - 24px; height: parent.height;
-                text: @tr("Snapshot"); color: white; font-size: 21px; font-weight: 700;
-                horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                x: 35px; height: parent.height;
+                text: root.live ? @tr("Live") : @tr("Snapshot"); color: root.live ? #b3f5d2 : #ffda87;
+                font-size: 21px; font-weight: 700; vertical-alignment: center;
             }
         }
     }
-    if !root.expanded && !root.empty: Rectangle {
-        x: root.rtl ? parent.width - root.label-inset - self.width : root.label-inset;
-        y: root.footer-mid - self.height / 2;
-        width: parent.width - root.label-inset - root.audio-width - root.audio-inset - 14px;
-        height: root.side-label ? 110px : 64px;
-
-        name := Text {
-            property <length> max-name: parent.width - (root.live && !root.side-label ? 34px : 0px);
-            x: root.rtl ? parent.width - self.width : 0px;
-            y: root.side-label && (root.live || root.snapshot) ? 3px : (parent.height - self.height) / 2;
-            width: min(self.max-name, self.preferred-width); height: 54px;
-            text: root.tile.name; color: Theme.ink-white; font-weight: 700;
-            font-size: root.compact ? 31px : 36px; overflow: elide;
-            horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
+    if root.expanded && root.show-fit-controls: Rectangle {
+        background: @linear-gradient(180deg, #00000094, #00000000 18%, #00000000 78%, #000000b0);
+        Text {
+            x: root.rtl ? parent.width - self.width - 28px : 28px; y: 24px;
+            text: root.return-label; font-size: 26px; font-weight: 700; color: white;
         }
-        if root.live && !root.side-label: Rectangle {
-            x: root.rtl ? name.x - 31px : name.width + 17px; y: (parent.height - self.height) / 2;
-            width: 14px; height: 14px; border-radius: 7px; background: Theme.ok;
+        Text {
+            x: root.rtl ? 256px : 32px; y: parent.height - 106px; width: parent.width - 288px; height: 80px;
+            text: root.tile.name; font-size: 36px; color: white; font-weight: 700; overflow: elide;
+            vertical-alignment: center; horizontal-alignment: root.rtl ? right : left;
         }
-        if root.side-label && (root.live || root.snapshot): Rectangle {
-            y: 58px; height: 44px;
-            Rectangle {
-                x: root.rtl ? parent.width - self.width : 0px; y: 15px;
-                width: 14px; height: 14px; border-radius: 7px;
-                background: root.live ? Theme.ok : Theme.panel-accent;
-            }
-            Text {
-                x: root.rtl ? 0px : 27px; width: parent.width - 27px; height: parent.height;
-                text: root.live ? @tr("Live") : @tr("Snapshot");
-                color: Theme.idle-ink; font-size: 25px; font-weight: 500;
-                vertical-alignment: center; horizontal-alignment: root.rtl ? right : left; overflow: elide;
-            }
-        }
+    }
+    if !root.expanded: Text {
+        property <length> space: root.side-label ? root.label-inset : 24px;
+        x: root.rtl ? parent.width - self.space - self.width : self.space;
+        y: root.footer-mid - (root.single-side ? 194px : root.side-label ? 78px : 32px);
+        width: parent.width - self.space - (root.side-label ? 12px : root.audio-width + root.audio-inset + 14px);
+        height: 64px; text: root.empty ? @tr("Empty tile") : root.tile.name;
+        color: root.empty ? Theme.idle-ink : Theme.ink-white; font-weight: 700;
+        font-size: root.compact ? 27px : 34px; overflow: elide;
+        horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
     }
     function activate-tile() {
         if !root.interactive { return; }
@@ -253,27 +266,42 @@ component CameraWallTile inherits Rectangle {
         if root.expanded { root.collapse(); }
         else if root.empty { root.pick(); }
         else if root.tile.status == "offline" || root.tile.status == "asleep" { root.retry(); }
-        else if root.live || root.snapshot { root.focus-camera(); }
-        else if root.covered { root.pick(); }
+        else if root.frame-visible { root.focus-camera(); }
+        else if root.covered || root.tile.status == "inactive" { root.pick(); }
     }
     TouchArea {
         enabled: root.interactive;
         accessible-role: button;
-        accessible-label: root.expanded ? @tr("Back") : root.empty ? @tr("Choose a camera") : root.tile.name;
+        accessible-label: root.expanded ? root.return-label : root.empty ? @tr("Choose a camera") : root.tile.name;
         accessible-action-default => { root.activate-tile(); }
         clicked => { root.activate-tile(); }
     }
-    if !root.expanded && root.audio: CameraButton {
-        x: root.rtl ? root.audio-inset : parent.width - self.width - root.audio-inset;
-        y: root.footer-mid - self.height / 2;
-        width: root.audio-width; height: root.compact ? 72px : 68px; border-radius: self.height / 2;
-        selected: root.tile.unmuted; idle-bg: Theme.tile-outline; interactive: root.interactive;
-        label: root.tile.unmuted ? @tr("Audio on") : @tr("Muted");
+    if (!root.expanded || root.show-fit-controls) && root.audio: CameraButton {
+        property <length> offset: root.expanded ? 24px : root.side-label
+            ? parent.width - root.label-inset - self.width : root.audio-inset;
+        x: root.rtl ? self.offset : parent.width - self.width - self.offset;
+        y: root.expanded ? parent.height - 102px : root.single-side ? root.footer-mid - 104px
+            : root.side-label ? root.footer-mid : root.footer-mid - self.height / 2;
+        width: root.audio-width; height: root.compact ? 68px : 72px; border-radius: Grid.control-radius;
+        selected: root.tile.unmuted; idle-bg: root.expanded ? Theme.panel : Theme.tile-outline; interactive: root.interactive;
+        label: root.tile.unmuted ? @tr("Audio on") : @tr("Muted"); name: root.tile.name + " · " + self.label;
         icon: root.tile.unmuted ? Icons.volume-high-28 : Icons.volume-off-28;
-        has-icon: true; show-label: !root.compact; font-size: 28px; rtl: root.rtl;
+        has-icon: true; show-label: !root.compact; font-size: 24px; rtl: root.rtl;
         supports-hold: true;
         activate => { root.solo(); }
         hold => { root.mix(); }
+    }
+    if root.single-side: CameraButton {
+        width: parent.width - root.label-inset; height: 80px;
+        x: root.rtl ? 0px : root.label-inset; y: root.footer-mid + 12px;
+        label: @tr("Change camera"); font-size: 24px; has-icon: true; show-label: true;
+        icon: Icons.camera-32; rtl: root.rtl; interactive: root.interactive;
+        activate => { root.pick(); }
+    }
+    if root.single-side && root.frame-visible: Text {
+        x: root.rtl ? 0px : root.label-inset; y: root.footer-mid + 134px;
+        width: parent.width - root.label-inset; text: @tr("Tap the picture to fit the screen.");
+        font-size: 23px; color: Theme.idle-ink; wrap: word-wrap;
     }
 }
 
@@ -286,7 +314,33 @@ export component QuackCamerasApp inherits Rectangle {
     in property <[CameraChoice]> cameras;
     in property <[CameraPresetItem]> presets;
     in property <bool> constant-monitor: true;
-    out property <bool> picker-open: false;
+    in-out property <string> picker;
+    private property <bool> picker-open: root.picker != "";
+    private property <string> removal-id;
+    private property <string> removal-name;
+    private property <string> current-camera: root.selected-slot < root.tiles.length ? root.tiles[root.selected-slot].name : "";
+    private property <bool> show-fit-controls;
+    private property <string> return-label;
+    pure function listening(i: int) -> bool {
+        return i < root.tiles.length && i < root.safe-layout && root.tiles[i].status == "live"
+            && root.tiles[i].unmuted && root.tiles[i].has-audio;
+    }
+    pure function listening-name(i: int, previous: string) -> string {
+        if !root.listening(i) { return previous; }
+        return previous == "" ? root.tiles[i].name : previous + " + " + root.tiles[i].name;
+    }
+    private property <int> audible: (root.listening(0) ? 1 : 0) + (root.listening(1) ? 1 : 0)
+        + (root.listening(2) ? 1 : 0) + (root.listening(3) ? 1 : 0);
+    private property <string> mix-names: root.listening-name(3,root.listening-name(2,root.listening-name(1,root.listening-name(0,""))));
+    private property <bool> can-listen: root.tiles.length >= 2
+        && ((root.tiles[0].has-audio && root.tiles[0].status == "live") || (root.tiles[1].has-audio && root.tiles[1].status == "live"));
+    private property <bool> saved: root.picker == "views" || root.picker == "remove";
+    private property <image> blank;
+    pure function status-label(status: string) -> string {
+        return status == "live" ? @tr("Live") : status == "snapshot" ? @tr("Snapshot")
+            : status == "shutter_closed" ? @tr("Shutter closed") : status == "connecting" ? @tr("Connecting…")
+            : status == "offline" ? @tr("Offline") : status == "asleep" ? @tr("Asleep") : @tr("Inactive");
+    }
     property <bool> picker-shown: root.active && root.picker-open;
     property <bool> is-portrait: root.width < root.height;
     property <bool> motion-off: root.still || Theme.is-night;
@@ -343,17 +397,25 @@ export component QuackCamerasApp inherits Rectangle {
     // Keep Fit separate from the count selector. Focusing a grid requests
     // a one-up stream and lets the camera manager remember the exact grid.
     // A one-up overview already has that stream and only changes presentation.
-    private property <string> fit-source;
-    private property <bool> from-grid;
+    in-out property <string> fit-source;
+    in-out property <bool> from-grid;
     private property <bool> fitted: root.fit-source != "" && root.safe-layout == 1
         && root.tiles.length > 0 && root.tiles[0].id == root.fit-source;
     changed fitted => {
         // Back gestures, voice navigation and source replacement also leave Fit.
         if !root.fitted { root.fit-source = ""; }
+        root.show-fit-controls = root.fitted;
+        if root.fitted && !root.still { fit-timeout.restart(); }
+    }
+    fit-timeout := Timer {
+        interval: 3600ms; running: false;
+        triggered => { root.show-fit-controls = false; self.running = false; }
     }
     function enter-fit(slot: int) {
         root.fit-source = root.tiles[slot].id;
         root.from-grid = root.safe-layout > 1;
+        root.return-label = root.safe-layout == 2 ? @tr("Back to split")
+            : root.from-grid ? @tr("Back to grid") : @tr("Back to camera");
         if root.from-grid { root.focus-camera(slot); }
     }
     function leave-fit() {
@@ -364,10 +426,10 @@ export component QuackCamerasApp inherits Rectangle {
     background: Theme.screen-bg;
     clip: true;
 
-    public function dismiss-picker() { root.picker-open = false; }
+    public function dismiss-picker() { root.picker = ""; }
     changed active => {
         if !root.active {
-            root.picker-open = false;
+            root.picker = "";
             root.fit-source = "";
         }
     }
@@ -389,33 +451,22 @@ export component QuackCamerasApp inherits Rectangle {
                 clicked => { Feedback.back(); root.back(); }
             }
         }
-        // The title is also the source and preset picker, keeping the wall
-        // permanently usable without a second strip of controls.
-        Rectangle {
-            x: root.rtl ? parent.width - self.width - 86px : 86px;
-            width: min(parent.width - 586px, heading.preferred-width + 46px);
-            height: parent.height;
-            heading := Text {
-                x: root.rtl ? 46px : 0px; height: parent.height; width: parent.width - 46px;
-                text: @tr("Cameras"); color: Theme.ink-white;
-                font-size: root.is-portrait ? 35px : 40px; font-weight: 700;
-                horizontal-alignment: root.rtl ? right : left; vertical-alignment: center; overflow: elide;
-            }
-            Path {
-                x: root.rtl ? 6px : parent.width - 34px; y: (parent.height - self.height) / 2;
-                width: 26px; height: 26px; viewbox-width: 24; viewbox-height: 24;
-                commands: "M5 9L12 16L19 9"; stroke: Theme.idle-ink; stroke-width: 2px; fill: transparent;
-            }
-            TouchArea {
-                accessible-role: button; accessible-label: @tr("Camera controls");
-                accessible-action-default => { root.picker-open = true; }
-                clicked => { Feedback.tap(); root.picker-open = true; }
-            }
+        Text {
+            x: root.rtl ? parent.width - self.width - 86px : 86px; width: root.is-portrait ? 174px : 260px;
+            height: parent.height; text: @tr("Cameras"); color: Theme.ink-white;
+            font-size: root.is-portrait ? 32px : 38px; font-weight: 700;
+            horizontal-alignment: root.rtl ? right : left; vertical-alignment: center; overflow: elide;
+        }
+        if !root.is-portrait: Text {
+            x: root.rtl ? parent.width - 454px : 314px; width: 140px; height: parent.height;
+            text: @tr("Layout"); color: Theme.idle-ink; font-size: 24px;
+            horizontal-alignment: center; vertical-alignment: center;
         }
         QuackSegmentedTrack {
-            x: root.rtl ? 158px : parent.width - 486px;
-            y: 20px; width: 328px; key-height: 62px; font-size: 30px;
-            tone: "sky"; still: root.motion-off;
+            property <length> leading: root.is-portrait ? 252px : 454px;
+            x: root.rtl ? parent.width - self.width - self.leading : self.leading;
+            y: 20px; width: root.is-portrait ? 242px : 338px; key-height: 62px; font-size: 26px;
+            tone: "butter"; still: root.motion-off;
             options: [{ id: "1", label: "1" }, { id: "2", label: "2" },
                 { id: "3", label: "3" }, { id: "4", label: "4" }];
             property <string> confirmed-id: "" + root.safe-layout;
@@ -427,11 +478,19 @@ export component QuackCamerasApp inherits Rectangle {
             }
         }
         CameraButton {
-            x: root.rtl ? 27px : parent.width - 100px; y: 19px;
-            width: 73px; height: 72px; border-radius: 19px;
-            has-icon: true; icon: root.constant-monitor ? QuackIcons.pin-filled : QuackIcons.pin;
-            selected: root.constant-monitor;
-            label: root.constant-monitor ? @tr("Constant view") : @tr("Auto dim");
+            property <length> inset: root.is-portrait ? 166px : 226px;
+            x: root.rtl ? self.inset : parent.width - self.width - self.inset; y: 19px;
+            width: root.is-portrait ? 128px : 196px; height: 72px;
+            label: @tr("Sources"); font-size: root.is-portrait ? 22px : 25px;
+            has-icon: !root.is-portrait; icon: Icons.camera-32; show-label: true; rtl: root.rtl;
+            activate => { root.picker = "cameras"; }
+        }
+        CameraButton {
+            x: root.rtl ? 20px : parent.width - self.width - 20px; y: 19px;
+            width: root.is-portrait ? 136px : 192px; height: 72px;
+            has-icon: !root.is-portrait; icon: root.constant-monitor ? QuackIcons.pin-filled : QuackIcons.pin;
+            selected: root.constant-monitor; show-label: true; rtl: root.rtl;
+            label: root.constant-monitor ? @tr("Keep on") : @tr("Auto dim"); font-size: root.is-portrait ? 22px : 25px;
             activate => { root.set-constant-monitor(!root.constant-monitor); }
         }
     }
@@ -443,7 +502,7 @@ export component QuackCamerasApp inherits Rectangle {
         property <length> half: (root.wall-w - 22px) / 2;
         property <length> hero: (root.wall-w - 25px) * 818 / 1207;
         property <length> footer: self.count == 1 ? 102px
-            : self.count == 2 ? (self.portrait ? 119px : 121px)
+            : self.count == 2 ? (self.portrait ? 98px : 121px)
             : self.count == 4 ? 76px : self.secondary ? 96px : 125px;
         property <length> left: self.expanded ? 0px : self.count == 1 ? (root.width - self.width) / 2
             : self.portrait ? 24px
@@ -452,20 +511,22 @@ export component QuackCamerasApp inherits Rectangle {
             : (root.width - self.width * 2 - 19px) / 2 + mod(slot, 2) * (self.width + 19px);
 
         expanded: root.fitted;
-        side-label: self.portrait && self.count >= 3;
-        compact: self.side-label || self.secondary || self.count == 4;
+        single-side: !self.portrait && self.count == 1 && !self.expanded;
+        side-label: self.single-side || (self.portrait && self.count >= 3);
+        show-fit-controls: root.show-fit-controls; return-label: root.return-label;
+        compact: (self.side-label && !self.single-side) || self.secondary || self.count == 4;
         width: self.expanded ? root.width : self.portrait ? root.wall-w
-            : self.count == 1 ? min(root.wall-w, (root.height - 254px) * 16 / 9)
+            : self.count == 1 ? root.wall-w
             : self.count == 2 ? self.half
             : self.count == 3 ? (self.secondary ? root.wall-w - self.hero - 25px : self.hero)
             : min(self.half, (root.height / 2 - 144.5px) * 16 / 9);
-        image-width: self.side-label ? (self.count == 3 ? 464px : 426px) : self.width;
+        image-width: self.single-side ? self.width - 344px : self.side-label ? (self.count == 3 ? 464px : 426px) : self.width;
         height: self.expanded ? root.height : self.side-label ? (root.height - 132px) / self.count
             : self.image-width * 9 / 16 + self.footer;
         x: root.rtl ? root.width - self.width - self.left : self.left;
-        y: self.expanded ? 0px : self.count == 1 ? (self.portrait ? 315px : 122px)
+        y: self.expanded ? 0px : self.count == 1 ? (self.portrait ? 248px : 116px)
             : self.side-label ? 106px + self.height * slot
-            : self.count == 2 ? (self.portrait ? 117px + slot * (self.height + 35px) : 215px)
+            : self.count == 2 ? (self.portrait ? 117px + slot * (self.height + 20px) : 176px)
             : self.count == 3 ? (self.secondary && slot == 2 ? 455px : 134px)
             : 103px + (slot >= 2 ? self.height + 14px : 0px);
         tile: slot < root.tiles.length ? root.tiles[slot] : root.empty-tile;
@@ -478,7 +539,7 @@ export component QuackCamerasApp inherits Rectangle {
         solo => { root.select-slot(slot); root.touch-camera(slot); root.solo-audio(slot); }
         mix => { root.select-slot(slot); root.touch-camera(slot); root.toggle-mix(slot); }
         retry => { root.retry-camera(slot); }
-        pick => { root.picker-open = true; }
+        pick => { root.select-slot(slot); root.picker = "cameras"; }
         if root.is-portrait && root.safe-layout >= 3 && slot < root.safe-layout - 1: Rectangle {
             x: 2px; y: parent.height - 1px; width: parent.width - 4px; height: 1px;
             background: Theme.rule-top;
@@ -486,7 +547,7 @@ export component QuackCamerasApp inherits Rectangle {
     }
 
     if root.safe-layout == 1 && root.is-portrait && !root.fitted: Rectangle {
-        x: 24px; y: 874px; width: root.wall-w; height: 105px;
+        x: 24px; y: 796px; width: root.wall-w; height: 105px;
         background: Theme.raised-bg; border-radius: 22px;
         Icon {
             x: root.rtl ? parent.width - 71px : 33px; y: 33px;
@@ -494,7 +555,7 @@ export component QuackCamerasApp inherits Rectangle {
         }
         Text {
             x: root.rtl ? 80px : 96px; width: parent.width - 176px; height: parent.height;
-            text: @tr("Choose a camera"); color: Theme.ink-white; font-size: 31px; font-weight: 700;
+            text: @tr("Change camera"); color: Theme.ink-white; font-size: 31px; font-weight: 700;
             horizontal-alignment: root.rtl ? right : left; vertical-alignment: center; overflow: elide;
         }
         Icon {
@@ -503,12 +564,24 @@ export component QuackCamerasApp inherits Rectangle {
             transform-rotation: root.rtl ? 180deg : 0deg;
         }
         TouchArea {
-            accessible-role: button; accessible-label: @tr("Choose a camera");
-            accessible-action-default => { root.picker-open = true; }
-            clicked => { Feedback.tap(); root.picker-open = true; }
+            accessible-role: button; accessible-label: @tr("Change camera");
+            accessible-action-default => { root.picker = "cameras"; }
+            clicked => { Feedback.tap(); root.picker = "cameras"; }
         }
     }
 
+    if !root.fitted && (root.safe-layout == 2 || (root.safe-layout == 1 && root.is-portrait)): Text {
+        x: 34px; width: parent.width - 68px; height: 80px;
+        y: root.safe-layout == 1 ? 928px : parent.height - (root.is-portrait ? 94px : 126px);
+        text: !root.constant-monitor ? @tr("Auto dim is on · Switch to Keep on to watch continuously.")
+            : root.safe-layout == 1 ? (root.tiles.length > 0 && root.tiles[0].has-frame && (root.tiles[0].status == "live" || root.tiles[0].status == "snapshot")
+                ? @tr("Tap the picture to fit the screen.") : "")
+            : root.audible > 1 ? @tr("Mixing {} · Tap a speaker to listen solo.", root.mix-names)
+            : root.can-listen ? @tr("Tap a speaker to listen solo. Hold to mix camera audio.") : "";
+        color: root.audible > 1 || !root.constant-monitor ? Theme.timer-ink : Theme.idle-ink;
+        horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; overflow: elide;
+        font-size: 24px;
+    }
     if root.picker-mounted: Rectangle {
         width: parent.width;
         height: parent.height;
@@ -521,187 +594,195 @@ export component QuackCamerasApp inherits Rectangle {
         }
 
         Rectangle {
-            width: min(440px, parent.width);
-            height: parent.height;
-            x: parent.width - self.width + round((1.0 - root.picker-eff) * self.width / 1px) * 1px;
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.line;
-
+            width: min(664px, parent.width - 48px); height: parent.height;
+            property <length> offset: round((1.0 - root.picker-eff) * self.width / 1px) * 1px;
+            x: root.rtl ? -self.offset : parent.width - self.width + self.offset;
+            background: Theme.panel; border-width: 1px; border-color: Theme.rule-top;
             TouchArea {}
             VerticalLayout {
-                padding: 20px;
-                spacing: 14px;
+                padding: 28px; spacing: 18px;
                 HorizontalLayout {
+                    height: 68px;
                     Text {
-                        text: @tr("Cameras");
-                        color: Theme.text;
-                        font-size: 30px;
-                        font-weight: 600;
+                        text: @tr("Camera views"); color: Theme.ink-white; font-size: 32px; font-weight: 700;
                         vertical-alignment: center;
                     }
                     CameraButton {
-                        width: 92px;
-                        height: 44px;
-                        selected: true;
-                        label: @tr("Done");
-                        activate => { if (root.picker-shown) { root.dismiss-picker(); } }
+                        width: 122px; height: 68px; font-size: 24px; label: @tr("Done");
+                        activate => { root.dismiss-picker(); }
                     }
                 }
-                VerticalLayout {
-                    spacing: 8px;
-                    HorizontalLayout {
-                        spacing: 8px;
+                QuackSegmentedTrack {
+                    key-height: 68px; font-size: 25px; still: root.motion-off;
+                    options: [{id:"cameras",label:@tr("Cameras")},{id:"views",label:@tr("Saved views")}];
+                    selected-id: root.saved ? "views" : "cameras";
+                    selected(id) => { if root.picker-shown { root.picker = id; } }
+                }
+                if root.saved: VerticalLayout {
+                    spacing: 18px;
+                    Text {
+                        text: @tr("Save the current layout and audio choices."); color: Theme.idle-ink;
+                        font-size: 22px; wrap: word-wrap;
+                    }
+                    CameraButton {
+                        height: 84px; selected: true; label: @tr("Save current view"); font-size: 25px;
+                        icon: Icons.plus-36; has-icon: true; show-label: true; rtl: root.rtl;
+                        activate => { if root.picker == "views" { root.pin-preset(); } }
+                    }
+                    Text {
+                        height: 64px; text: root.presets.length > 0 ? @tr("Saved views") : @tr("No saved views yet");
+                        font-size: 24px; font-weight: 600; color: Theme.ink-white; vertical-alignment: center;
+                    }
+                    Flickable {
+                        vertical-stretch: 1; content-height: max(self.height, root.presets.length * 116px);
+                        for preset[i] in root.presets: Rectangle {
+                            x: 0px; y: i * 116px; width: parent.width; height: 104px;
+                            border-radius: Grid.tile-radius; background: preset-touch.pressed ? Theme.tile-outline : Theme.raised-bg;
+                            VerticalLayout {
+                                x: root.rtl ? 110px : 24px; width: parent.width - 134px; alignment: center; spacing: 4px;
+                                Text {
+                                    text: preset.name; font-size: 25px; font-weight: 700;
+                                    color: Theme.ink-white; overflow: elide;
+                                }
+                                Text {
+                                    text: preset.count == 1 ? @tr("1 camera") : @tr("{} cameras", preset.count);
+                                    font-size: 21px; color: Theme.idle-ink;
+                                }
+                            }
+                            preset-touch := TouchArea {
+                                x: root.rtl ? 100px : 0px; width: parent.width - 100px;
+                                accessible-role: button; accessible-label: preset.name;
+                                clicked => {
+                                    if root.picker == "views" {
+                                        Feedback.tap(); root.open-preset(preset.id); root.dismiss-picker();
+                                    }
+                                }
+                            }
+                            ShellKey {
+                                x: root.rtl ? 16px : parent.width - self.width - 16px;
+                                width: 76px; height: 76px; name: @tr("Remove {}",preset.name); action-key: preset.id;
+                                glyph: Icons.delete-48; glyph-size: 34px; ink: Theme.danger; fill: Theme.track-bg;
+                                activated => {
+                                    if root.picker == "views" {
+                                        root.removal-id = preset.id; root.removal-name = preset.name; root.picker = "remove";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !root.saved: VerticalLayout {
+                    spacing: 16px;
+                    if root.safe-layout > 1: HorizontalLayout {
+                        height: 72px; spacing: 8px;
                         Text {
-                            text: @tr("Pinned views");
-                            color: Theme.text-2;
-                            font-size: 16px;
-                            font-weight: 500;
-                            vertical-alignment: center;
+                            width: 178px; text: @tr("Replace tile"); font-size: 24px; font-weight: 700;
+                            color: Theme.ink-white; vertical-alignment: center;
+                        }
+                        for n in root.safe-layout: CameraButton {
+                            height: 72px; font-size: 26px; label: "" + (n + 1); name: @tr("Tile {}", n + 1);
+                            selected: root.selected-slot == n;
+                            activate => { root.select-slot(n); }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 62px; spacing: 14px;
+                        Text {
+                            text: @tr("Tile {} · {}", root.selected-slot + 1, root.current-camera == "" ? @tr("Empty tile") : root.current-camera);
+                            font-size: 23px; color: Theme.idle-ink; vertical-alignment: center; overflow: elide;
                         }
                         CameraButton {
-                            width: 120px;
-                            height: 38px;
-                            label: @tr("+ Pin view");
-                            activate => { if (root.picker-shown) { root.pin-preset(); } }
+                            width: 160px; height: 62px; font-size: 21px; rtl: root.rtl;
+                            label: @tr("Refresh"); icon: Icons.refresh-44; has-icon: true; show-label: true; icon-size: 26px;
+                            activate => { if root.picker-shown { root.refresh-cameras(); } }
                         }
                     }
-                    if root.presets.length > 0: HorizontalLayout {
-                        spacing: 6px;
-                        for preset in root.presets: CameraButton {
-                            height: 38px;
-                            horizontal-stretch: 0;
-                            label: preset.name + " · " + preset.layout;
-                            supports-hold: true;
-                            activate => {
-                                if (root.picker-shown) {
-                                    root.open-preset(preset.id);
-                                    root.dismiss-picker();
-                                }
-                            }
-                            hold => {
-                                if (root.picker-shown) {
-                                    root.delete-preset(preset.id);
-                                }
-                            }
+                    Flickable {
+                        vertical-stretch: 1; content-height: max(self.height, choices.preferred-height);
+                        if root.cameras.length == 0: Text {
+                            y: 64px; width: parent.width; text: @tr("No cameras available");
+                            horizontal-alignment: center; font-size: 24px; color: Theme.idle-ink;
                         }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: @tr("Tile");
-                        color: Theme.text-2;
-                        font-size: 16px;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                    }
-                    for count in root.safe-layout: CameraButton {
-                        width: 48px;
-                        height: 40px;
-                        label: "\{count + 1}";
-                        selected: root.selected-slot == count;
-                        activate => { root.select-slot(count); }
-                    }
-                }
-                ScrollView {
-                    content-height: choices.preferred-height;
-                    choices := VerticalLayout {
-                        width: parent.width;
-                        spacing: 8px;
-                        for camera in root.cameras: VerticalLayout {
-                            spacing: 6px;
-                            if camera.show-room-header && camera.room != "": Text {
-                                text: camera.room;
-                                color: Theme.text-2;
-                                font-size: 15px;
-                                font-weight: 600;
-                            }
-                            Rectangle {
-                                height: 76px;
-                                background: choice-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-                                border-radius: 12px;
-                                HorizontalLayout {
-                                    padding: 8px;
-                                    spacing: 12px;
+                        choices := VerticalLayout {
+                            x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 10px;
+                            for camera in root.cameras: VerticalLayout {
+                                spacing: 6px;
+                                if camera.show-room-header && camera.room != "": Text {
+                                    text: camera.room; color: Theme.idle-ink; font-size: 21px; font-weight: 600;
+                                }
+                                Rectangle {
+                                    property <bool> current: root.selected-slot < root.tiles.length && camera.id == root.tiles[root.selected-slot].id;
+                                    height: 96px; background: choice-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
+                                    border-radius: Grid.tile-radius;
                                     QuackPhotoCard {
-                                        width: 96px;
-                                        source: camera.thumbnail;
-                                        radius: Grid.track-radius;
-                                        show-scrim: false;
-                                        still: root.still || Theme.is-night;
-                                        if !camera.has-thumbnail: Image {
-                                            width: 28px;
-                                            height: 28px;
-                                            source: Icons.camera-32;
-                                            colorize: Theme.text-2;
-                                        }
+                                        property <bool> visible-frame: camera.has-thumbnail && camera.status != "shutter_closed";
+                                        x: root.rtl ? parent.width - self.width - 14px : 14px;
+                                        width: 118px; height: 72px; source: self.visible-frame ? camera.thumbnail : root.blank;
+                                        radius: Grid.track-radius; show-scrim: false; still: root.motion-off;
+                                        if !self.visible-frame: Icon { width: 36px; height: 36px; source: Icons.camera-32; color: Theme.idle-ink; }
                                     }
                                     VerticalLayout {
-                                        alignment: center;
-                                        spacing: 4px;
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            Rectangle {
-                                                width: 6px;
-                                                Rectangle {
-                                                    y: (parent.height - self.height) / 2;
-                                                    width: 6px;
-                                                    height: 6px;
-                                                    border-radius: 3px;
-                                                    background: camera.status == "live" ? Theme.ok
-                                                        : camera.status == "offline" ? Theme.danger
-                                                        : camera.status == "snapshot" ? Theme.accent
-                                                        : Theme.text-2;
-                                                }
-                                            }
-                                            Text {
-                                                text: camera.name;
-                                                color: Theme.text;
-                                                font-size: 18px;
-                                                font-weight: 500;
-                                                overflow: elide;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        if camera.badge != "" || camera.status != "": Text {
-                                            text: camera.badge != "" && camera.status != ""
-                                                ? (camera.badge + " · " + camera.status)
-                                                : (camera.badge != "" ? camera.badge : camera.status);
-                                            color: Theme.text-2;
-                                            font-size: 15px;
-                                            overflow: elide;
+                                        x: root.rtl ? 66px : 152px; width: parent.width - 218px;
+                                        alignment: center; spacing: 4px;
+                                        Text { text: camera.name; font-size: 25px; font-weight: 600; color: Theme.ink-white; overflow: elide; }
+                                        Text {
+                                            text: (camera.badge == "" ? "" : camera.badge + " · ") + root.status-label(camera.status);
+                                            color: camera.status == "live" ? Theme.ok : Theme.idle-ink; font-size: 20px; overflow: elide;
                                         }
                                     }
-                                }
-                                choice-touch := TouchArea {
-                                    clicked => {
-                                        if (root.picker-shown) {
-                                            Feedback.tap();
-                                            let slot = root.selected-slot;
-                                            root.select-camera(slot, camera.id);
-                                            root.picker-slot = slot;
-                                            root.selected-source = camera.id;
-                                            root.dismiss-picker();
+                                    Icon {
+                                        x: root.rtl ? 18px : parent.width - self.width - 18px; width: 32px; height: 32px;
+                                        source: parent.current ? QuackIcons.check-small : Icons.chevron-right-28;
+                                        color: parent.current ? Theme.timer-ink : Theme.idle-ink;
+                                        transform-rotation: root.rtl && !parent.current ? 180deg : 0deg;
+                                    }
+                                    choice-touch := TouchArea {
+                                        accessible-role: button; accessible-label: @tr("Choose {}",camera.name);
+                                        accessible-checkable: true; accessible-checked: parent.current;
+                                        clicked => {
+                                            if root.picker-shown {
+                                                Feedback.tap();
+                                                let slot = root.selected-slot;
+                                                if !parent.current { root.select-camera(slot, camera.id); }
+                                                root.picker-slot = slot; root.selected-source = camera.id; root.dismiss-picker();
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                }
-                HorizontalLayout {
-                    alignment: end;
-                    CameraButton {
-                        width: 112px;
-                        height: 44px;
-                        label: @tr("Refresh");
-                        activate => { if (root.picker-shown) { root.refresh-cameras(); } }
                     }
                 }
             }
         }
-        // Stationary full-stage shield absorbs all taps while the picker is dismissing.
+        if root.picker == "remove": Rectangle {
+            background: Theme.scrim;
+            TouchArea { clicked => { root.picker = "views"; } }
+            Rectangle {
+                width: 640px; height: 358px; background: Theme.panel; border-radius: Grid.card-radius;
+                border-color: Theme.rule-top; border-width: 1px;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 30px; spacing: 12px;
+                    Text { text: @tr("Remove saved view?"); font-size: 32px; font-weight: 700; horizontal-alignment: center; color: Theme.ink-white; }
+                    Text { text: root.removal-name; color: Theme.timer-ink; font-size: 28px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+                    Text { text: @tr("The cameras will stay available."); color: Theme.idle-ink; font-size: 23px; horizontal-alignment: center; }
+                    HorizontalLayout {
+                        height: 84px; spacing: 14px;
+                        CameraButton { height: 84px; label: @tr("Cancel"); font-size: 25px; activate => { root.picker = "views"; } }
+                        ShellKey {
+                            width: 280px; height: 84px; type-size: 25px; label: @tr("Remove");
+                            action-key: root.removal-id; ink: Theme.danger;
+                            activated => {
+                                if root.picker == "remove" && root.removal-id != "" {
+                                    root.delete-preset(root.removal-id); root.removal-id = ""; root.picker = "views";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !root.picker-shown: TouchArea {}
     }
 }

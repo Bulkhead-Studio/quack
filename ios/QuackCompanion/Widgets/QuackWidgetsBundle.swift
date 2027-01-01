@@ -145,23 +145,12 @@ struct QuackVoiceLiveActivity: Widget {
     }
 
     private func phaseLabel(for phase: String) -> String {
-        switch phase {
-        case "listening": "Listening"
-        case "thinking": "Thinking"
-        case "connecting": "Connecting"
-        case "speaking": "Speaking"
-        case "idle": "Timer"
-        default: "Active"
-        }
+        guard let current = QuackVoicePhase(rawValue: phase) else { return "Active" }
+        return current == .idle ? "Timer" : current.stageLabel
     }
 
     private func phaseTint(for phase: String) -> Color {
-        switch phase {
-        case "listening": Color(red: 0.96, green: 0.84, blue: 0.36)
-        case "thinking", "connecting": Color(red: 0.45, green: 0.78, blue: 0.98)
-        case "speaking": Color(red: 0.76, green: 0.94, blue: 0.56)
-        default: Color(red: 0.97, green: 0.48, blue: 0.25)
-        }
+        QuackTokens.citrus.voiceColor(for: QuackVoicePhase(rawValue: phase) ?? .idle)
     }
 
 }

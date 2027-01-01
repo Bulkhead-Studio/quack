@@ -2,21 +2,22 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-// Quack OS v3 Photos Screen Saver overlay + Direction B Setup sheet + zero-typing QR phone link.
-// Full-bleed 18s (1.01->1.08) Ken Burns (frozen 0ms in Night/Sleep/still), Night 0.42 photo dimming,
-// Diptych with crisp 12px #000000 gutter & counter-motion, smooth bottom gradient scrim (zero opaque
-// boxes), steady tabular Direction B whispers, swipe-based photo browsing, and Zero-Pill top HUD controls.
+// Photos, slideshow settings and phone linking. Keep the displayed image, timer and
+// clock stationary while revealing controls or browsing into a neighbouring frame.
 
 import { Theme, Grid, Motion } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
-import { QuackToggleSwitch } from "quack-components.slint";
+import { QuackToggleSwitch, ShellKey } from "quack-components.slint";
+import { AppHeader } from "quack-libraries.slint";
+import { QuackPhotoCard } from "quack-primitives.slint";
 
 export struct ScreensaverAlbumRow {
     id: string,
     label: string,
     photo-count: int,
+    cover: image,
     selected: bool,
     status: string,
     removable: bool,
@@ -399,17 +400,14 @@ export component QuackScreensaverOverlay inherits Rectangle {
         : root.slot-b.diptych && root.slot-b.image-secondary.width > 0;
     property <string> display-caption: root.active-slot == 0 ? root.slot-a.caption : root.slot-b.caption;
     property <string> cur-album: root.active-slot == 0 ? root.slot-a.album-label : root.slot-b.album-label;
-    property <string> active-memory-badge: root.cur-is-diptych
+    property <string> active-memory-badge: root.cur-is-diptych || root.is-night
         ? ""
         : (root.active-slot == 0 ? root.slot-a.memory-badge : root.slot-b.memory-badge);
     property <bool> has-meta: root.show-caption && (root.display-caption != "" || root.cur-album != "" || root.active-memory-badge != "");
-    property <length> meta-stack-h: !root.has-meta ? 0px
-        : (root.active-memory-badge != "" ? 30px : 0px)
-        + (root.display-caption != "" ? 32px : 0px)
-        + (root.cur-album != "" ? 24px : 0px);
-    property <color> whisper-accent: root.is-night ? Theme.butter-ink
-        : Theme.palette == "alabaster" ? #ffd859 : Theme.butter;
-
+    property <bool> empty: root.slot-a.image.width == 0 && root.slot-b.image.width == 0;
+    property <color> photo-ink: root.is-night ? #e4dbcd : #ffffff;
+    property <color> photo-muted: root.is-night ? #c1b8ac : #f5f1eb;
+    property <color> whisper-accent: root.is-night ? #e4dbcd : #ffdc88;
     property <string> lbl-photos: root.ui-lang == "he" ? "תמונות"
         : root.ui-lang == "ru" ? "Фото" : "Photos";
 
@@ -563,30 +561,6 @@ export component QuackScreensaverOverlay inherits Rectangle {
             top-inset: root.top-inset;
         }
 
-        // Fallback if no photo image is loaded yet.
-        if root.slot-a.image.width == 0 && root.slot-b.image.width == 0: Rectangle {
-            width: parent.width;
-            height: parent.height;
-
-            Icon {
-                x: (parent.width - 48px) / 2;
-                y: parent.height / 2 - 58px;
-                width: 48px;
-                height: 48px;
-                source: Icons.image-multiple-48;
-                color: #a69f96.with-alpha(root.whisper-opacity);
-            }
-
-            Text {
-                x: 40px;
-                y: parent.height / 2 + 4px;
-                width: parent.width - 80px;
-                text: "No photos ready yet · Tap to configure";
-                font-size: 20px;
-                color: #ffffff.with-alpha(root.whisper-opacity * 0.85);
-                horizontal-alignment: center;
-            }
-        }
     }
 
     // A continuous bottom scrim keeps the photograph visible behind both whispers.
@@ -729,409 +703,151 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
     }
 
-    // ---- Direction B Bottom-Start Whisper: Tabular Clock + Date + Weather + Active Timer ----
-    if root.show-clock: Rectangle {
-        x: root.is-rtl
-            ? (parent.width - (root.portrait ? 32px : 36px) - self.width)
-            : (root.portrait ? 32px : 36px);
-        y: parent.height
-            - (root.portrait ? (root.has-meta ? (132px + root.meta-stack-h + 12px) : 132px) : 132px);
-        width: root.portrait ? (parent.width - 64px) : min(560px, parent.width * 0.50);
-        height: 112px;
-        opacity: root.whisper-opacity;
-
-        // Explicit LTR tabular clock (Theme.clock-cyan hour + #ffffff minute).
+    if root.empty: VerticalLayout {
+        alignment: center; spacing: 20px; padding: 60px; opacity: root.whisper-opacity;
         HorizontalLayout {
-            x: root.is-rtl ? (parent.width - self.preferred-width) : 0px;
-            y: 0px;
-            height: 76px;
-            spacing: 2px;
-            alignment: start;
-
-            if root.clock-hours != "" && root.clock-minutes != "": Text {
-                text: root.clock-hours;
-                font-family: "DM Sans Tnum";
-                font-size: root.top-inset > 100px ? 60px : 72px;
-                font-weight: 500;
-                letter-spacing: -2.5px;
-                color: Theme.clock-cyan;
-                vertical-alignment: center;
-            }
-            if root.clock-hours != "" && root.clock-minutes != "": Text {
-                text: ":";
-                font-family: "DM Sans Tnum";
-                font-size: root.top-inset > 100px ? 56px : 68px;
-                font-weight: 500;
-                color: #ffffffa6;
-                vertical-alignment: center;
-            }
-            if root.clock-hours != "" && root.clock-minutes != "": Text {
-                text: root.clock-minutes;
-                font-family: "DM Sans Tnum";
-                font-size: root.top-inset > 100px ? 60px : 72px;
-                font-weight: 500;
-                letter-spacing: -2.5px;
-                color: #ffffff;
-                vertical-alignment: center;
-            }
-            if root.clock-hours == "" || root.clock-minutes == "": Text {
-                text: root.clock-time;
-                font-family: "DM Sans Tnum";
-                font-size: root.top-inset > 100px ? 60px : 72px;
-                font-weight: 500;
-                letter-spacing: -2.5px;
-                color: #ffffff;
-                vertical-alignment: center;
-            }
-        }
-
-        // Sub-row: short date · weather · optional fixed-width active timer chip with +N badge.
-        HorizontalLayout {
-            x: root.is-rtl ? (parent.width - self.preferred-width) : 2px;
-            y: 78px;
-            height: 30px;
-            spacing: 10px;
-            alignment: start;
-
-            if root.clock-date != "": Text {
-                text: root.clock-date;
-                font-size: 19px;
-                font-weight: 600;
-                color: #ffffffeb;
-                vertical-alignment: center;
-            }
-
-            if root.clock-date != "" && root.weather-temp != "": Text {
-                text: "·";
-                font-size: 19px;
-                font-weight: 600;
-                color: #ffffffa8;
-                vertical-alignment: center;
-            }
-
-            if root.weather-temp != "": Text {
-                text: "☀ " + root.weather-temp;
-                font-family: "DM Sans Tnum";
-                font-size: 19px;
-                font-weight: 600;
-                color: #ffffffeb;
-                vertical-alignment: center;
-            }
-
-            if root.timer-left != "": Rectangle {
-                height: 28px;
-                width: saver-tm-row.preferred-width;
-                border-radius: Grid.stamp-radius;
-                background: #100f0ec7;
-                border-width: 1px;
-                border-color: #ffffff38;
-
-                saver-tm-row := HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    spacing: 6px;
-                    alignment: center;
-
-                    if root.timer-label != "": Text {
-                        text: root.timer-label;
-                        font-size: 16px;
-                        font-weight: 700;
-                        color: #ffffff;
-                        vertical-alignment: center;
-                        accessible-role: text;
-                        accessible-label: self.text;
-                    }
-
-                    // Fixed-width tabular countdown (zero horizontal oscillation).
-                    Text {
-                        min-width: 52px;
-                        text: root.timer-left;
-                        font-family: "DM Sans Tnum";
-                        font-size: 16px;
-                        font-weight: 700;
-                        color: #ffffff;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                    }
-
-                    if root.timer-extra > 0: Text {
-                        text: "+" + root.timer-extra;
-                        font-family: "DM Sans Tnum";
-                        font-size: 16px;
-                        font-weight: 800;
-                        color: root.whisper-accent;
-                        vertical-alignment: center;
-                        accessible-role: text;
-                        accessible-label: self.text;
-                    }
-                }
-            }
-        }
-    }
-
-    // ---- Direction B Bottom-End Whisper: Squared ON THIS DAY + Caption + Album ----
-    if root.has-meta: Rectangle {
-        x: root.portrait
-            ? 32px
-            : (root.is-rtl ? 36px : (parent.width - 36px - self.width));
-        y: parent.height - (root.portrait ? 116px : 118px);
-        width: root.portrait ? (parent.width - 64px) : min(520px, parent.width * 0.44);
-        height: 92px;
-        opacity: root.whisper-opacity;
-
-        VerticalLayout {
-            spacing: 4px;
-            alignment: end;
-
-            if root.active-memory-badge != "": HorizontalLayout {
-                alignment: root.portrait ? (root.is-rtl ? end : start) : (root.is-rtl ? start : end);
-                Rectangle {
-                    height: 26px;
-                    width: mem-txt.preferred-width + 18px;
-                    border-radius: Grid.stamp-radius;
-                    background: #100f0edb;
-                    border-width: 1px;
-                    border-color: #ffffff3d;
-
-                    mem-txt := Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: root.active-memory-badge == "On this day" ? "ON THIS DAY" : root.active-memory-badge;
-                        font-size: 14px;
-                        font-weight: 800;
-                        letter-spacing: 0.6px;
-                        color: root.whisper-accent;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            if root.display-caption != "": Text {
-                width: parent.width;
-                text: root.display-caption;
-                font-size: 22px;
-                font-weight: 700;
-                color: #ffffff;
-                horizontal-alignment: root.portrait
-                    ? (root.is-rtl ? right : left)
-                    : (root.is-rtl ? left : right);
-                overflow: elide;
-            }
-
-            if root.cur-album != "": Text {
-                width: parent.width;
-                text: root.cur-album;
-                font-size: 17px;
-                font-weight: 500;
-                color: #ffffffdf;
-                horizontal-alignment: root.portrait
-                    ? (root.is-rtl ? right : left)
-                    : (root.is-rtl ? left : right);
-                overflow: elide;
-            }
-        }
-    }
-
-    // ---- Top-center Hide / Undo toast bar ----
-    if root.toast-message != "": Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: 24px;
-        width: min(parent.width - 64px, toast-row.preferred-width);
-        height: 48px;
-        border-radius: Grid.track-radius;
-        background: #0e0d0ce6;
-        border-width: 1px;
-        border-color: #ffffff38;
-        opacity: root.open-progress;
-
-        TouchArea {
-            enabled: root.active;
-        }
-
-        toast-row := HorizontalLayout {
-            padding-left: 18px;
-            padding-right: root.toast-undoable ? 8px : 18px;
-            spacing: 12px;
             alignment: center;
+            Rectangle {
+                width: 138px; height: 138px; border-radius: 69px; background: Theme.raised-bg;
+                Icon { width: 76px; height: 76px; source: Icons.image-multiple-48; color: Theme.butter; }
+            }
+        }
+        Text {
+            text: @tr("No photos ready"); font-size: 46px; font-weight: 700;
+            color: root.photo-ink; horizontal-alignment: center;
+        }
+        Text {
+            text: @tr("Connect a photo album to start the slideshow."); font-size: 26px;
+            color: root.photo-muted; horizontal-alignment: center; wrap: word-wrap;
+        }
+        Rectangle { height: 12px; }
+        HorizontalLayout {
+            alignment: center;
+            ShellKey {
+                width: 300px; height: 86px; label: @tr("Open settings");
+                type-size: 26px; fill: Theme.butter; ink: Theme.butter-ink;
+                activated => { if root.active { root.open-setup(); } }
+            }
+        }
+    }
 
+    // Preserve the two reading anchors across single, split and night views.
+    if root.show-clock && !root.empty: Rectangle {
+        width: root.portrait && root.has-meta ? 319px : parent.width * 0.45;
+        x: root.is-rtl ? parent.width - self.width - 36px : 36px;
+        y: parent.height - 175px; height: 145px;
+        opacity: root.whisper-opacity;
+        Text {
+            x: 0px; y: 0px; height: 104px; width: parent.width;
+            text: root.clock-hours != "" && root.clock-minutes != ""
+                ? root.clock-hours + ":" + root.clock-minutes : root.clock-time;
+            font-family: "DM Sans Tnum"; font-size: root.portrait ? 88px : 98px; font-weight: 500;
+            color: root.photo-ink; letter-spacing: -3px;
+            vertical-alignment: center; horizontal-alignment: root.is-rtl ? right : left;
+        }
+        Text {
+            x: 1px; y: 111px; width: parent.width - 2px; height: 34px;
+            text: root.clock-date + (root.clock-date != "" && root.weather-temp != "" ? " · " : "") + root.weather-temp;
+            font-size: root.portrait ? 21px : 24px; font-weight: 600; color: root.photo-muted;
+            horizontal-alignment: root.is-rtl ? right : left; vertical-alignment: center; overflow: elide;
+        }
+    }
+    if root.has-meta && !root.empty: VerticalLayout {
+        width: root.show-clock ? (root.portrait ? parent.width - 418px : parent.width * 0.46) : parent.width - 72px;
+        x: root.is-rtl ? 36px : parent.width - self.width - 36px;
+        y: parent.height - 192px; height: 162px;
+        alignment: end; spacing: 7px; opacity: root.whisper-opacity;
+        if root.active-memory-badge != "": Text {
+            text: root.active-memory-badge; font-size: 21px; font-weight: 700; color: root.whisper-accent;
+            horizontal-alignment: root.is-rtl ? left : right; overflow: elide;
+        }
+        if root.display-caption != "": Text {
+            text: root.display-caption; font-size: root.portrait ? 27px : 31px;
+            color: root.photo-ink; font-weight: 700; max-height: 82px;
+            horizontal-alignment: root.is-rtl ? left : right; wrap: word-wrap; overflow: elide;
+        }
+        if root.cur-album != "": Text {
+            text: root.cur-album; font-size: 22px; color: root.photo-muted;
+            horizontal-alignment: root.is-rtl ? left : right; overflow: elide;
+        }
+    }
+    if root.timer-left != "": Rectangle {
+        x: root.is-rtl ? 24px : parent.width - self.width - 24px; y: 22px;
+        width: min(382px, timer-info.preferred-width); height: 82px;
+        border-radius: Grid.control-radius; background: #13110fde; opacity: root.whisper-opacity;
+        timer-info := HorizontalLayout {
+            padding-left: 22px; padding-right: 22px; alignment: center; spacing: 12px;
+            if root.timer-label != "": Text {
+                text: root.timer-label; font-size: 22px; font-weight: 600; color: root.photo-ink;
+                vertical-alignment: center; overflow: elide; min-width: 0px;
+            }
             Text {
-                height: 48px;
-                text: root.toast-message;
-                font-size: 17px;
-                font-weight: 600;
-                color: #ffffff;
-                vertical-alignment: center;
-                overflow: elide;
+                text: root.timer-left; font-size: 39px; font-family: "DM Sans Tnum"; font-weight: 700;
+                color: root.whisper-accent; min-width: self.preferred-width; vertical-alignment: center;
             }
-
-            if root.toast-undoable: Rectangle {
-                width: max(68px, undo-lbl.preferred-width + 24px);
-                height: 48px;
-
-                Rectangle {
-                    x: 0px;
-                    y: 7px;
-                    width: parent.width;
-                    height: 34px;
-                    border-radius: Grid.control-radius;
-                    transform-scale: undo-hide-touch.pressed ? 0.95 : 1.0;
-                    background: undo-hide-touch.pressed ? Theme.butter.darker(0.15) : Theme.butter;
-                    animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
-
-                    undo-lbl := Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: "Undo";
-                        font-size: 16px;
-                        font-weight: 700;
-                        color: Theme.butter-ink;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    undo-hide-touch := TouchArea {
-                        enabled: root.active && root.toast-undoable;
-                        clicked => {
-                            Feedback.tap();
-                            root.undo-hide-clicked();
-                        }
-                    }
+            if root.timer-extra > 0: Text {
+                text: "+" + root.timer-extra; color: root.photo-ink; font-size: 21px; font-weight: 600;
+                font-family: "DM Sans Tnum"; min-width: self.preferred-width; vertical-alignment: center;
+            }
+        }
+    }
+    if root.hud-amt > 0.01 && !root.empty: Rectangle {
+        x: root.is-rtl ? parent.width - self.width - 24px : 24px; y: 26px;
+        width: 311px; height: 74px; opacity: root.hud-amt;
+        ShellKey {
+            x: root.is-rtl ? parent.width - self.width : 0px; width: 74px; height: 74px;
+            name: root.exit-label; fill: #141210de; ink: white;
+            glyph: root.is-rtl ? Icons.chevron-right-28 : QuackIcons.arrow-left; glyph-size: 35px;
+            activated => {
+                if root.active && root.hud-amt > 0.5 {
+                    hud-timer.running = false; root.hud-visible = false; root.exit-clicked();
+                }
+            }
+        }
+        ShellKey {
+            x: 86px; width: 139px; height: 74px; label: @tr("Hide"); fill: #292624ed; ink: white; type-size: 25px;
+            activated => {
+                if root.active && root.hud-amt > 0.5 {
+                    if !root.is-still { hud-timer.restart(); }
+                    root.hide-current();
+                }
+            }
+        }
+        ShellKey {
+            x: root.is-rtl ? 0px : parent.width - self.width; width: 74px; height: 74px;
+            name: root.lbl-photos; fill: #141210de; ink: white; glyph: Icons.image-multiple-48; glyph-size: 36px;
+            activated => {
+                if root.active && root.hud-amt > 0.5 {
+                    hud-timer.running = false; root.hud-visible = false; root.open-setup();
                 }
             }
         }
     }
 
-    // ---- Tap HUD Top Bar: Back circle | Hide + Photos circle ----
-    Rectangle {
-        x: 24px;
-        y: 20px;
-        width: parent.width - 48px;
-        height: 60px;
-        opacity: root.hud-amt;
-        visible: root.hud-amt > 0.01;
-
-        // Back circle (leading edge, mirrored RTL)
-        Rectangle {
-            x: root.is-rtl ? (parent.width - 56px) : 0px;
-            y: 2px;
-            width: 56px;
-            height: 56px;
-            border-radius: 28px;
-            background: exit-touch.pressed ? #26231fe6 : #0e0d0cd6;
-            border-width: 1px;
-            border-color: #ffffff38;
-            transform-scale: exit-touch.pressed ? 0.94 : 1.0;
-
-            animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
-
-            Icon {
-                x: 15px;
-                y: 15px;
-                width: 26px;
-                height: 26px;
-                source: root.is-rtl ? Icons.chevron-right-28 : QuackIcons.arrow-left;
-                color: #ffffff;
+    if root.toast-message != "": Rectangle {
+        y: root.portrait ? 130px : 21px;
+        width: min(parent.width - 56px, toast-row.preferred-width); height: 84px;
+        background: #201d19f5; border-radius: Grid.tile-radius; opacity: root.open-progress;
+        TouchArea {}
+        toast-row := HorizontalLayout {
+            alignment: center; padding-left: 24px; padding-right: root.toast-undoable ? 8px : 24px; spacing: 24px;
+            Text {
+                text: root.toast-message; font-size: 23px; font-weight: 600;
+                color: root.photo-ink; vertical-alignment: center; overflow: elide;
             }
-
-            exit-touch := TouchArea {
-                enabled: root.active && root.hud-amt > 0.5;
-                accessible-role: button;
-                accessible-label: root.exit-label;
-                clicked => {
-                    Feedback.back();
-                    hud-timer.running = false;
-                    root.hud-visible = false;
-                    root.exit-clicked();
-                }
-            }
-        }
-
-        // Trailing group: Hide chip + Photos circle
-        HorizontalLayout {
-            width: self.preferred-width;
-            x: root.is-rtl ? 0px : (parent.width - self.width);
-            y: 2px;
-            height: 56px;
-            spacing: 12px;
-            alignment: center;
-
-            // Squared Hide chip
-            Rectangle {
-                height: 50px;
-                width: hide-lbl.preferred-width + 28px;
-                border-radius: Grid.track-radius;
-                background: hide-touch.pressed ? #26231fe6 : #0e0d0cdb;
-                border-width: 1px;
-                border-color: #ffffff38;
-                transform-scale: hide-touch.pressed ? 0.95 : 1.0;
-
-                animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
-
-                hide-lbl := Text {
-                    width: parent.width;
-                    height: parent.height;
-                    text: "Hide";
-                    font-size: 17px;
-                    font-weight: 600;
-                    color: #ffffffd6;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-
-                hide-touch := TouchArea {
-                    enabled: root.active && root.hud-amt > 0.5;
-                    accessible-role: button;
-                    accessible-label: "Hide";
-                    clicked => {
-                        Feedback.tap();
-                        if (!root.is-still) {
-                            hud-timer.running = false;
-                            hud-timer.running = true;
-                        }
-                        root.hide-current();
-                    }
-                }
-            }
-
-            // Circular Photos / Albums setup shortcut
-            Rectangle {
-                width: 56px;
-                height: 56px;
-                border-radius: 28px;
-                background: albums-touch.pressed ? #26231fe6 : #0e0d0cd6;
-                border-width: 1px;
-                border-color: #ffffff38;
-                transform-scale: albums-touch.pressed ? 0.94 : 1.0;
-
-                animate transform-scale { duration: root.is-still ? 0ms : 120ms; easing: ease-out; }
-
-                Icon {
-                    x: 15px;
-                    y: 15px;
-                    width: 26px;
-                    height: 26px;
-                    source: Icons.image-multiple-48;
-                    color: #ffffff;
-                }
-
-                albums-touch := TouchArea {
-                    enabled: root.active && root.hud-amt > 0.5;
-                    accessible-role: button;
-                    accessible-label: root.lbl-photos;
-                    clicked => {
-                        Feedback.tap();
-                        hud-timer.running = false;
-                        root.hud-visible = false;
-                        root.open-setup();
-                    }
+            if root.toast-undoable: VerticalLayout {
+                alignment: center;
+                ShellKey {
+                    width: 148px; height: 68px; label: @tr("Undo"); type-size: 25px;
+                    fill: Theme.butter; ink: Theme.butter-ink;
+                    activated => { if root.active && root.toast-undoable { root.undo-hide-clicked(); } }
                 }
             }
         }
     }
 }
 
-// Zero-Pill recessed segmented control supporting 2..5 segments (Setup sheet).
+// Same choices and wire values as the companion, with larger display targets.
 component ScreensaverSegmentBar inherits Rectangle {
     in property <[string]> options: [];
     in property <int> selected: 0;
@@ -1143,7 +859,7 @@ component ScreensaverSegmentBar inherits Rectangle {
     property <int> count: max(1, root.options.length);
     property <length> seg-w: (root.width - 8px - (root.count - 1) * 2px) / root.count;
 
-    height: 44px;
+    height: 78px;
     border-radius: Grid.track-radius;
     background: Theme.track-bg;
     border-width: 1px;
@@ -1162,9 +878,9 @@ component ScreensaverSegmentBar inherits Rectangle {
 
         accessible-role: button;
         accessible-label: item;
+        accessible-description: root.selected == i ? @tr("Selected") : "";
         accessible-action-default => {
-            Feedback.tap();
-            root.picked(i);
+            if root.enabled-touch { Feedback.tap(); root.picked(i); }
         }
 
         animate transform-scale {
@@ -1177,7 +893,7 @@ component ScreensaverSegmentBar inherits Rectangle {
             width: parent.width;
             height: parent.height;
             text: item;
-            font-size: 17px;
+            font-size: 23px;
             font-weight: 700;
             color: root.selected == i ? Theme.butter-ink : Theme.idle-ink;
             horizontal-alignment: center;
@@ -1195,97 +911,121 @@ component ScreensaverSegmentBar inherits Rectangle {
     }
 }
 
-component ScreensaverHiddenRow inherits Rectangle {
-    in property <int> hidden-count: 0;
-    in property <bool> still: Feedback.reduced-motion;
-    in property <bool> enabled-touch: true;
-    callback restore-clicked();
-
-    property <bool> is-still: root.still || Theme.is-night;
-
-    height: 68px;
-    border-radius: Grid.tile-radius;
-    background: Theme.panel;
-    border-width: 1px;
-    border-color: Theme.rule-top;
-
-    Text {
-        x: 20px;
-        y: 12px;
-        width: parent.width - 172px;
-        text: "Hidden photos (" + root.hidden-count + ")";
-        font-size: 18px;
-        font-weight: 600;
-        color: Theme.ink-white;
-        overflow: elide;
-    }
-
-    Text {
-        x: 20px;
-        y: 38px;
-        width: parent.width - 172px;
-        text: "Excluded from screen saver";
-        font-size: 14px;
-        color: Theme.idle-ink;
-        overflow: elide;
-    }
-
-    Rectangle {
-        x: parent.width - 16px - self.width;
-        y: 14px;
-        width: max(116px, restore-txt.preferred-width + 32px);
-        height: 40px;
-        border-radius: Grid.track-radius;
-        transform-scale: restore-hidden-touch.pressed ? 0.96 : 1.0;
-        background: restore-hidden-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-        border-width: 1px;
-        border-color: Theme.rule-top;
-        animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
-
-        restore-txt := Text {
-            width: parent.width;
-            height: parent.height;
-            text: "Restore All";
-            font-size: 16px;
-            font-weight: 600;
-            color: Theme.ink-white;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+component AlbumChoice inherits Rectangle {
+    in property <ScreensaverAlbumRow> album;
+    in property <bool> rtl;
+    in property <bool> interactive;
+    callback toggled(string);
+    callback remove(string);
+    height: 144px; border-radius: Grid.tile-radius;
+    background: choice.pressed ? Theme.surface-3 : Theme.raised-bg;
+    property <length> trailing: root.album.removable ? 182px : 96px;
+    QuackPhotoCard {
+        width: 116px; height: 116px; x: root.rtl ? parent.width - self.width - 14px : 14px;
+        source: root.album.cover; show-scrim: false; radius: Grid.control-radius; still: true;
+        if root.album.cover.width == 0: Rectangle {
+            background: Theme.track-bg; border-radius: Grid.control-radius;
+            Icon { width: 52px; height: 52px; source: Icons.image-multiple-48; color: Theme.idle-ink; }
         }
+    }
+    VerticalLayout {
+        x: root.rtl ? root.trailing : 152px; width: parent.width - root.trailing - 152px;
+        alignment: center; spacing: 6px;
+        Text {
+            text: root.album.label; font-size: 27px; font-weight: 700; color: Theme.ink-white;
+            horizontal-alignment: root.rtl ? right : left; overflow: elide;
+        }
+        Text {
+            text: (root.album.photo-count == 1 ? @tr("1 photo") : @tr("{} photos",root.album.photo-count))
+                + (root.album.status != "" ? " · " + root.album.status : "");
+            color: Theme.idle-ink; font-size: 21px; max-height: 58px; wrap: word-wrap; overflow: elide;
+            horizontal-alignment: root.rtl ? right : left;
+        }
+    }
+    Rectangle {
+        x: root.rtl ? root.trailing - 79px : parent.width - root.trailing + 15px;
+        width: 64px; height: 64px; border-radius: 32px;
+        background: root.album.selected ? Theme.butter : Theme.track-bg;
+        border-color: root.album.selected ? Theme.butter : Theme.rule-top; border-width: 2px;
+        if root.album.selected: Icon { width: 36px; height: 36px; color: Theme.butter-ink; source: QuackIcons.check-small; }
+    }
+    choice := TouchArea {
+        x: root.rtl ? parent.width - self.width : 0px;
+        width: root.album.removable ? parent.width - 94px : parent.width;
+        enabled: root.interactive; accessible-role: button; accessible-label: root.album.label;
+        accessible-description: root.album.selected ? @tr("Selected") : @tr("Not selected");
+        property <string> album-id;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down { self.album-id = root.album.id; } }
+        accessible-action-default => { if root.interactive { root.toggled(root.album.id); } }
+        clicked => { if self.album-id == root.album.id { Feedback.tap(); root.toggled(root.album.id); } }
+    }
+    if root.album.removable: ShellKey {
+        x: root.rtl ? 14px : parent.width - 82px;
+        width: 68px; height: 68px; glyph: Icons.close-36; glyph-size: 32px;
+        name: @tr("Remove {}", root.album.label); action-key: root.album.id;
+        fill: Theme.track-bg; ink: Theme.idle-ink;
+        activated => { if root.interactive { root.remove(root.album.id); } }
+    }
+}
 
-        restore-hidden-touch := TouchArea {
-            enabled: root.enabled-touch;
-            clicked => {
-                Feedback.tap();
-                root.restore-clicked();
-            }
+component SlideshowSample inherits Rectangle {
+    in property <[image]> photos;
+    in property <string> style;
+    in property <string> clock;
+    in property <bool> show-clock;
+    private property <bool> portrait: root.width < root.height;
+    private property <bool> split: root.style == "diptych" || (root.style == "memories" && !root.portrait
+        && root.photos.length >= 2 && root.photos[0].height > root.photos[0].width && root.photos[1].height > root.photos[1].width);
+    background: Theme.track-bg; border-radius: Grid.card-radius; clip: true;
+    for i in (root.split ? 2 : 1): Rectangle {
+        width: !root.split || root.portrait ? parent.width : (parent.width - 6px) / 2;
+        height: !root.split || !root.portrait ? parent.height : (parent.height - 6px) / 2;
+        x: root.portrait ? 0px : i * (self.width + 6px);
+        y: root.portrait ? i * (self.height + 6px) : 0px;
+        if i < root.photos.length: Image {
+            source: root.photos[i]; width: parent.width; height: parent.height; image-fit: cover;
+        }
+        if i >= root.photos.length: Rectangle {
+            background: i == 0 ? @linear-gradient(145deg, #355663, #192324) : @linear-gradient(145deg, #724634, #382821);
+            Icon { width: 58px; height: 58px; source: Icons.image-multiple-48; color: #ffffffad; }
+        }
+    }
+    if root.show-clock: Rectangle {
+        height: 118px; y: parent.height - self.height;
+        background: @linear-gradient(180deg, #00000000, #000000ac);
+        Text {
+            x: 24px; y: parent.height - self.height - 18px; text: root.clock;
+            font-family: "DM Sans Tnum"; font-size: root.portrait ? 39px : 58px; color: white;
         }
     }
 }
 
 component ScreensaverOverlayToggle inherits Rectangle {
     in property <string> label;
+    in property <bool> rtl;
+    in property <bool> first;
     in property <bool> checked;
     in property <bool> enabled-touch;
     in property <bool> still;
     callback toggled(bool);
 
-    height: 72px;
+    height: 87px;
     background: row-touch.pressed ? Theme.raised-bg : transparent;
     accessible-role: button;
     accessible-label: root.label;
+    accessible-description: root.checked ? @tr("On") : @tr("Off");
     accessible-action-default => {
         if (root.enabled-touch) { root.toggled(!root.checked); }
     }
 
-    Rectangle { x: 20px; y: 0px; width: parent.width - 40px; height: 1px; background: Theme.rule-top; }
+    if !root.first: Rectangle { x: 20px; y: 0px; width: parent.width - 40px; height: 1px; background: Theme.rule-top; }
     Text {
-        x: 20px;
+        x: root.rtl ? 102px : 22px;
         width: parent.width - 108px;
         height: parent.height;
         vertical-alignment: center;
         text: root.label;
-        font-size: 20px;
+        font-size: 25px; horizontal-alignment: root.rtl ? right : left;
         font-weight: 600;
         color: Theme.ink-white;
     }
@@ -1297,7 +1037,7 @@ component ScreensaverOverlayToggle inherits Rectangle {
         }
     }
     QuackToggleSwitch {
-        x: parent.width - 76px;
+        x: root.rtl ? 22px : parent.width - 80px;
         y: (parent.height - self.height) / 2;
         checked: root.checked;
         enabled: root.enabled-touch;
@@ -1321,7 +1061,6 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     in property <int> hidden-count: 0;
     in property <bool> syncing: false;
     in-out property <bool> qr-open: false;
-    property <bool> add-photos-show-qr: false;
     in property <image> qr-image;
     in property <string> qr-status: "Waiting for link from phone…";
     in property <bool> still: Feedback.reduced-motion;
@@ -1344,1165 +1083,344 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     callback preview-clicked();
     callback close-clicked();
 
-    property <bool> is-still: root.still || Theme.is-night;
-    property <bool> portrait: root.width < root.height;
-    property <length> pad-x: root.portrait ? 32px : 48px;
-    property <length> col-w: root.portrait ? root.width - 64px : (root.width - 96px - 28px) / 2;
-    property <length> hidden-extra-h: root.hidden-count > 0 ? 78px : 0px;
-    property <length> settings-h: 321px + 16px + 419px;
+    in property <bool> rtl;
+    in property <string> clock;
+    in property <string> talk-label;
+    in property <[image]> samples;
+    in-out property <string> pane;
+    callback talk-clicked();
     in property <float> open-amt: root.open ? 1.0 : 0.0;
     in property <bool> interactive: root.open;
+    private property <bool> is-still: root.still || root.orient-snapping || Theme.is-night;
+    private property <bool> portrait: root.width < root.height;
+    private property <bool> body-touch: root.open && !root.qr-open && root.pane != "link" && root.pane != "remove";
+    private property <length> col-w: root.portrait ? root.width - 64px : (root.width - 98px) / 2;
+    private property <length> main-h: root.height - 140px;
+    private property <length> lead: root.portrait || !root.rtl ? 32px : root.width - root.col-w - 32px;
+    private property <length> trail: root.portrait || root.rtl ? 32px : root.width - root.col-w - 32px;
+    private property <string> remove-id;
+    private property <string> delay-label: root.idle-seconds == 0 ? @tr("Manual")
+        : root.idle-seconds >= 60 ? @tr("After {} min",root.idle-seconds / 60) : @tr("After {}s",root.idle-seconds);
+    private property <string> style-label: root.style == "classic" ? @tr("Single")
+        : root.style == "diptych" ? @tr("Split") : @tr("Auto");
 
-    property <bool> body-touch: root.open && !root.qr-open;
-
-    background: transparent;
-
-    changed open => {
-        if (root.open) {
-            body.content-y = 0px;
-            settings-column.content-y = 0px;
-            root.add-photos-show-qr = false;
+    background: Theme.screen-bg;
+    opacity: root.open-amt;
+    TouchArea {}
+    AppHeader {
+        title: root.pane == "slides" ? @tr("Slideshow") : @tr("Screen Saver");
+        show-talk: true; talk-label: root.talk-label; clock: root.clock; rtl: root.rtl;
+        talk-clicked => { if root.body-touch { root.talk-clicked(); } }
+        back => {
+            if root.body-touch {
+                if root.pane == "slides" { root.pane = ""; }
+                else { root.close-clicked(); }
+            }
         }
     }
-
-    Rectangle {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: parent.height;
-        background: Theme.screen-bg;
-        opacity: root.open-amt;
+    if !root.sleep: ShellKey {
+        x: root.rtl ? 228px : parent.width - self.width - 228px; y: 12px;
+        width: 192px; height: 64px; glyph: Icons.play-44; label: @tr("Preview");
+        type-size: 24px; fill: Theme.butter; ink: Theme.butter-ink;
+        activated => { if root.body-touch { root.preview-clicked(); } }
+    }
+    if root.sleep: Text {
+        x: root.rtl ? 220px : parent.width - self.width - 220px; y: 12px;
+        height: 64px; width: 212px; text: @tr("Paused in Sleep"); color: Theme.idle-ink; font-size: 22px;
+        horizontal-alignment: center; vertical-alignment: center;
     }
 
-    TouchArea {
-        enabled: root.open || root.open-amt > 0.001;
-    }
-
-    Rectangle {
-        x: 0px;
-        y: (1.0 - root.open-amt) * 18px;
-        opacity: root.open-amt;
-        width: parent.width;
-        height: parent.height;
-
-        // Top Bar: Back + Screen Saver | Preview
-        Rectangle {
-            x: 22px;
-            y: 12px;
-            width: header-row.preferred-width;
-            height: 60px;
-            border-radius: Grid.track-radius;
-            background: back-touch.pressed ? Theme.raised-bg : transparent;
-
-            accessible-role: button;
-            accessible-label: "Back";
-
-            header-row := HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 16px;
-                spacing: 12px;
-                alignment: start;
-
-                Rectangle {
-                    width: 24px;
-                    height: 60px;
-                    Icon {
-                        y: 18px;
-                        width: 24px;
-                        height: 24px;
-                        source: QuackIcons.arrow-left;
-                        color: Theme.ink-white;
-                    }
+    if root.pane != "slides": albums-panel := Rectangle {
+        x: root.lead; y: 110px; width: root.col-w;
+        height: root.portrait ? root.main-h - 575px : root.main-h;
+        property <length> rows-h: self.height - 86px - (root.hidden-count > 0 ? 116px : 0px);
+        Text {
+            y: 0px; height: 68px; width: parent.width; text: @tr("Albums"); font-size: 33px;
+            font-weight: 700; color: Theme.ink-white; horizontal-alignment: root.rtl ? right : left;
+            vertical-alignment: center;
+        }
+        if root.albums.length > 0: HorizontalLayout {
+            x: root.rtl ? 0px : parent.width - self.width; y: 0px; height: 68px;
+            width: self.preferred-width; spacing: 12px;
+            if !root.syncing: ShellKey {
+                width: 120px; height: parent.height; label: @tr("Sync"); type-size: 23px;
+                activated => { if root.body-touch { root.sync-now(); } }
+            }
+            if root.syncing: Text {
+                text: @tr("Syncing…"); color: Theme.level-ink; vertical-alignment: center; font-size: 23px;
+            }
+            ShellKey {
+                width: 190px; height: parent.height; label: @tr("Add album"); type-size: 23px;
+                glyph: Icons.plus-36; activated => { if root.body-touch { root.pane = "link"; } }
+            }
+        }
+        if root.albums.length == 0: Rectangle {
+            y: 86px; width: parent.width; height: albums-panel.rows-h;
+            border-radius: Grid.card-radius; background: Theme.raised-bg;
+            VerticalLayout {
+                padding: 18px; alignment: center; spacing: 16px;
+                HorizontalLayout {
+                    alignment: center;
+                    Icon { width: 68px; height: 68px; source: Icons.image-multiple-48; color: Theme.butter; }
                 }
-
                 Text {
-                    text: "Screen Saver";
-                    font-size: 30px;
-                    font-weight: 700;
-                    color: Theme.ink-white;
-                    vertical-alignment: center;
+                    text: @tr("Choose your first album"); font-size: 32px; font-weight: 700;
+                    color: Theme.ink-white; horizontal-alignment: center;
                 }
-            }
-
-            back-touch := TouchArea {
-                enabled: root.body-touch;
-                clicked => {
-                    Feedback.back();
-                    root.close-clicked();
-                    root.open = false;
+                Text {
+                    text: @tr("From your phone or a shared link"); font-size: 23px;
+                    color: Theme.idle-ink; horizontal-alignment: center;
                 }
-            }
-        }
-
-        Rectangle {
-            x: parent.width - 28px - self.width;
-            y: 20px;
-            width: max(124px, preview-txt.preferred-width + 40px);
-            height: 44px;
-            border-radius: Grid.track-radius;
-            transform-scale: preview-touch.pressed ? 0.96 : 1.0;
-            background: preview-touch.pressed ? Theme.butter.darker(0.15) : Theme.butter;
-
-            animate transform-scale {
-                duration: root.is-still ? 0ms : Motion.press-ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
-
-            preview-txt := Text {
-                width: parent.width;
-                height: parent.height;
-                text: root.sleep ? "Paused in Sleep" : "Preview";
-                font-size: 19px;
-                font-weight: 700;
-                color: Theme.butter-ink;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-
-            preview-touch := TouchArea {
-                enabled: root.body-touch && !root.sleep;
-                clicked => {
-                    Feedback.tap();
-                    root.preview-clicked();
-                    root.open = false;
-                }
-            }
-        }
-
-        Rectangle {
-            x: 0px;
-            y: 78px;
-            width: parent.width;
-            height: 1px;
-            background: Theme.rule-top;
-        }
-
-        body := Flickable {
-            x: 0px;
-            y: 92px;
-            width: parent.width;
-            height: parent.height - 106px;
-            content-width: parent.width;
-            interactive: root.body-touch && root.portrait && self.content-height > self.height;
-            content-height: root.portrait
-                ? max(self.height, root.settings-h + 80px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
-                : self.height;
-
-            // Landscape columns scroll independently. Portrait has one continuous body.
-            settings-column := Flickable {
-                x: root.pad-x;
-                y: 0px;
-                width: root.col-w;
-                height: root.portrait ? root.settings-h : parent.height;
-                content-width: root.col-w;
-                content-height: max(self.height, root.settings-h);
-                interactive: root.body-touch && !root.portrait && self.content-height > self.height;
-
-                Rectangle {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: 321px;
-                    border-radius: Grid.tile-radius;
-                    background: Theme.panel;
-                    border-width: 1px;
-                    border-color: Theme.rule-top;
-
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: parent.width;
-                        height: 88px;
-                        border-top-left-radius: Grid.tile-radius;
-                        border-top-right-radius: Grid.tile-radius;
-                        background: enable-touch.pressed ? Theme.raised-bg : transparent;
-
-                        enable-touch := TouchArea {
-                            enabled: root.body-touch;
-                            clicked => {
-                                Feedback.tap();
-                                root.enabled = !root.enabled;
-                                root.enabled-changed(root.enabled);
-                            }
-                        }
-
-                        Text {
-                            x: 20px;
-                            y: 18px;
-                            width: parent.width - 108px;
-                            text: "Enable Screen Saver";
-                            font-size: 20px;
-                            font-weight: 600;
-                            color: Theme.ink-white;
-                            overflow: elide;
-                        }
-                        Text {
-                            x: 20px;
-                            y: 48px;
-                            width: parent.width - 108px;
-                            text: "Starts when idle · Dimmed in Night · Paused in Sleep";
-                            font-size: 14px;
-                            color: Theme.idle-ink;
-                            overflow: elide;
-                        }
-
-                        QuackToggleSwitch {
-                            x: parent.width - 20px - 56px;
-                            y: (parent.height - 32px) / 2;
-                            checked: root.enabled;
-                            enabled: root.body-touch;
-                            still: root.is-still;
-                            toggled(en) => {
-                                root.enabled = en;
-                                root.enabled-changed(en);
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        x: 20px;
-                        y: 88px;
-                        width: parent.width - 40px;
-                        height: 1px;
-                        background: Theme.rule-top;
-                    }
-
-                    Rectangle {
-                        x: 0px;
-                        y: 89px;
-                        width: parent.width;
-                        height: 88px;
-                        background: on-this-day-touch.pressed ? Theme.raised-bg : transparent;
-
-                        on-this-day-touch := TouchArea {
-                            enabled: root.body-touch;
-                            clicked => {
-                                Feedback.tap();
-                                root.on-this-day = !root.on-this-day;
-                                root.on-this-day-changed(root.on-this-day);
-                            }
-                        }
-
-                        Text {
-                            x: 20px;
-                            y: 18px;
-                            width: parent.width - 108px;
-                            text: "On This Day";
-                            font-size: 20px;
-                            font-weight: 600;
-                            color: Theme.ink-white;
-                            overflow: elide;
-                        }
-                        Text {
-                            x: 20px;
-                            y: 48px;
-                            width: parent.width - 108px;
-                            text: "Prioritize memories from today in past years";
-                            font-size: 14px;
-                            color: Theme.idle-ink;
-                            overflow: elide;
-                        }
-
-                        QuackToggleSwitch {
-                            x: parent.width - 20px - 56px;
-                            y: (parent.height - 32px) / 2;
-                            checked: root.on-this-day;
-                            enabled: root.body-touch;
-                            still: root.is-still;
-                            toggled(en) => {
-                                root.on-this-day = en;
-                                root.on-this-day-changed(en);
-                            }
-                        }
-                    }
-
-                    ScreensaverOverlayToggle {
-                        y: 177px;
-                        width: parent.width;
-                        label: "Clock overlay";
-                        checked: root.show-clock;
-                        enabled-touch: root.body-touch;
-                        still: root.is-still;
-                        toggled(en) => {
-                            root.show-clock = en;
-                            root.show-clock-changed(en);
-                        }
-                    }
-
-                    ScreensaverOverlayToggle {
-                        y: 249px;
-                        width: parent.width;
-                        label: "Caption & place";
-                        checked: root.show-caption;
-                        enabled-touch: root.body-touch;
-                        still: root.is-still;
-                        toggled(en) => {
-                            root.show-caption = en;
-                            root.show-caption-changed(en);
-                        }
-                    }
-                }
-
-                Rectangle {
-                    x: 0px;
-                    y: 337px;
-                    width: parent.width;
-                    height: 419px;
-                    border-radius: Grid.tile-radius;
-                    background: Theme.panel;
-                    border-width: 1px;
-                    border-color: Theme.rule-top;
-
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: parent.width;
-                        height: 104px;
-
-                        Text {
-                            x: 20px;
-                            y: 14px;
-                            text: "SLIDE TIME";
-                            font-size: 13px;
-                            font-weight: 700;
-                            letter-spacing: 1.2px;
-                            color: Theme.idle-ink;
-                        }
-                        ScreensaverSegmentBar {
-                            x: 18px;
-                            y: 44px;
-                            width: parent.width - 36px;
-                            options: ["10s", "18s", "30s", "60s"];
-                            selected: root.slide-seconds <= 10 ? 0
-                                : root.slide-seconds <= 18 ? 1
-                                : root.slide-seconds <= 30 ? 2 : 3;
-                            still: root.is-still;
-                            enabled-touch: root.body-touch;
-                            picked(i) => {
-                                root.slide-seconds = i == 0 ? 10 : i == 1 ? 18 : i == 2 ? 30 : 60;
-                                root.slide-seconds-changed(root.slide-seconds);
-                            }
-                        }
-                    }
-
-                    Rectangle { x: 20px; y: 104px; width: parent.width - 40px; height: 1px; background: Theme.rule-top; }
-
-                    Rectangle {
-                        x: 0px;
-                        y: 105px;
-                        width: parent.width;
-                        height: 104px;
-
-                        Text {
-                            x: 20px;
-                            y: 14px;
-                            text: "START AFTER";
-                            font-size: 13px;
-                            font-weight: 700;
-                            letter-spacing: 1.2px;
-                            color: Theme.idle-ink;
-                        }
-                        ScreensaverSegmentBar {
-                            x: 18px;
-                            y: 44px;
-                            width: parent.width - 36px;
-                            options: ["30s", "1m", "2m", "5m", "Manual"];
-                            selected: root.idle-seconds <= 0 ? 4
-                                : root.idle-seconds <= 30 ? 0
-                                : root.idle-seconds <= 60 ? 1
-                                : root.idle-seconds <= 120 ? 2 : 3;
-                            still: root.is-still;
-                            enabled-touch: root.body-touch;
-                            picked(i) => {
-                                root.idle-seconds = i == 0 ? 30
-                                    : i == 1 ? 60
-                                    : i == 2 ? 120
-                                    : i == 3 ? 300 : 0;
-                                root.idle-seconds-changed(root.idle-seconds);
-                            }
-                        }
-                    }
-
-                    Rectangle { x: 20px; y: 209px; width: parent.width - 40px; height: 1px; background: Theme.rule-top; }
-
-                    Rectangle {
-                        x: 0px;
-                        y: 210px;
-                        width: parent.width;
-                        height: 104px;
-
-                        Text {
-                            x: 20px;
-                            y: 14px;
-                            text: "LAYOUT";
-                            font-size: 13px;
-                            font-weight: 700;
-                            letter-spacing: 1.2px;
-                            color: Theme.idle-ink;
-                        }
-                        Text {
-                            x: 112px;
-                            y: 13px;
-                            width: parent.width - 132px;
-                            horizontal-alignment: right;
-                            text: root.style == "classic" ? "1 photo full screen"
-                                : root.style == "diptych" ? "Always 2 side-by-side" : "Smart portrait pairs";
-                            font-size: 15px;
-                            color: Theme.idle-ink;
-                        }
-                        ScreensaverSegmentBar {
-                            x: 18px;
-                            y: 44px;
-                            width: parent.width - 36px;
-                            options: ["Auto", "Single", "Split"];
-                            selected: root.style == "classic" ? 1 : root.style == "diptych" ? 2 : 0;
-                            still: root.is-still;
-                            enabled-touch: root.body-touch;
-                            picked(i) => {
-                                root.style = i == 1 ? "classic" : i == 2 ? "diptych" : "memories";
-                                root.style-changed(root.style);
-                            }
-                        }
-                    }
-
-                    Rectangle { x: 20px; y: 314px; width: parent.width - 40px; height: 1px; background: Theme.rule-top; }
-
-                    Rectangle {
-                        x: 0px;
-                        y: 315px;
-                        width: parent.width;
-                        height: 104px;
-
-                        Text {
-                            x: 20px;
-                            y: 14px;
-                            text: "MULTI-ALBUM ORDER";
-                            font-size: 13px;
-                            font-weight: 700;
-                            letter-spacing: 1.2px;
-                            color: Theme.idle-ink;
-                        }
-                        ScreensaverSegmentBar {
-                            x: 18px;
-                            y: 44px;
-                            width: parent.width - 36px;
-                            options: ["Alternate", "Shuffle"];
-                            selected: root.mix-mode == "shuffle" ? 1 : 0;
-                            still: root.is-still;
-                            enabled-touch: root.body-touch;
-                            picked(i) => {
-                                root.mix-mode = i == 1 ? "shuffle" : "alternate";
-                                root.mix-mode-changed(root.mix-mode);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // ---- Right / Bottom Section: Albums ----
-            Rectangle {
-                x: root.portrait ? root.pad-x : root.pad-x + root.col-w + 28px;
-                y: root.portrait ? root.settings-h + 24px : 0px;
-                width: root.col-w;
-                height: root.portrait
-                    ? (56px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
-                    : parent.height;
-
-                Rectangle {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: 44px;
-
-                    Text {
-                        x: 6px;
-                        y: 13px;
-                        text: "ALBUMS";
-                        font-size: 13px;
-                        font-weight: 700;
-                        letter-spacing: 1.2px;
-                        color: Theme.idle-ink;
-                    }
-
-                    add-btn := Rectangle {
-                        x: parent.width - self.width;
-                        y: 0px;
-                        width: add-txt.preferred-width + 32px;
-                        height: 44px;
-                        border-radius: Grid.track-radius;
-                        transform-scale: add-touch.pressed ? 0.96 : 1.0;
-                        background: add-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-                        border-width: 1px;
-                        border-color: Theme.rule-top;
-                        animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
-
-                        add-txt := Text {
-                            width: parent.width;
-                            height: parent.height;
-                            text: "+ Add Album";
-                            font-size: 18px;
-                            font-weight: 600;
-                            color: Theme.ink-white;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-
-                        add-touch := TouchArea {
-                            enabled: root.body-touch;
-                            accessible-role: button;
-                            accessible-label: "+ Add Album";
-                            clicked => {
-                                Feedback.tap();
-                                root.start-qr-link();
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        x: add-btn.x - 10px - self.width;
-                        y: 0px;
-                        width: sync-txt.preferred-width + 32px;
-                        height: 44px;
-                        border-radius: Grid.track-radius;
-                        transform-scale: sync-touch.pressed ? 0.96 : 1.0;
-                        background: sync-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-                        border-width: 1px;
-                        border-color: Theme.rule-top;
-                        animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
-
-                        sync-txt := Text {
-                            width: parent.width;
-                            height: parent.height;
-                            text: root.syncing ? "Syncing…" : "Sync";
-                            font-size: 18px;
-                            font-weight: 600;
-                            color: root.syncing ? Theme.panel-accent : Theme.idle-ink;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-
-                        sync-touch := TouchArea {
-                            enabled: root.body-touch && !root.syncing;
-                            clicked => {
-                                Feedback.tap();
-                                root.sync-now();
-                            }
-                        }
-                    }
-                }
-
-                if root.albums.length == 0: Rectangle {
-                    x: 0px;
-                    y: 56px;
-                    width: parent.width;
-                    height: 224px;
-                    border-radius: Grid.tile-radius;
-                    background: Theme.panel;
-                    border-width: 1px;
-                    border-color: Theme.rule-top;
-
-                    Text {
-                        x: 28px;
-                        y: 42px;
-                        width: parent.width - 56px;
-                        text: "Add a photo album to get started";
-                        font-size: 20px;
-                        font-weight: 600;
-                        color: Theme.ink-white;
-                        horizontal-alignment: center;
-                        wrap: word-wrap;
-                    }
-
-                    Text {
-                        x: 28px;
-                        y: 86px;
-                        width: parent.width - 56px;
-                        text: "Supports iCloud, Google Photos bridges & photo feeds";
-                        font-size: 14px;
-                        color: Theme.idle-ink;
-                        horizontal-alignment: center;
-                        wrap: word-wrap;
-                    }
-
-                    Rectangle {
-                        x: (parent.width - self.width) / 2;
-                        y: 138px;
-                        width: empty-add-txt.preferred-width + 40px;
-                        height: 44px;
-                        border-radius: Grid.track-radius;
-                        transform-scale: empty-add-touch.pressed ? 0.96 : 1.0;
-                        background: empty-add-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-                        border-width: 1px;
-                        border-color: Theme.rule-top;
-                        animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
-
-                        empty-add-txt := Text {
-                            width: parent.width;
-                            height: parent.height;
-                            text: "+ Add Album";
-                            font-size: 18px;
-                            font-weight: 600;
-                            color: Theme.ink-white;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-
-                        empty-add-touch := TouchArea {
-                            enabled: root.body-touch;
-                            accessible-role: button;
-                            accessible-label: "+ Add Album";
-                            clicked => {
-                                Feedback.tap();
-                                root.start-qr-link();
-                            }
-                        }
-                    }
-                }
-
-                if root.albums.length == 0 && root.hidden-count > 0: ScreensaverHiddenRow {
-                    x: 0px;
-                    y: 294px;
-                    width: parent.width;
-                    hidden-count: root.hidden-count;
-                    still: root.is-still;
-                    enabled-touch: root.body-touch;
-                    restore-clicked => { root.restore-hidden(); }
-                }
-
-                if root.albums.length > 0 && !root.portrait: Flickable {
-                    x: 0px;
-                    y: 56px;
-                    width: parent.width;
-                    height: parent.height - 64px;
-                    content-width: parent.width;
-                    content-height: max(self.height, root.albums.length * 78px + root.hidden-extra-h);
-
-                    for album[i] in root.albums: Rectangle {
-                        x: 0px;
-                        y: i * 78px;
-                        width: parent.width;
-                        height: 68px;
-                        border-radius: Grid.tile-radius;
-                        background: row-touch.pressed ? Theme.panel-alt : (album.selected ? Theme.raised-bg : Theme.panel);
-                        border-width: 1px;
-                        border-color: album.selected ? Theme.panel-accent : Theme.rule-top;
-
-                        row-touch := TouchArea {
-                            enabled: root.body-touch;
-                            clicked => {
-                                Feedback.tap();
-                                root.album-toggled(album.id);
-                            }
-                        }
-
-                        Rectangle {
-                            x: 18px;
-                            y: 20px;
-                            width: 28px;
-                            height: 28px;
-                            border-radius: Grid.control-radius;
-                            background: album.selected ? Theme.butter : transparent;
-                            border-width: album.selected ? 0px : 1.5px;
-                            border-color: Theme.idle-ink;
-
-                            Icon {
-                                visible: album.selected;
-                                x: 6px;
-                                y: 6px;
-                                width: 16px;
-                                height: 16px;
-                                source: QuackIcons.check-small;
-                                color: Theme.butter-ink;
-                            }
-                        }
-
-                        Text {
-                            x: 60px;
-                            y: 12px;
-                            width: parent.width - (album.removable ? 124px : 80px);
-                            text: album.label;
-                            font-size: 20px;
-                            font-weight: 600;
-                            color: Theme.ink-white;
-                            overflow: elide;
-                        }
-
-                        Text {
-                            x: 60px;
-                            y: 40px;
-                            width: parent.width - (album.removable ? 124px : 80px);
-                            text: album.status != ""
-                                ? (album.photo-count + " photos · " + album.status)
-                                : (album.photo-count + " photos");
-                            font-size: 14px;
-                            color: Theme.idle-ink;
-                            overflow: elide;
-                        }
-
-                        if album.removable: Rectangle {
-                            x: parent.width - 56px;
-                            y: 12px;
-                            width: 44px;
-                            height: 44px;
-                            border-radius: Grid.control-radius;
-                            background: rm-touch.pressed ? Theme.panel-alt : transparent;
-
-                            Icon {
-                                x: 11px;
-                                y: 11px;
-                                width: 22px;
-                                height: 22px;
-                                source: Icons.close-36;
-                                color: Theme.idle-ink;
-                            }
-
-                            rm-touch := TouchArea {
-                                enabled: root.body-touch;
-                                clicked => {
-                                    Feedback.tap();
-                                    root.album-removed(album.id);
-                                }
-                            }
-                        }
-                    }
-
-                    if root.hidden-count > 0: ScreensaverHiddenRow {
-                        x: 0px;
-                        y: root.albums.length * 78px;
-                        width: parent.width;
-                        hidden-count: root.hidden-count;
-                        still: root.is-still;
-                        enabled-touch: root.body-touch;
-                        restore-clicked => { root.restore-hidden(); }
-                    }
-                }
-
-                if root.albums.length > 0 && root.portrait: Rectangle {
-                    x: 0px;
-                    y: 56px;
-                    width: parent.width;
-                    height: root.albums.length * 78px + root.hidden-extra-h;
-
-                    for album[i] in root.albums: Rectangle {
-                        x: 0px;
-                        y: i * 78px;
-                        width: parent.width;
-                        height: 68px;
-                        border-radius: Grid.tile-radius;
-                        background: p-row-touch.pressed ? Theme.panel-alt : (album.selected ? Theme.raised-bg : Theme.panel);
-                        border-width: 1px;
-                        border-color: album.selected ? Theme.panel-accent : Theme.rule-top;
-
-                        p-row-touch := TouchArea {
-                            enabled: root.body-touch;
-                            clicked => {
-                                Feedback.tap();
-                                root.album-toggled(album.id);
-                            }
-                        }
-
-                        Rectangle {
-                            x: 18px;
-                            y: 20px;
-                            width: 28px;
-                            height: 28px;
-                            border-radius: Grid.control-radius;
-                            background: album.selected ? Theme.butter : transparent;
-                            border-width: album.selected ? 0px : 1.5px;
-                            border-color: Theme.idle-ink;
-
-                            Icon {
-                                visible: album.selected;
-                                x: 6px;
-                                y: 6px;
-                                width: 16px;
-                                height: 16px;
-                                source: QuackIcons.check-small;
-                                color: Theme.butter-ink;
-                            }
-                        }
-
-                        Text {
-                            x: 60px;
-                            y: 12px;
-                            width: parent.width - (album.removable ? 124px : 80px);
-                            text: album.label;
-                            font-size: 20px;
-                            font-weight: 600;
-                            color: Theme.ink-white;
-                            overflow: elide;
-                        }
-
-                        Text {
-                            x: 60px;
-                            y: 40px;
-                            width: parent.width - (album.removable ? 124px : 80px);
-                            text: album.status != ""
-                                ? (album.photo-count + " photos · " + album.status)
-                                : (album.photo-count + " photos");
-                            font-size: 14px;
-                            color: Theme.idle-ink;
-                            overflow: elide;
-                        }
-
-                        if album.removable: Rectangle {
-                            x: parent.width - 56px;
-                            y: 12px;
-                            width: 44px;
-                            height: 44px;
-                            border-radius: Grid.control-radius;
-                            background: p-rm-touch.pressed ? Theme.panel-alt : transparent;
-
-                            Icon {
-                                x: 11px;
-                                y: 11px;
-                                width: 22px;
-                                height: 22px;
-                                source: Icons.close-36;
-                                color: Theme.idle-ink;
-                            }
-
-                            p-rm-touch := TouchArea {
-                                enabled: root.body-touch;
-                                clicked => {
-                                    Feedback.tap();
-                                    root.album-removed(album.id);
-                                }
-                            }
-                        }
-                    }
-
-                    if root.hidden-count > 0: ScreensaverHiddenRow {
-                        x: 0px;
-                        y: root.albums.length * 78px;
-                        width: parent.width;
-                        hidden-count: root.hidden-count;
-                        still: root.is-still;
-                        enabled-touch: root.body-touch;
-                        restore-clicked => { root.restore-hidden(); }
+                Rectangle { height: 10px; }
+                HorizontalLayout {
+                    alignment: center;
+                    ShellKey {
+                        width: 262px; height: 80px; label: @tr("Add album"); glyph: Icons.plus-36;
+                        type-size: 25px; fill: Theme.butter; ink: Theme.butter-ink;
+                        activated => { if root.body-touch { root.pane = "link"; } }
                     }
                 }
             }
         }
-    }
-
-    // ---- Zero-Typing Phone QR Link Sheet ----
-    if root.qr-open: Rectangle {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: parent.height;
-        background: Theme.scrim;
-
-        TouchArea {
-            clicked => {
-                Feedback.back();
-                root.add-photos-show-qr = false;
-                root.qr-open = false;
-                root.stop-qr-link();
+        if root.albums.length > 0: Flickable {
+            y: 86px; width: parent.width; height: albums-panel.rows-h;
+            content-height: max(self.height, root.albums.length * 160px - 16px);
+            for album[i] in root.albums: AlbumChoice {
+                y: i * 160px; width: parent.width; rtl: root.rtl; album: album; interactive: root.body-touch;
+                toggled(id) => { root.album-toggled(id); }
+                remove(id) => { root.remove-id = id; root.pane = "remove"; }
             }
         }
-
-        Rectangle {
-            property <length> card-w: root.portrait ? min(660px, parent.width - 64px) : 760px;
-            property <length> card-h: root.portrait ? 664px : 424px;
-            x: (parent.width - self.card-w) / 2;
-            y: (parent.height - self.card-h) / 2;
-            width: self.card-w;
-            height: self.card-h;
-            border-radius: Grid.card-radius;
-            background: Theme.panel;
-            border-width: 1px;
-            border-color: Theme.rule-top;
-
-            TouchArea { }
-
+        if root.hidden-count > 0: Rectangle {
+            y: parent.height - self.height; height: 98px; width: parent.width;
+            border-radius: Grid.tile-radius; background: Theme.panel;
             Text {
-                x: 32px;
-                y: 26px;
-                width: parent.width - 64px;
-                text: "Link Photo Album";
-                font-size: 26px;
-                font-weight: 700;
-                color: Theme.ink-white;
+                x: root.rtl ? 208px : 24px; height: parent.height; width: parent.width - 232px;
+                text: root.hidden-count == 1 ? @tr("1 hidden photo") : @tr("{} hidden photos",root.hidden-count);
+                font-size: 24px; color: Theme.ink-white; font-weight: 600; vertical-alignment: center;
+                horizontal-alignment: root.rtl ? right : left;
             }
+            ShellKey {
+                x: root.rtl ? 14px : parent.width - self.width - 14px;
+                height: 70px; width: 180px; label: @tr("Restore all"); type-size: 22px;
+                fill: Theme.butter; ink: Theme.butter-ink;
+                activated => { if root.body-touch { root.restore-hidden(); } }
+            }
+        }
+    }
 
-            if !root.add-photos-show-qr: Rectangle {
-                x: root.portrait ? (parent.width - 220px) / 2 : 36px;
-                y: 86px;
-                width: 220px;
-                height: 220px;
-                border-radius: Grid.tile-radius;
-                background: Theme.raised-bg;
-                border-width: 1px;
-                border-color: Theme.track-border;
-
-                Rectangle {
-                    x: (parent.width - 68px) / 2;
-                    y: 36px;
-                    width: 68px;
-                    height: 68px;
-                    border-radius: Grid.plate-radius;
-                    background: Theme.panel-alt;
-                    border-width: 1px;
-                    border-color: Theme.rule-top;
-
-                    Icon {
-                        x: 16px;
-                        y: 16px;
-                        width: 36px;
-                        height: 36px;
-                        source: Icons.cellphone-28;
-                        color: Theme.butter;
+    if root.pane != "slides": Rectangle {
+        x: root.trail; y: root.portrait ? parent.height - self.height - 36px : 110px;
+        width: root.col-w; height: 544px;
+        Text {
+            y: 0px; height: 68px; width: parent.width; text: @tr("Display"); font-size: 33px;
+            font-weight: 700; color: Theme.ink-white; horizontal-alignment: root.rtl ? right : left;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            width: parent.width; height: 348px; y: 86px;
+            border-radius: Grid.tile-radius; background: Theme.panel;
+            for i in 4: ScreensaverOverlayToggle {
+                y: 87px * i; width: parent.width; first: i == 0; rtl: root.rtl;
+                label: i == 0 ? @tr("Screen saver") : i == 1 ? @tr("On this day")
+                    : i == 2 ? @tr("Clock overlay") : @tr("Caption & place");
+                checked: i == 0 ? root.enabled : i == 1 ? root.on-this-day : i == 2 ? root.show-clock : root.show-caption;
+                still: root.is-still; enabled-touch: root.body-touch;
+                toggled(en) => {
+                    if i == 0 { root.enabled = en; root.enabled-changed(en); }
+                    else if i == 1 { root.on-this-day = en; root.on-this-day-changed(en); }
+                    else if i == 2 { root.show-clock = en; root.show-clock-changed(en); }
+                    else { root.show-caption = en; root.show-caption-changed(en); }
+                }
+            }
+        }
+        Rectangle {
+            y: 452px; width: parent.width; height: 106px;
+            background: slide-open.pressed ? Theme.surface-3 : Theme.raised-bg; border-radius: Grid.tile-radius;
+            VerticalLayout {
+                x: root.rtl ? 70px : 24px; width: parent.width - 94px; alignment: center; spacing: 2px;
+                Text {
+                    text: @tr("Slideshow"); font-size: 26px; color: Theme.ink-white; font-weight: 700;
+                    horizontal-alignment: root.rtl ? right : left;
+                }
+                summary := Text {
+                    text: root.slide-seconds + "s · " + root.delay-label + " · " + root.style-label
+                        + " · " + (root.mix-mode == "shuffle" ? @tr("Shuffle") : @tr("Alternate"));
+                    font-size: 21px; color: Theme.idle-ink; overflow: elide; horizontal-alignment: root.rtl ? right : left;
+                }
+            }
+            Icon {
+                x: root.rtl ? 22px : parent.width - 52px; width: 30px; height: 30px;
+                source: root.rtl ? Icons.chevron-left-40 : Icons.chevron-right-28; color: Theme.idle-ink;
+            }
+            slide-open := TouchArea {
+                enabled: root.body-touch; accessible-role: button;
+                accessible-label: @tr("Slideshow"); accessible-description: summary.text;
+                accessible-action-default => { if root.body-touch { root.pane = "slides"; } }
+                clicked => { Feedback.tap(); root.pane = "slides"; }
+            }
+        }
+    }
+    if root.pane == "slides": Rectangle {
+        y: 104px; width: root.width; height: root.main-h;
+        SlideshowSample {
+            x: root.portrait ? (parent.width - self.width) / 2 : root.lead;
+            y: root.portrait ? 0px : (parent.height - self.height) / 2;
+            height: root.portrait ? 506px : root.col-w * 0.625;
+            width: root.portrait ? self.height * 0.625 : root.col-w;
+            photos: root.samples; style: root.style; show-clock: root.show-clock; clock: root.clock;
+        }
+        Rectangle {
+            x: root.trail; y: root.portrait ? 544px : 30px; width: root.col-w;
+            height: 584px;
+            for i in 4: Rectangle {
+                y: 150px * i; width: parent.width; height: 136px;
+                Text {
+                    y: 0px; height: 46px; width: parent.width; font-weight: 700;
+                    text: i == 0 ? @tr("Layout") : i == 1 ? @tr("Time per slide")
+                        : i == 2 ? @tr("Start after") : @tr("Album order");
+                    color: Theme.ink-white; font-size: 25px;
+                    horizontal-alignment: root.rtl ? right : left; vertical-alignment: center;
+                }
+                ScreensaverSegmentBar {
+                    y: 54px; width: parent.width; still: root.is-still; enabled-touch: root.body-touch;
+                    options: i == 0 ? [@tr("Auto"), @tr("Single"), @tr("Split")]
+                        : i == 1 ? ["10s","18s","30s","60s"]
+                        : i == 2 ? ["30s","1m","2m","5m",@tr("Manual")] : [@tr("Alternate"),@tr("Shuffle")];
+                    selected: i == 0 ? (root.style == "classic" ? 1 : root.style == "diptych" ? 2 : 0)
+                        : i == 1 ? (root.slide-seconds <= 10 ? 0 : root.slide-seconds <= 18 ? 1 : root.slide-seconds <= 30 ? 2 : 3)
+                        : i == 2 ? (root.idle-seconds <= 0 ? 4 : root.idle-seconds <= 30 ? 0 : root.idle-seconds <= 60 ? 1 : root.idle-seconds <= 120 ? 2 : 3)
+                        : root.mix-mode == "shuffle" ? 1 : 0;
+                    picked(option) => {
+                        if i == 0 {
+                            root.style = option == 1 ? "classic" : option == 2 ? "diptych" : "memories";
+                            root.style-changed(root.style);
+                        } else if i == 1 {
+                            root.slide-seconds = option == 0 ? 10 : option == 1 ? 18 : option == 2 ? 30 : 60;
+                            root.slide-seconds-changed(root.slide-seconds);
+                        } else if i == 2 {
+                            root.idle-seconds = option == 0 ? 30 : option == 1 ? 60 : option == 2 ? 120 : option == 3 ? 300 : 0;
+                            root.idle-seconds-changed(root.idle-seconds);
+                        } else {
+                            root.mix-mode = option == 1 ? "shuffle" : "alternate";
+                            root.mix-mode-changed(root.mix-mode);
+                        }
                     }
                 }
-
-                Text {
-                    x: 16px;
-                    y: 120px;
-                    width: parent.width - 32px;
-                    text: "Quack iPhone App";
-                    font-size: 18px;
-                    font-weight: 700;
-                    color: Theme.ink-white;
-                    horizontal-alignment: center;
-                }
-
-                Text {
-                    x: 16px;
-                    y: 148px;
-                    width: parent.width - 32px;
-                    text: "Sync albums directly · No QR needed";
-                    font-size: 13px;
-                    color: Theme.idle-ink;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
             }
+        }
+    }
 
-            if root.add-photos-show-qr: Rectangle {
-                x: root.portrait ? (parent.width - 220px) / 2 : 36px;
-                y: 86px;
-                width: 220px;
-                height: 220px;
-                border-radius: Grid.tile-radius;
-                background: root.qr-image.width > 0 ? #ffffff : Theme.raised-bg;
-                clip: true;
-
-                Image {
-                    visible: root.qr-image.width > 0;
-                    x: 12px;
-                    y: 12px;
-                    width: 196px;
-                    height: 196px;
-                    source: root.qr-image;
-                    image-fit: contain;
-                    image-rendering: pixelated;
-                }
-
+    if root.pane == "link" || root.qr-open: Rectangle {
+        background: Theme.scrim;
+        TouchArea { clicked => { root.finish-link(); } }
+        Rectangle {
+            width: min(parent.width - 48px, 862px); height: root.qr-open ? 674px : 466px;
+            border-radius: Grid.card-radius; background: Theme.panel;
+            TouchArea {}
+            Text {
+                x: 32px; y: 24px; width: parent.width - 64px; height: 64px;
+                text: @tr("Link photo album"); color: Theme.ink-white; font-size: 35px; font-weight: 700;
+                vertical-alignment: center; horizontal-alignment: root.rtl ? right : left;
+            }
+            if !root.qr-open: Rectangle {
+                x: 30px; y: 108px; width: parent.width - 60px; height: 128px;
+                border-radius: Grid.tile-radius; background: Theme.raised-bg;
                 Icon {
-                    visible: root.qr-image.width == 0;
-                    x: 82px;
-                    y: 82px;
-                    width: 56px;
-                    height: 56px;
-                    source: Icons.qrcode-28;
-                    color: Theme.idle-ink;
+                    x: root.rtl ? parent.width - 80px : 26px; width: 52px; height: 52px;
+                    source: Icons.cellphone-28; color: Theme.butter;
+                }
+                VerticalLayout {
+                    x: root.rtl ? 24px : 100px; width: parent.width - 124px; alignment: center; spacing: 5px;
+                    Text {
+                        text: @tr("Quack for iPhone"); font-size: 28px; font-weight: 700; color: Theme.ink-white;
+                        horizontal-alignment: root.rtl ? right : left;
+                    }
+                    Text {
+                        text: @tr("Open Settings → Photos & Albums and choose an album.");
+                        font-size: 22px; color: Theme.idle-ink; wrap: word-wrap; horizontal-alignment: root.rtl ? right : left;
+                    }
                 }
             }
-
-            Rectangle {
-                x: root.portrait ? 36px : 284px;
-                y: root.portrait ? 332px : 86px;
-                width: root.portrait ? parent.width - 72px : parent.width - 320px;
-                height: root.portrait ? 308px : 312px;
-
-                Rectangle {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: 52px;
-                    Rectangle {
-                        x: 0px;
-                        y: 4px;
-                        width: 28px;
-                        height: 28px;
-                        border-radius: Grid.track-radius;
-                        background: Theme.raised-bg;
-                        Text {
-                            width: parent.width;
-                            height: parent.height;
-                            text: "1";
-                            font-family: "DM Sans Tnum";
-                            font-size: 14px;
-                            font-weight: 700;
-                            color: Theme.ink-white;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                    Text {
-                        x: 42px;
-                        y: 4px;
-                        width: parent.width - 42px;
-                        text: root.add-photos-show-qr
-                            ? "Copy a shared album link (iCloud, Google Photos, or feed)"
-                            : "Open the Quack app on your iPhone";
-                        font-size: 20px;
-                        color: Theme.ink-white;
-                        wrap: word-wrap;
-                    }
-                }
-
-                Rectangle {
-                    x: 0px;
-                    y: 62px;
-                    width: parent.width;
-                    height: 58px;
-                    Rectangle {
-                        x: 0px;
-                        y: 4px;
-                        width: 28px;
-                        height: 28px;
-                        border-radius: Grid.track-radius;
-                        background: Theme.raised-bg;
-                        Text {
-                            width: parent.width;
-                            height: parent.height;
-                            text: "2";
-                            font-family: "DM Sans Tnum";
-                            font-size: 14px;
-                            font-weight: 700;
-                            color: Theme.ink-white;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                    Text {
-                        x: 42px;
-                        y: 4px;
-                        width: parent.width - 42px;
-                        text: root.add-photos-show-qr
-                            ? "Scan this QR code on your phone over Wi-Fi"
-                            : "Open Photos and pick an Apple Photos album";
-                        font-size: 20px;
-                        color: Theme.ink-white;
-                        wrap: word-wrap;
-                    }
-                }
-
-                Rectangle {
-                    x: 0px;
-                    y: 128px;
-                    width: parent.width;
-                    height: 68px;
-                    Rectangle {
-                        x: 0px;
-                        y: 4px;
-                        width: 28px;
-                        height: 28px;
-                        border-radius: Grid.track-radius;
-                        background: Theme.raised-bg;
-                        Text {
-                            width: parent.width;
-                            height: parent.height;
-                            text: "3";
-                            font-family: "DM Sans Tnum";
-                            font-size: 14px;
-                            font-weight: 700;
-                            color: Theme.ink-white;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                    Text {
-                        x: 42px;
-                        y: 4px;
-                        width: parent.width - 42px;
-                        text: root.add-photos-show-qr
-                            ? "Pick the provider, name it, and paste the link"
-                            : "Or paste any iCloud or Google Photos shared link";
-                        font-size: 20px;
-                        color: Theme.ink-white;
-                        wrap: word-wrap;
-                    }
-                }
-
+            if !root.qr-open: VerticalLayout {
+                x: 34px; y: 242px; width: parent.width - 68px; height: 110px; alignment: center; spacing: 4px;
                 Text {
-                    x: 0px;
-                    y: parent.height - 96px;
-                    width: parent.width;
-                    text: root.qr-status;
-                    font-size: 15px;
-                    color: Theme.idle-ink;
-                    overflow: elide;
+                    text: @tr("Using another phone?"); font-size: 25px; font-weight: 700; color: Theme.ink-white;
+                    horizontal-alignment: root.rtl ? right : left;
                 }
-
-                Rectangle {
-                    x: 0px;
-                    y: parent.height - 56px;
-                    width: 168px;
-                    height: 52px;
-                    border-radius: Grid.track-radius;
-                    transform-scale: qr-fallback-touch.pressed ? 0.96 : 1.0;
-                    background: qr-fallback-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-                    border-width: 1px;
-                    border-color: Theme.track-border;
-                    animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: root.add-photos-show-qr ? "iPhone App" : "Show Browser QR";
-                        font-size: 16px;
-                        font-weight: 600;
-                        color: Theme.ink-white;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    qr-fallback-touch := TouchArea {
-                        accessible-role: button;
-                        accessible-label: root.add-photos-show-qr ? "Back to iPhone App" : "Show Browser QR";
-                        clicked => {
-                            Feedback.tap();
-                            root.add-photos-show-qr = !root.add-photos-show-qr;
-                        }
-                    }
+                Text {
+                    text: @tr("Scan a code to add an iCloud, Google Photos or feed link.");
+                    font-size: 22px; color: Theme.idle-ink; horizontal-alignment: root.rtl ? right : left; wrap: word-wrap;
                 }
-
-                Rectangle {
-                    x: parent.width - 160px;
-                    y: parent.height - 56px;
-                    width: 160px;
-                    height: 52px;
-                    border-radius: Grid.track-radius;
-                    transform-scale: done-touch.pressed ? 0.96 : 1.0;
-                    background: done-touch.pressed ? Theme.butter.darker(0.15) : Theme.butter;
-                    animate transform-scale { duration: root.is-still ? 0ms : Motion.press-ms; easing: ease-out; }
-
-                    Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: "Done";
-                        font-size: 18px;
-                        font-weight: 700;
-                        color: Theme.butter-ink;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    done-touch := TouchArea {
-                        accessible-role: button;
-                        accessible-label: "Done";
-                        clicked => {
-                            Feedback.back();
-                            root.add-photos-show-qr = false;
-                            root.qr-open = false;
-                            root.stop-qr-link();
-                        }
+            }
+            if root.qr-open: Rectangle {
+                y: 104px; width: 328px; height: 328px; border-radius: Grid.tile-radius;
+                background: root.qr-image.width > 0 ? white : Theme.track-bg;
+                if root.qr-image.width > 0: Image {
+                    width: 302px; height: 302px; source: root.qr-image;
+                    image-fit: contain; image-rendering: pixelated;
+                }
+                if root.qr-image.width == 0: Icon {
+                    width: 108px; height: 108px; source: Icons.qrcode-28; color: Theme.idle-ink;
+                }
+            }
+            if root.qr-open: VerticalLayout {
+                x: 32px; width: parent.width - 64px; y: 442px; height: 112px; alignment: center; spacing: 6px;
+                Text {
+                    text: @tr("Scan on the same Wi-Fi, then paste the album link.");
+                    font-size: 24px; font-weight: 600; color: Theme.ink-white; horizontal-alignment: center; wrap: word-wrap;
+                }
+                Text {
+                    text: root.qr-status; font-size: 21px; color: Theme.idle-ink; horizontal-alignment: center;
+                    max-height: 58px; wrap: word-wrap; overflow: elide;
+                }
+            }
+            ShellKey {
+                x: 30px; y: parent.height - 104px; height: 76px; width: 300px;
+                label: root.qr-open ? @tr("Back to iPhone") : @tr("Show browser QR"); type-size: 24px;
+                activated => {
+                    if root.qr-open {
+                        root.qr-open = false; root.pane = "link"; root.stop-qr-link();
+                    } else {
+                        root.pane = ""; root.start-qr-link();
                     }
                 }
+            }
+            ShellKey {
+                x: parent.width - 228px; y: parent.height - 104px; width: 198px; height: 76px;
+                label: @tr("Done"); type-size: 24px; ink: Theme.butter-ink; fill: Theme.butter;
+                activated => { root.finish-link(); }
+            }
+        }
+    }
+    function finish-link() {
+        root.pane = "";
+        if root.qr-open { root.qr-open = false; root.stop-qr-link(); }
+    }
+
+    if root.pane == "remove": Rectangle {
+        background: Theme.scrim;
+        TouchArea { clicked => { root.pane = ""; } }
+        Rectangle {
+            width: min(680px, parent.width - 64px); height: 298px;
+            border-radius: Grid.card-radius; background: Theme.panel;
+            TouchArea {}
+            Text {
+                y: 34px; text: @tr("Remove this album?"); font-size: 33px; font-weight: 700;
+                horizontal-alignment: center; color: Theme.ink-white;
+            }
+            for album in root.albums: Text {
+                visible: root.remove-id == album.id; y: 108px; width: parent.width - 64px;
+                text: album.label; font-size: 26px; color: Theme.idle-ink; horizontal-alignment: center; overflow: elide;
+            }
+            ShellKey {
+                x: 24px; y: 192px; width: (parent.width - 64px) / 2; height: 80px;
+                label: @tr("Cancel"); type-size: 24px; activated => { root.pane = ""; }
+            }
+            ShellKey {
+                x: parent.width / 2 + 8px; y: 192px; width: (parent.width - 64px) / 2; height: 80px;
+                label: @tr("Remove album"); type-size: 24px; ink: Theme.warn; action-key: root.remove-id;
+                activated => { root.album-removed(root.remove-id); root.pane = ""; }
             }
         }
     }

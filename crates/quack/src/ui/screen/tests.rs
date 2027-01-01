@@ -1117,7 +1117,7 @@ fn ui_dialogue_reads_spoken_languages_from_settings_and_filters_thread_and_histo
 
 #[cfg(feature = "qa")]
 #[test]
-fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
+fn docked_voice_bar_hides_raw_heard_and_keeps_settings_header_fixed() {
     use slint::platform::{PointerEventButton, WindowEvent};
     use slint::{LogicalPosition, LogicalSize};
 
@@ -1188,21 +1188,22 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
         let bar_y = voice_bar["bounds"][1].as_f64().unwrap();
         let bar_bottom = bar_y + voice_bar["bounds"][3].as_f64().unwrap();
         assert!(
-            bar_y >= 0.0 && (bar_bottom - 112.0).abs() <= 0.5,
-            "Voice bar gesture surface must sit inside y=0..112 ({bar_y}..{bar_bottom})"
+            (bar_y - f64::from(height) + 124.0).abs() <= 0.5
+                && (bar_bottom - f64::from(height) + 12.0).abs() <= 0.5,
+            "Settings voice bar must sit at the bottom ({bar_y}..{bar_bottom})"
         );
         let settings_hdr = find_el(&tree, "Settings", "Text").expect("Settings header visible");
         let hdr_y = settings_hdr["bounds"][1].as_f64().unwrap();
         assert!(
-            hdr_y >= 111.5 && hdr_y >= bar_bottom - 0.5,
-            "Settings header (y={hdr_y}) must sit cleanly below docked top bar ({bar_bottom})"
+            (0.0..86.0).contains(&hdr_y),
+            "Settings header should stay at the top (y={hdr_y})"
         );
 
         let bar_cx = (voice_bar["bounds"][0].as_f64().unwrap() + voice_bar["bounds"][2].as_f64().unwrap() / 2.0) as f32;
         let bar_cy = (bar_y + voice_bar["bounds"][3].as_f64().unwrap() / 2.0) as f32;
         tap(bar_cx, bar_cy);
         assert_eq!(w.get_qa_voice_bar_height(), 112.0);
-        swipe(bar_cx, 24.0, bar_cx, 88.0);
+        swipe(bar_cx, bar_cy - 32.0, bar_cx, bar_cy + 32.0);
         assert!(!w.get_voice_thread_open());
         assert_eq!(w.get_qa_voice_bar_height(), 112.0);
 
@@ -1241,12 +1242,12 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
         let settings_pushed = find_el(&tree_speaking, "Settings", "Text").expect("Settings header visible");
         let pushed_y = settings_pushed["bounds"][1].as_f64().unwrap();
         assert!(
-            bar_bottom_2 >= 111.5 && pushed_y >= bar_bottom_2 - 0.5,
-            "112px voice bar ({bar_bottom_2}px) must push Settings header (y={pushed_y}) cleanly below the bar"
+            (bar_bottom_2 - bar_bottom).abs() < 0.5 && (pushed_y - hdr_y).abs() < 0.5,
+            "Settings and voice controls must remain anchored during phase changes"
         );
 
         // Swipe up on Voice bar dismisses the docked bar cleanly.
-        swipe(bar_cx, 88.0, bar_cx, 16.0);
+        swipe(bar_cx, bar_cy + 32.0, bar_cx, bar_cy - 40.0);
         let (tree_dismissed, _) = w.qa_ui_tree();
         assert!(
             find_el(&tree_dismissed, "Voice bar", "Button").is_none(),
@@ -1378,7 +1379,9 @@ fn coupled_overlay_and_voice_state_guards() {
         Screen::set_state(&w, "error");
         assert!(w.get_qa_voice_error_visible());
         let (tree_err, _) = w.qa_ui_tree();
-        assert!(find_el(&tree_err, "Voice bar", "Button").is_some());
+        assert!(find_el(&tree_err, "Voice bar", "Button").is_none());
+        assert!(find_el(&tree_err, "Close", "Button").is_some());
+        assert!(find_el(&tree_err, "Try again", "Button").is_some());
 
         let start = LogicalPosition::new(640.0, 64.0);
         let end = LogicalPosition::new(640.0, 10.0);

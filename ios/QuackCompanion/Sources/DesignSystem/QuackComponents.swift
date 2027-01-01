@@ -111,6 +111,7 @@ struct QuackSegmentItem<ID: Hashable>: Identifiable {
 }
 
 struct QuackSegmentedTrack<ID: Hashable>: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.quackPalette) private var palette
     @Environment(\.quackStill) private var isStill
 
@@ -124,7 +125,9 @@ struct QuackSegmentedTrack<ID: Hashable>: View {
         let trackShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
         let keyShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.key, style: .continuous)
 
-        HStack(spacing: 2) {
+        let stacked = typeSize.isAccessibilitySize || (typeSize >= .xxLarge && items.count > 3)
+        let layout = stacked ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 2))
+        layout {
             ForEach(items) { item in
                 let isSelected = item.id == selection
                 Button {
@@ -139,7 +142,8 @@ struct QuackSegmentedTrack<ID: Hashable>: View {
                                     .font(.system(size: 14, weight: isSelected ? .bold : .medium))
                                 Text(item.label)
                                     .font(QuackFont.eyebrow())
-                                    .lineLimit(1)
+                                    .lineLimit(stacked ? nil : 2)
+                                    .multilineTextAlignment(.center)
                                     .minimumScaleFactor(0.85)
                             }
                         } else {
@@ -160,15 +164,22 @@ struct QuackSegmentedTrack<ID: Hashable>: View {
                                 }
                                 Text(item.label)
                                     .font(QuackFont.keyLabel())
-                                    .lineLimit(1)
+                                    .lineLimit(stacked ? nil : 2)
+                                    .multilineTextAlignment(.center)
                                     .minimumScaleFactor(0.8)
                             }
                         }
                     }
                     .foregroundStyle(isSelected ? tone.activeInk(in: palette) : palette.idleInk.color)
                     .frame(maxWidth: .infinity)
-                    .frame(height: keyHeight)
+                    .padding(.horizontal, 3)
+                    .frame(minHeight: keyHeight)
                     .background(isSelected ? tone.activeFill(in: palette) : .clear, in: keyShape)
+                    .overlay {
+                        if isSelected && (palette.id == .night || palette.id.isLight) {
+                            keyShape.strokeBorder(tone.activeInk(in: palette), lineWidth: 1.5)
+                        }
+                    }
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
@@ -204,6 +215,7 @@ enum QuackButtonTone {
 }
 
 struct QuackActionButton: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.quackPalette) private var palette
     @Environment(\.quackStill) private var isStill
 
@@ -231,13 +243,14 @@ struct QuackActionButton: View {
                 if !title.isEmpty {
                     Text(title)
                         .font(compact ? QuackFont.caption() : QuackFont.keyLabel())
-                        .lineLimit(1)
-                        .fixedSize(horizontal: !fullWidth && minWidth == nil, vertical: false)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .foregroundStyle(foregroundColor)
             .padding(.horizontal, title.isEmpty ? 11 : (compact ? 12 : 16))
-            .frame(minWidth: minWidth ?? (title.isEmpty ? 38 : nil), minHeight: compact ? 36 : 44)
+            .frame(minWidth: minWidth ?? (title.isEmpty ? 44 : nil), minHeight: 44)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .background(backgroundColor, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
             .overlay {
@@ -268,7 +281,7 @@ struct QuackActionButton: View {
         switch tone {
         case .butter: palette.butterInk.color
         case .sky: palette.skyInk.color
-        case .dark: palette.cream.color
+        case .dark: palette.id == .night ? palette.creamInk.color : palette.cream.color
         case .panel: palette.inkWhite.color
         case .danger: QuackTokens.Semantic.danger.color
         }
@@ -279,7 +292,7 @@ struct QuackActionButton: View {
         case .panel: palette.ruleTop.color
         case .dark: palette.plateBorder.color
         case .danger: QuackTokens.Semantic.danger.color.opacity(0.35)
-        default: nil
+        case .butter, .sky: palette.id == .night || palette.id.isLight ? foregroundColor : nil
         }
     }
 }
@@ -303,14 +316,24 @@ struct QuackSplitFlapCode: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            plate(leftGroup)
-            plate(rightGroup)
+            QuackFlapPlate(text: leftGroup, ink: palette.plateAccent.color)
+            QuackFlapPlate(text: rightGroup, ink: palette.plateAccent.color)
         }
+        .frame(maxWidth: 400)
+        .environment(\.layoutDirection, .leftToRight)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Verification code \(leftGroup) \(rightGroup)")
+        .accessibilityLabel("Verification code")
+        .accessibilityValue((leftGroup + rightGroup).map(String.init).joined(separator: " "))
     }
+}
 
-    private func plate(_ text: String) -> some View {
+struct QuackFlapPlate: View {
+    @Environment(\.quackPalette) private var palette
+    let text: String
+    let ink: Color
+    var size: CGFloat = 40
+
+    var body: some View {
         let shape = RoundedRectangle(cornerRadius: QuackTokens.Radii.plate, style: .continuous)
         return ZStack {
             VStack(spacing: 0) {
@@ -319,9 +342,12 @@ struct QuackSplitFlapCode: View {
                 palette.plateLower.color
             }
             Text(text)
-                .font(QuackFont.tabular(40, bold: true))
-                .tracking(3.5)
-                .foregroundStyle(Color.white)
+                .font(QuackFont.tabular(size, bold: true))
+                .tracking(text.count > 2 ? 3.5 : 0)
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+                .foregroundStyle(ink)
+            palette.plateHinge.color.frame(height: 1)
         }
         .frame(maxWidth: .infinity)
         .frame(height: 88)
@@ -383,6 +409,8 @@ struct QuackSliderRow: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     let tint: Color
+    var showsReadout = true
+    var controlName: String? = nil
     var onLiveChange: ((Int) -> Void)? = nil
     var onEditingChanged: ((Bool) -> Void)? = nil
     let onCommit: (Int) -> Void
@@ -393,21 +421,23 @@ struct QuackSliderRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label {
-                    Text(label)
-                        .font(QuackFont.eyebrow())
-                        .tracking(0.8)
-                        .foregroundStyle(palette.idleInk.color)
-                } icon: {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.idleInk.color)
+            if showsReadout {
+                HStack {
+                    Label {
+                        Text(label)
+                            .font(QuackFont.eyebrow())
+                            .tracking(0.8)
+                            .foregroundStyle(palette.idleInk.color)
+                    } icon: {
+                        Image(systemName: systemImage)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.idleInk.color)
+                    }
+                    Spacer()
+                    Text("\(Int(value.rounded()))%")
+                        .font(QuackFont.tabular(13, bold: true))
+                        .foregroundStyle(palette.inkWhite.color)
                 }
-                Spacer()
-                Text("\(Int(value.rounded()))%")
-                    .font(QuackFont.tabular(13, bold: true))
-                    .foregroundStyle(palette.inkWhite.color)
             }
 
             Slider(value: $value, in: range, step: 1) { editing in
@@ -421,6 +451,10 @@ struct QuackSliderRow: View {
                 }
             }
             .tint(tint)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .accessibilityLabel(controlName ?? label)
+            .accessibilityValue("\(Int(value.rounded())) percent")
             .onChange(of: value) { _, newVal in
                 guard isDragging, let onLiveChange else { return }
                 let rounded = Int(newVal.rounded())
@@ -529,6 +563,7 @@ struct QuackDestinationRow: View {
             }
         }
         return content
+            .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 9 : 0)
             .frame(minHeight: 48)
             .contentShape(Rectangle())
     }
@@ -544,6 +579,52 @@ struct QuackDestinationRow: View {
         Image(systemName: "chevron.right")
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(palette.idleInk.color)
+    }
+}
+
+extension View {
+    /// Bound single-column lists and forms without narrowing the page background.
+    func quackReadingColumn() -> some View {
+        frame(maxWidth: 740).frame(maxWidth: .infinity)
+    }
+}
+
+/// Keep labels near their controls on iPad. AnyLayout keeps edits in place on
+/// rotation, in Split View and when larger text needs a single reading order.
+struct QuackRoomPage<Primary: View, Secondary: View>: View {
+    @Environment(\.quackPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let coordinator: FlockCoordinator
+    var showsPrimary = true
+    @ViewBuilder let primary: () -> Primary
+    @ViewBuilder let secondary: () -> Secondary
+
+    var body: some View {
+        GeometryReader { viewport in
+            let wide = showsPrimary && viewport.size.width >= 860 && !typeSize.isAccessibilitySize
+            let columns = wide
+                ? AnyLayout(HStackLayout(alignment: .top, spacing: 18))
+                : AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    QuackCoordinatorNotices(coordinator: coordinator)
+                    columns {
+                        if showsPrimary {
+                            VStack(alignment: .leading, spacing: 14, content: primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        VStack(alignment: .leading, spacing: 14, content: secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .frame(maxWidth: wide ? 1080 : 704)
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 24)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .background(palette.screenBg.color.ignoresSafeArea())
     }
 }
 
@@ -636,7 +717,7 @@ struct QuackIconBadge: View {
                 .frame(width: size, height: size)
             Image(systemName: systemImage)
                 .font(.system(size: size * 0.44, weight: .semibold))
-                .foregroundStyle(tint ?? palette.butter.color)
+                .foregroundStyle(tint ?? palette.warmAccent.color)
         }
         .overlay(shape.strokeBorder(palette.ruleTop.color, lineWidth: 1))
     }

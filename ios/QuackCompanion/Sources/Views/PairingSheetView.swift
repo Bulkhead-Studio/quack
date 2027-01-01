@@ -6,7 +6,7 @@ import QuackKit
 import SwiftUI
 import UIKit
 
-/// Google-Nest-style zero-QR pairing sheet using Quack's 6-digit tap-to-approve protocol.
+/// Match the two code groups on this iPhone and the selected display.
 struct PairingSheetView: View {
     @Environment(\.quackPalette) private var palette
     @Environment(\.quackStill) private var isStill
@@ -43,21 +43,23 @@ struct PairingSheetView: View {
 
                 ScrollView {
                     VStack(spacing: 18) {
-                        headerCard
-
-                        TextField("Your Name (optional)", text: $name)
-                            .textContentType(.name)
-                            .textFieldStyle(.roundedBorder)
-                            .accessibilityLabel("Your Name")
                         mainPhaseCard
-
-                        QuackBentoCard(role: .panelAlt, padding: 12) {
-                            HStack(spacing: 8) {
-                                trustChip("Keychain", icon: "key.fill")
-                                Spacer(minLength: 4)
-                                trustChip("Local", icon: "wifi")
-                                Spacer(minLength: 4)
-                                trustChip("Zero Cloud", icon: "icloud.slash")
+                        if case .awaitingApproval = controller.phase {
+                            DisclosureGroup {
+                                TextField("Your name (optional)", text: $name)
+                                    .textContentType(.name)
+                                    .textFieldStyle(.roundedBorder)
+                                    .accessibilityLabel("Your name")
+                            } label: {
+                                Text("Your name on this display")
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .font(QuackFont.body())
+                            .tint(palette.panelAccent.color)
+                            QuackActionButton(title: "Cancel pairing", tone: .panel, fullWidth: true) {
+                                controller.cancel()
+                                onCancel()
                             }
                         }
                     }
@@ -101,39 +103,6 @@ struct PairingSheetView: View {
         }
     }
 
-    private var headerCard: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
-                    .fill(palette.butter.color)
-                    .frame(width: 42, height: 42)
-                QuackMonolithMark()
-                    .fill(palette.butterInk.color)
-                    .frame(width: 24, height: 24)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(unit.displayName)
-                    .font(QuackFont.headline())
-                    .foregroundStyle(palette.inkWhite.color)
-                HStack(spacing: 6) {
-                    if let version = unit.firmwareVersion {
-                        Text("v\(version)")
-                            .font(QuackFont.tabular(12, bold: true))
-                            .foregroundStyle(palette.idleInk.color)
-                        Text("·")
-                            .foregroundStyle(palette.idleInk.color)
-                    }
-                    Text("Tap Approve on display")
-                        .font(QuackFont.caption())
-                        .foregroundStyle(palette.idleInk.color)
-                }
-            }
-
-            Spacer()
-        }
-    }
-
     @ViewBuilder
     private var mainPhaseCard: some View {
         switch controller.phase {
@@ -142,10 +111,10 @@ struct PairingSheetView: View {
                 VStack(spacing: 14) {
                     ProgressView()
                         .controlSize(.large)
-                        .tint(palette.butter.color)
+                        .tint(palette.warmAccent.color)
                     Text("Waking \(unit.displayName)…")
                         .font(QuackFont.headline())
-                    Text("Sending local request…")
+                    Text("Keep both screens in view.")
                         .font(QuackFont.subheadline())
                         .foregroundStyle(palette.idleInk.color)
                 }
@@ -158,32 +127,41 @@ struct PairingSheetView: View {
 
             QuackBentoCard(role: .panel, padding: 20) {
                 VStack(spacing: 14) {
-                    QuackSectionEyebrow(title: "Match on \(unit.displayName)", color: palette.panelAccent.color)
-
-                    Text("Tap Approve on display")
+                    QuackIconBadge(systemImage: "display", size: 56)
+                    Text("Check both screens")
                         .font(QuackFont.title())
+                        .multilineTextAlignment(.center)
+                    Text("Match the six digits on \(unit.displayName), then tap Approve on the display.")
+                        .font(QuackFont.body())
+                        .foregroundStyle(palette.idleInk.color)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
 
                     QuackSplitFlapCode(leftGroup: groups.0, rightGroup: groups.1)
                         .padding(.vertical, 4)
 
-                    HStack {
-                        Text("Waiting on display")
-                            .font(QuackFont.caption())
-                            .foregroundStyle(palette.idleInk.color)
-                        Spacer()
-                        Text(formatCountdown(controller.remainingSeconds))
-                            .font(QuackFont.tabular(13, bold: true))
-                            .foregroundStyle(palette.inkWhite.color)
+                    ViewThatFits(in: .horizontal) {
+                        HStack {
+                            Text("Waiting for approval")
+                            Spacer(minLength: 8)
+                            Text(formatCountdown(controller.remainingSeconds)).monospacedDigit()
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        VStack {
+                            Text("Waiting for approval")
+                            Text(formatCountdown(controller.remainingSeconds)).monospacedDigit()
+                        }
                     }
+                    .font(QuackFont.subheadline())
+                    .foregroundStyle(palette.inkWhite.color)
+                    .accessibilityElement(children: .combine)
 
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             RoundedRectangle(cornerRadius: QuackTokens.Radii.thumb, style: .continuous)
                                 .fill(palette.trackBg.color)
                             RoundedRectangle(cornerRadius: QuackTokens.Radii.thumb, style: .continuous)
-                                .fill(palette.butter.color)
+                                .fill(palette.warmAccent.color)
                                 .frame(width: geo.size.width * progress)
                         }
                     }
@@ -204,19 +182,19 @@ struct PairingSheetView: View {
 
         case .denied:
             failureCard(
-                title: "Pairing Declined",
+                title: "Pairing declined",
                 message: "The pairing request was declined on \(unit.displayName)."
             )
 
         case .expired:
             failureCard(
-                title: "Code Expired",
-                message: "The 6-digit verification code timed out before it was approved."
+                title: "That code has expired",
+                message: "\(unit.displayName) is still selected. Request a new code when you’re near the display."
             )
 
         case .failed(let message):
             failureCard(
-                title: "Couldn't Pair",
+                title: "Couldn’t pair with \(unit.displayName)",
                 message: message
             )
         }
@@ -231,25 +209,23 @@ struct PairingSheetView: View {
                 Text(message)
                     .font(QuackFont.subheadline())
                     .foregroundStyle(palette.idleInk.color)
-                QuackActionButton(title: "Try Again", systemImage: "arrow.clockwise", tone: .butter, fullWidth: true) {
+                QuackDestinationRow(title: unit.displayName, systemImage: "display", showChevron: false)
+                QuackActionButton(title: "Request new code", systemImage: "arrow.clockwise", tone: .butter, fullWidth: true) {
                     startRequest()
+                }
+                QuackActionButton(title: "Choose another display", tone: .panel, fullWidth: true) {
+                    controller.cancel()
+                    onCancel()
                 }
             }
         }
     }
 
-    private func trustChip(_ text: String, icon: String) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(palette.butter.color)
-            Text(text)
-                .font(QuackFont.caption())
-                .foregroundStyle(palette.idleInk.color)
-        }
-    }
-
     private func startRequest() {
+        if demoAwaitingCode {
+            controller.injectDemoAwaitingApproval()
+            return
+        }
         controller.startPairing(
             unit: unit,
             deviceName: coordinator.unitStore.memberDeviceName,
@@ -279,6 +255,8 @@ struct AddRemoteUnitSheet: View {
     @State private var bearerToken = ""
     @State private var selectedHomeId: String = ""
     @State private var attachToUnitId: String = ""
+    @State private var useExistingDisplay = false
+    @State private var useToken = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -288,55 +266,70 @@ struct AddRemoteUnitSheet: View {
                 Form {
                     if !coordinator.unitStore.savedUnits.isEmpty {
                         Section {
-                            Picker("Attach to", selection: $attachToUnitId) {
-                                Text("New Display").tag("")
-                                ForEach(coordinator.unitStore.savedUnits) { saved in
-                                    Text(saved.friendlyName).tag(saved.id)
+                            Picker("Destination", selection: $useExistingDisplay) {
+                                Text("New display").tag(false)
+                                Text("Existing room").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            if useExistingDisplay {
+                                Picker("Room", selection: $attachToUnitId) {
+                                    Text("Choose a room").tag("")
+                                    ForEach(coordinator.unitStore.savedUnits) { saved in
+                                        Text("\(saved.friendlyName) · \(coordinator.unitStore.home(for: saved).name)").tag(saved.id)
+                                    }
                                 }
                             }
                         } header: {
-                            HStack(spacing: 6) {
-                                QuackBrandIcon(assetName: "brand-tailscale", size: 13)
-                                Text("Route Target")
-                            }
+                            Label("Connect over HTTPS", systemImage: "network")
                         } footer: {
-                            Text("Attach a Tailscale URL to an existing display to unify Wi-Fi + remote access.")
+                            Text("Choose an existing room to add remote access without creating a duplicate.")
                         }
                         .listRowBackground(palette.panel.color)
                     }
 
                     Section {
-                        if attachToUnitId.isEmpty {
-                            TextField("Display Name", text: $friendlyName)
-                        }
-                        TextField("https://quack.ts.net", text: $urlString)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        if attachToUnitId.isEmpty {
+                        if !useExistingDisplay {
+                            TextField("Display name", text: $friendlyName)
                             Picker("Home", selection: $selectedHomeId) {
                                 ForEach(coordinator.unitStore.homes) { home in
                                     Text(home.name).tag(home.id)
                                 }
                             }
                         }
+                        TextField("https://display.example", text: $urlString)
+                            .accessibilityLabel("Display address")
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                     } header: {
-                        Text("Tailscale / HTTPS")
-                    } footer: {
-                        Text("Requires HTTPS. Leave token blank to pair with a 6-digit code.")
+                        Text("Display address")
                     }
                     .listRowBackground(palette.panel.color)
 
-                    if attachToUnitId.isEmpty {
+                    if !useExistingDisplay {
                         Section {
-                            SecureField("Optional Bearer Token", text: $bearerToken)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                        } header: {
-                            Text("Session Token")
+                            Toggle("Use a session token", isOn: $useToken)
+                            if useToken {
+                                SecureField("Session token", text: $bearerToken)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                        } footer: {
+                            Text("You can pair using a six-digit code from your display.")
                         }
                         .listRowBackground(palette.panel.color)
                     }
+
+                    Section {
+                        QuackActionButton(
+                            title: actionLabel, tone: .butter, fullWidth: true,
+                            isDisabled: urlString.isEmpty || (useExistingDisplay && attachToUnitId.isEmpty)
+                                || (useToken && bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty),
+                            action: save
+                        )
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets())
 
                     if let errorMessage {
                         Section {
@@ -348,23 +341,24 @@ struct AddRemoteUnitSheet: View {
                 }
                 .scrollContentBackground(.hidden)
             }
-            .navigationTitle("Tailscale / Remote")
+            .navigationTitle("Remote display")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel", action: onDismiss)
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(
-                        !attachToUnitId.isEmpty
-                            ? "Attach"
-                            : (bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Pair" : "Save"),
-                        action: save
-                    )
-                }
+            }
+            .onChange(of: useToken) { _, enabled in
+                if !enabled { bearerToken = "" }
+            }
+            .onChange(of: useExistingDisplay) { _, _ in
+                attachToUnitId = ""
+                useToken = false
+                bearerToken = ""
+                errorMessage = nil
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
         .presentationCornerRadius(QuackTokens.Radii.screen)
         .onAppear {
             if selectedHomeId.isEmpty {
@@ -373,12 +367,23 @@ struct AddRemoteUnitSheet: View {
         }
     }
 
+    private var actionLabel: String {
+        if useExistingDisplay {
+            if let room = coordinator.unitStore.savedUnits.first(where: { $0.id == attachToUnitId }) {
+                return "Add remote access to \(room.friendlyName)"
+            }
+            return "Add remote access"
+        }
+        return useToken ? "Save remote display" : "Pair with a code"
+    }
+
     private func save() {
         guard let sanitizedURL = UnitStore.sanitizeRemoteURL(urlString) else {
             errorMessage = "Enter a valid https:// address without query parameters."
             return
         }
-        if !attachToUnitId.isEmpty {
+        if useExistingDisplay {
+            guard !attachToUnitId.isEmpty else { return }
             do {
                 try coordinator.unitStore.attachRemoteRoute(to: attachToUnitId, remoteURL: sanitizedURL)
                 if let updated = coordinator.unitStore.savedUnits.first(where: { $0.id == attachToUnitId }) {
@@ -392,7 +397,7 @@ struct AddRemoteUnitSheet: View {
             }
             return
         }
-        let cleanToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanToken = useToken ? bearerToken.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let cleanName = friendlyName.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let resolvedHomeId = selectedHomeId.isEmpty ? coordinator.activeHome.id : selectedHomeId
@@ -434,6 +439,7 @@ struct QRPairingFallbackSheet: View {
     let onPaired: (SavedUnit) -> Void
     let onCancel: () -> Void
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var authStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var isClaiming = false
     @State private var isDismissed = false
@@ -455,13 +461,13 @@ struct QRPairingFallbackSheet: View {
                     VStack {
                         Spacer()
                         RoundedRectangle(cornerRadius: QuackTokens.Radii.card, style: .continuous)
-                            .strokeBorder(palette.butter.color, lineWidth: 2.5)
+                            .strokeBorder(palette.warmAccent.color, lineWidth: 2.5)
                             .frame(width: 230, height: 230)
                         Spacer()
                         QuackBentoCard(role: .panel, padding: 14) {
                             if isClaiming {
                                 HStack(spacing: 10) {
-                                    ProgressView().tint(palette.butter.color)
+                                    ProgressView().tint(palette.warmAccent.color)
                                     Text("Pairing with display…").font(QuackFont.body())
                                 }
                             } else if let errorMessage {
@@ -469,7 +475,7 @@ struct QRPairingFallbackSheet: View {
                                     .font(QuackFont.caption())
                                     .foregroundStyle(QuackTokens.Semantic.danger.color)
                             } else {
-                                Text("Tip: automatic Wi-Fi discovery works without scanning QR codes.")
+                                Text("Scan the QR from Pair a phone on your display.")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
                             }
@@ -479,7 +485,7 @@ struct QRPairingFallbackSheet: View {
 
                 case .notDetermined:
                     ProgressView()
-                        .tint(palette.butter.color)
+                        .tint(palette.warmAccent.color)
                         .task {
                             let ok = await AVCaptureDevice.requestAccess(for: .video)
                             authStatus = ok ? .authorized : .denied
@@ -490,14 +496,18 @@ struct QRPairingFallbackSheet: View {
                         VStack(spacing: 12) {
                             Image(systemName: "camera.fill")
                                 .font(.title)
-                                .foregroundStyle(palette.butter.color)
-                            Text("Camera Permission Needed")
+                                .foregroundStyle(palette.warmAccent.color)
+                            Text("Camera access is off")
                                 .font(QuackFont.headline())
-                            Text("Or close this sheet and pair directly over Wi-Fi with a 6-digit code.")
+                            Text("Pair on the same Wi-Fi without opening the camera.")
                                 .font(QuackFont.subheadline())
                                 .foregroundStyle(palette.idleInk.color)
                                 .multilineTextAlignment(.center)
-                            QuackActionButton(title: "Open Settings", tone: .butter) {
+                            QuackActionButton(title: "Find nearby displays", systemImage: "wifi", tone: .butter, fullWidth: true) {
+                                if !coordinator.isDemoMode { coordinator.discovery.refresh() }
+                                onCancel()
+                            }
+                            QuackActionButton(title: "Open camera settings", tone: .panel, fullWidth: true) {
                                 if let url = URL(string: UIApplication.openSettingsURLString) {
                                     UIApplication.shared.open(url)
                                 }
@@ -508,7 +518,10 @@ struct QRPairingFallbackSheet: View {
                     .padding(20)
                 }
             }
-            .navigationTitle("Scan Pairing QR")
+            .navigationTitle("Scan pairing QR")
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { authStatus = AVCaptureDevice.authorizationStatus(for: .video) }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

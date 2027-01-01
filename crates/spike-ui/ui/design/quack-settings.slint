@@ -8,25 +8,26 @@ import { Theme, Grid } from "tokens.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
-import { QuackToggleSwitch } from "quack-components.slint";
-import { QuackAnalogClock } from "quack-clocks.slint";
+import { QuackToggleSwitch, ShellKey } from "quack-components.slint";
+import { QuackAnalogClock, QuackFlipClock, QuackMinimalClock } from "quack-clocks.slint";
 import { QuackBentoCard } from "quack-primitives.slint";
 
 // Shared non-inlined RTL-aware settings row chevron (avoids 10 duplicate ItemTrees).
 component SettingsChevron inherits Rectangle {
     in property <bool> rtl: false;
+    in property <color> ink: Theme.idle-ink;
     width: 20px;
     height: 20px;
     Icon {
         visible: !root.rtl;
         x: 0px; y: 0px; width: 20px; height: 20px;
-        source: Icons.chevron-right-28; color: Theme.idle-ink;
+        source: Icons.chevron-right-28; color: root.ink;
     }
     Path {
         visible: root.rtl;
         x: 0px; y: 0px; width: 20px; height: 20px;
         viewbox-width: 24; viewbox-height: 24;
-        commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+        commands: "M15 6l-6 6 6 6"; stroke: root.ink; stroke-width: 2.2px; fill: transparent;
     }
 }
 
@@ -53,51 +54,81 @@ component SectionIcon inherits Rectangle {
     }
 }
 
-component ChoiceMark inherits Rectangle {
-    in property <bool> chosen;
-    in property <color> ink;
-    in property <color> paper;
-    border-radius: self.height / 2;
-    background: root.chosen ? root.ink : transparent;
-    border-width: 3px; border-color: root.chosen ? root.ink : Theme.idle-ink;
-    if root.chosen: Icon {
-        x: parent.width * 0.1; y: parent.height * 0.1; width: parent.width * 0.8; height: parent.height * 0.8;
-        source: QuackIcons.check-small; color: root.paper;
+// Match the companion destination row, with an optional trailing switch or status.
+export component QuackSettingsRow inherits QuackBentoCard {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> rtl;
+    in property <image> glyph;
+    in property <int> section: -1;
+    in property <color> tint: Theme.panel-accent;
+    in property <color> detail-ink: Theme.idle-ink;
+    in property <bool> selected;
+    in property <bool> choice;
+    in property <bool> show-chevron: !root.choice;
+    in property <length> trailing: 80px;
+    in property <bool> compact;
+    property <color> highlight: Theme.is-night || Theme.palette == "alabaster" ? Theme.panel-accent : Theme.butter;
+    role: "panel-alt"; radius: Grid.tile-radius;
+    interactive: true; accessible-name: root.title; height: root.compact ? 106px : 128px;
+    bordered: false;
+    background: root.pressed || root.selected ? Theme.rule-top.with-alpha(0.76) : Theme.panel-alt;
+    border-width: root.selected ? 3px : 0px;
+    border-color: root.highlight;
+    leading := Rectangle {
+        width: root.compact ? 60px : 68px; height: self.width;
+        x: root.rtl ? parent.width - self.width - 24px : 24px;
+        y: (parent.height - self.height) / 2;
+        background: Theme.rule-top.with-alpha(0.52); border-radius: Grid.tile-radius;
+        property <color> ink: root.selected ? root.highlight
+            : Theme.is-night || Theme.palette == "alabaster" ? Theme.panel-accent : root.tint;
+        if root.section >= 0: SectionIcon {
+            width: 35px; height: 35px; index: root.section; ink: leading.ink;
+        }
+        if root.section < 0: Icon {
+            width: 36px; height: 36px; source: root.glyph; color: leading.ink;
+        }
+    }
+    VerticalLayout {
+        x: root.rtl ? root.trailing : leading.width + 46px;
+        width: max(50px, root.width - leading.width - 46px - root.trailing);
+        height: parent.height - 8px;
+        alignment: center; spacing: 4px;
+        Text {
+            text: root.title; font-size: root.compact ? 28px : 32px; font-weight: 700;
+            color: Theme.ink-white; horizontal-alignment: root.rtl ? right : left;
+            overflow: elide;
+        }
+        if root.detail != "": Text {
+            text: root.detail; font-size: root.compact ? 21px : 23px; color: root.detail-ink;
+            accessible-role: text; accessible-label: self.text;
+            horizontal-alignment: root.rtl ? right : left; wrap: word-wrap; overflow: elide;
+            max-height: root.compact ? 54px : 64px;
+        }
+    }
+    if root.show-chevron: SettingsChevron {
+        x: root.rtl ? 30px : parent.width - 50px;
+        y: (parent.height - self.height) / 2; rtl: root.rtl;
+    }
+    if root.selected: Icon {
+        width: 40px; height: 40px;
+        x: root.rtl ? 24px : parent.width - self.width - 24px;
+        source: QuackIcons.check-small; color: root.highlight;
     }
 }
 
-// Fixed preview samples keep the clock face choices easy to compare.
-component FaceThumbnail inherits Rectangle {
-    in property <string> face;
-    border-radius: 15px;
-    background: Theme.plate-lower;
-    if root.face == "flip": Rectangle {
-        width: min(164px, parent.width - 16px); height: self.width * 0.48;
-        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-        for digits[i] in ["07", "24"]: Rectangle {
-            x: i * (self.width + 4px); width: (parent.width - 4px) / 2; height: parent.height;
-            border-radius: 8px; background: Theme.plate-upper;
-            Text {
-                text: digits; font-family: "DM Sans Tnum"; font-size: parent.width * 0.66; font-weight: 500;
-                horizontal-alignment: center; vertical-alignment: center; color: i == 0 ? Theme.clock-cyan : Theme.clock-min;
-            }
-            Rectangle { y: parent.height / 2; height: 2px; width: parent.width; background: Theme.plate-hinge; }
-        }
-    }
-    if root.face == "analog": QuackAnalogClock {
-        dial-size: min(96px, parent.height - 12px); still: true;
-        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-    }
-    if root.face == "night": Icon {
-        x: (parent.width - self.width) / 2; y: parent.height / 2 - 40px;
-        width: 32px; height: 32px; source: QuackIcons.focus-moon; color: Theme.butter;
-    }
-    if root.face == "minimal" || root.face == "night": Text {
-        y: root.face == "night" ? 17px : 0px; height: parent.height;
-        text: "07:24"; font-family: "DM Sans Tnum"; font-weight: 500;
-        font-size: root.face == "night" ? 40px : min(54px, parent.width * 0.30);
-        color: root.face == "night" ? Theme.butter : Theme.clock-min;
-        horizontal-alignment: center; vertical-alignment: center;
+// The permission switch has its own hit target. Reading the row cannot change it.
+export component SettingsSwitch inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> still: Feedback.reduced-motion;
+    callback changed-value(bool);
+    width: 68px; height: 56px;
+    accessible-role: checkbox; accessible-label: root.label; accessible-checked: root.on;
+    accessible-action-default => { root.changed-value(!root.on); }
+    QuackToggleSwitch {
+        x: 6px; y: 12px; checked: root.on; still: root.still;
+        toggled(value) => { root.changed-value(value); }
     }
 }
 
@@ -121,35 +152,6 @@ export component SettingsChatMark inherits Rectangle {
     }
 }
 
-component SettingsArt inherits Rectangle {
-    in property <int> kind;
-    in property <color> ink;
-    width: 224px; height: 200px;
-    if root.kind == 0: HorizontalLayout {
-        spacing: 7px; alignment: center;
-        for h in [18px, 35px, 60px, 125px, 88px, 46px, 102px, 150px, 62px, 40px, 75px, 31px, 16px]: Rectangle {
-            width: 10px;
-            Rectangle { y: (parent.height - h) / 2; width: 10px; height: h; background: root.ink; border-radius: 5px; }
-        }
-    }
-    if root.kind == 1: SettingsChatMark { x: 12px; y: 18px; }
-    if root.kind == 2: Rectangle {
-        for i in 3: Rectangle {
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            width: 198px - 46px * i; height: self.width; border-radius: self.width / 2;
-            border-width: 4px; border-color: root.ink.with-alpha(0.12 + 0.16 * i);
-        }
-        Rectangle { x: 74px; y: 62px; width: 76px; height: 76px; border-radius: 38px; background: root.ink; }
-        Icon { x: 87px; y: 75px; width: 50px; height: 50px; source: QuackIcons.person; color: Theme.ice-blue; }
-    }
-    if root.kind == 3: Rectangle {
-        x: 58px; y: 14px; width: 108px; height: 172px;
-        border-radius: 19px; border-width: 8px; border-color: root.ink;
-        Icon { x: 14px; y: 41px; width: 80px; height: 80px; source: Icons.qrcode-28; color: root.ink; }
-        Rectangle { x: 35px; y: 148px; width: 38px; height: 6px; border-radius: 3px; background: root.ink; }
-    }
-}
-
 export component QuackSettingsPage inherits Rectangle {
     callback open-presence-setup();
     in-out property <string> clock-face: "flip";
@@ -169,6 +171,10 @@ export component QuackSettingsPage inherits Rectangle {
     in property <bool> wake-word-switchable: true;
     callback wake-word-cycled();
     callback open-wake-words();
+    callback record-wake-word();
+    callback open-schedule();
+    in property <string> hours;
+    in property <string> minutes;
     in property <string> conversations-label: "Conversations";
     callback open-conversations();
     in property <string> ha-status: "Connected";
@@ -213,9 +219,17 @@ export component QuackSettingsPage inherits Rectangle {
     property <bool> portrait: root.width < root.height;
     // The shell owns the section so its edge swipe pops the inner view first.
     in-out property <int> settings-section: 0;
-    private property <length> pad-x: root.portrait ? 42px : 96px;
-    private property <length> grid-w: root.width - 2 * root.pad-x;
-    private property <length> view-h: root.height - 128px;
+    private property <length> pad-x: root.portrait ? 32px : 36px;
+    private property <color> accent: Theme.is-night || Theme.palette == "alabaster" ? Theme.panel-accent : Theme.butter;
+    private property <bool> no-wake: root.wake-word-label == "" || root.wake-word-label == "No wake word";
+    private property <string> setup-action: root.tr3("Set up Voice on phone", "הגדרת קול בטלפון", "Настроить голос на телефоне");
+    private property <string> schedule-label: root.tr3("Night schedule", "שעות הלילה", "Ночной режим");
+    private property <string> companion-detail: root.companion-pending-approval
+        ? root.tr3("Review pairing request", "בדיקת בקשת צימוד", "Проверьте запрос на сопряжение")
+        : root.companion-paired-count > 0
+            ? root.tr3(root.companion-paired-count == 1 ? "1 phone paired" : root.companion-paired-count + " phones paired",
+                "טלפונים מצומדים " + root.companion-paired-count, "Подключено телефонов " + root.companion-paired-count)
+            : root.tr3("Use the Quack app or a browser", "דרך אפליקציית Quack או הדפדפן", "Через приложение Quack или браузер");
     // Localized EN / HE / RU labels (defaulting to EN when ui-lang is empty or "en").
     property <string> lbl-settings: root.ui-lang == "he" ? "הגדרות"
         : root.ui-lang == "ru" ? "Настройки" : "Settings";
@@ -265,12 +279,10 @@ export component QuackSettingsPage inherits Rectangle {
     property <string> lbl-presence-sub: root.ui-lang == "he" ? "התעוררות אוטומטית וחיישן חדר"
         : root.ui-lang == "ru" ? "Автопробуждение и датчик комнаты"
         : "Auto wake and room sensing";
-    property <string> lbl-companion: root.ui-lang == "he" ? "קוד QR לנייד"
-        : root.ui-lang == "ru" ? "QR компаньона" : "Companion QR";
     property <string> lbl-pair-phone: root.ui-lang == "he" ? "צימוד טלפון"
         : root.ui-lang == "ru" ? "Подключить телефон" : "Pair a phone";
     property <string> lbl-conv-sub: root.ui-lang == "he" ? "היסטוריית שיחות קוליות"
-        : root.ui-lang == "ru" ? "История голосовых бесед" : "Voice history";
+        : root.ui-lang == "ru" ? "История разговоров на этом экране" : "Manage history on this display";
 
     pure function tr3(en: string, he: string, ru: string) -> string {
         return root.is-rtl ? he : root.ui-lang == "ru" ? ru : en;
@@ -284,9 +296,9 @@ export component QuackSettingsPage inherits Rectangle {
             : root.api-usage-over-budget && root.api-usage-summary != "" ? root.api-usage-summary
             : root.tr3("Wake words and conversations", "מילות הפעלה ושיחות", "Слова пробуждения и диалоги"),
         root.tr3("Clock, palette and photos", "שעון, צבעים ותמונות", "Часы, палитра и фотографии"),
-        root.companion-pending-approval ? root.tr3("Approve pairing request", "אישור בקשת צימוד", "Подтвердите сопряжение")
+        root.companion-pending-approval ? root.tr3("Review pairing request", "בדיקת בקשת צימוד", "Проверьте запрос на сопряжение")
             : root.camera-available ? root.tr3("Presence, camera and phone", "נוכחות, מצלמה וטלפון", "Присутствие, камера и телефон")
-            : root.tr3("Presence and phone", "נוכחות וטלפון", "Присутствие и телефон"),
+            : root.tr3("Presence and phone pairing", "נוכחות וצימוד טלפון", "Присутствие и подключение телефона"),
         root.focus-subtitle != "" ? root.focus-subtitle : root.tr3("Do not disturb and sleep", "נא לא להפריע ושינה", "Не беспокоить и сон")
     ];
     background: Theme.screen-bg;
@@ -309,335 +321,297 @@ export component QuackSettingsPage inherits Rectangle {
             commands: "M 12 3 L 12 11 M 6.34 6.34 A 8 8 0 1 0 17.66 6.34";
         }
     }
-    if root.settings-section == 0: VerticalLayout {
-        x: root.pad-x; width: root.grid-w; height: root.view-h; y: 104px;
-        for title[i] in root.sections: QuackBentoCard {
-            height: root.view-h / 4;
-            role: "panel"; bordered: false; radius: Grid.control-radius;
-            background: self.pressed ? Theme.panel : transparent;
-            interactive: true; accessible-name: title; still: root.is-still;
+    if root.settings-section == 0: overview := Rectangle {
+        x: (parent.width - self.width) / 2; y: 112px;
+        width: min(parent.width - 2 * root.pad-x, 1020px); height: parent.height - self.y - 28px;
+        property <length> available: self.height - 58px - (!root.voice-configured ? 96px : 0px);
+        property <length> step: min(root.portrait ? 202px : 152px, self.available / 4);
+        Text {
+            y: 0px; width: parent.width; height: 44px;
+            text: root.tr3("This display", "הצג הזה", "Этот экран");
+            color: Theme.idle-ink; font-size: 25px; font-weight: 600;
+            horizontal-alignment: root.is-rtl ? right : left; vertical-alignment: center;
+        }
+        for section-name[i] in root.sections: QuackSettingsRow {
+            x: 0px; y: 58px + i * overview.step;
+            width: parent.width; height: overview.step - 14px;
+            compact: overview.step < 130px;
+            title: section-name; detail: root.summaries[i]; rtl: root.is-rtl; section: i;
+            detail-ink: i == 0 && root.api-usage-over-budget ? Theme.danger
+                : i == 2 && root.companion-pending-approval ? Theme.panel-accent : Theme.idle-ink;
+            tint: i == 0 ? Theme.sky : i == 1 ? Theme.butter : i == 2 ? Theme.ok : #dacbff;
+            still: root.is-still;
             clicked => { root.settings-section = i + 1; }
-            if i > 0: Rectangle { y: 0px; width: parent.width; height: 1px; background: Theme.rule-top; }
-            badge := Rectangle {
-                property <color> ink: Theme.is-night || Theme.palette == "alabaster" ? Theme.panel-accent : Theme.butter;
-                x: root.is-rtl ? parent.width - self.width - 20px : 20px;
-                y: (parent.height - self.height) / 2;
-                width: 76px; height: 76px; border-radius: Grid.control-radius; background: Theme.panel-alt;
-                SectionIcon { x: 17px; y: 17px; width: 42px; height: 42px; index: i; ink: badge.ink; }
-            }
-            VerticalLayout {
-                x: root.is-rtl ? 68px : 124px;
-                width: parent.width - 192px; height: parent.height;
-                spacing: 5px; alignment: center;
-                Text {
-                    text: title; font-size: 32px; font-weight: 700; color: Theme.ink-white;
-                    horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
-                }
-                Text {
-                    text: root.summaries[i]; font-size: 23px;
-                    accessible-role: text; accessible-label: self.text;
-                    color: i == 0 && root.api-usage-over-budget ? Theme.danger
-                        : i == 2 && root.companion-pending-approval ? Theme.panel-accent : Theme.idle-ink;
-                    horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
-                }
-            }
-            SettingsChevron {
-                rtl: root.is-rtl; x: root.is-rtl ? 24px : parent.width - self.width - 24px;
-                y: (parent.height - self.height) / 2;
-            }
+        }
+        if !root.voice-configured: ShellKey {
+            x: root.is-rtl ? 0px : parent.width - self.width;
+            y: 58px + 4 * overview.step + 6px; width: min(504px, parent.width); height: 82px;
+            label: root.setup-action; type-size: 26px; glyph: Icons.cellphone-28; glyph-size: 32px;
+            fill: Theme.orange; ink: Theme.orange-ink;
+            activated => { root.open-companion(); }
         }
     }
 
-    if root.settings-section != 0: Rectangle {
-        if !root.portrait: Rectangle {
-            x: root.is-rtl ? parent.width - 323px : 322px;
-            y: 124px; width: 2px; height: parent.height - 161px; background: Theme.rule-top;
-        }
-        for title[i] in root.sections: tab := QuackBentoCard {
+    if root.settings-section != 0: detail := Rectangle {
+        x: root.pad-x; y: 112px;
+        width: parent.width - 2 * root.pad-x; height: parent.height - self.y - 24px;
+        property <length> nav-w: root.portrait ? (self.width - 36px) / 4 : 260px;
+        property <length> nav-h: root.portrait ? 120px : 86px;
+        for section-name[i] in root.sections: tab := QuackBentoCard {
             property <bool> current: root.settings-section == i + 1;
-            property <length> start: root.portrait ? 28px + i * (self.width + 12px) : 27px;
-            x: root.is-rtl ? parent.width - self.width - self.start : self.start;
-            y: root.portrait ? 124px : 126px + 135px * i;
-            width: root.portrait ? (parent.width - 92px) / 4 : 268px;
-            height: root.portrait ? 125px : 118px;
-            role: i == 0 ? "sky" : i == 1 ? "butter" : i == 2 ? "lime" : "ice";
-            radius: 21px; interactive: true; still: root.is-still;
-            background: self.current ? self.surface-bg : self.pressed ? Theme.raised-bg : transparent;
-            accessible-name: title; clicked => { root.settings-section = i + 1; }
+            width: detail.nav-w; height: detail.nav-h;
+            x: root.portrait ? (root.is-rtl ? 3 - i : i) * (detail.nav-w + 12px)
+                : root.is-rtl ? parent.width - self.width : 0px;
+            y: root.portrait ? 0px : i * (detail.nav-h + 14px);
+            role: "raised"; bordered: false; interactive: true; still: root.is-still;
+            radius: Grid.tile-radius; background: self.pressed || self.current ? Theme.rule-top.with-alpha(0.65) : transparent;
+            accessible-name: section-name; clicked => { root.settings-section = i + 1; }
             SectionIcon {
-                index: i; width: 40px; height: 40px;
-                x: root.portrait ? (parent.width - self.width) / 2 : root.is-rtl ? parent.width - 70px : 30px;
+                x: root.portrait ? (parent.width - self.width) / 2 : root.is-rtl ? parent.width - 58px : 22px;
                 y: root.portrait ? 19px : (parent.height - self.height) / 2;
-                ink: tab.current ? tab.surface-ink : Theme.is-night || Theme.palette == "alabaster" ? Theme.panel-accent : tab.surface-bg;
+                index: i; ink: tab.current ? root.accent : Theme.idle-ink; width: 36px; height: 36px;
             }
             Text {
-                x: root.portrait ? 4px : root.is-rtl ? 12px : 92px;
-                y: root.portrait ? 61px : 0px;
-                width: parent.width - (root.portrait ? 8px : 104px); height: root.portrait ? 54px : parent.height;
-                text: title; font-size: root.portrait ? 27px : 32px; font-weight: 700;
-                color: tab.current ? tab.surface-ink : Theme.ink-white;
+                x: root.portrait ? 2px : root.is-rtl ? 8px : 78px; y: root.portrait ? 64px : 0px;
+                width: parent.width - (root.portrait ? 4px : 86px); height: root.portrait ? 42px : parent.height;
+                text: section-name; font-size: root.portrait ? 26px : 28px; font-weight: tab.current ? 700 : 500;
+                color: tab.current ? root.accent : Theme.ink-white;
                 horizontal-alignment: root.portrait ? center : root.is-rtl ? right : left;
                 vertical-alignment: center; overflow: elide;
             }
         }
-        content := Rectangle {
-            x: root.portrait ? 29px : root.is-rtl ? 34px : 360px;
-            y: root.portrait ? 308px : 119px;
-            width: parent.width - (root.portrait ? 58px : 394px);
-            height: parent.height - self.y - (root.portrait ? 64px : 33px);
-            if root.settings-section == 2: Rectangle {
-                Text {
-                    y: 0px; width: parent.width; height: 52px; text: root.lbl-clock-face;
-                    font-size: 35px; font-weight: 700; color: Theme.ink-white;
-                    horizontal-alignment: root.is-rtl ? right : left; vertical-alignment: center;
-                }
-                QuackBentoCard {
-                    x: root.is-rtl ? 0px : parent.width - self.width; y: -5px;
-                    width: 64px; height: 64px; radius: 16px; bordered: false;
-                    background: self.pressed ? Theme.raised-bg : transparent;
+        panel := Rectangle {
+            x: root.is-rtl || root.portrait ? 0px : detail.nav-w + 36px;
+            y: root.portrait ? detail.nav-h + 28px : 0px;
+            width: detail.width - (root.portrait ? 0px : detail.nav-w + 36px);
+            height: detail.height - self.y;
+            property <length> head: root.portrait ? 82px : 72px;
+            Text {
+                y: 0px; height: panel.head - 12px; width: parent.width;
+                text: root.sections[max(0, root.settings-section - 1)];
+                font-size: 42px; font-weight: 700; color: Theme.ink-white;
+                horizontal-alignment: root.is-rtl ? right : left; vertical-alignment: center;
+            }
+            if root.settings-section == 2: display := Flickable {
+                x: 0px; y: panel.head; width: parent.width; height: parent.height - self.y;
+                property <length> preview-h: root.portrait ? 246px : 156px;
+                property <length> key-h: root.portrait ? 92px : 72px;
+                property <length> palette-y: self.preview-h + self.key-h + 84px;
+                property <length> row-y: self.palette-y + self.key-h + 18px;
+                property <length> row-step: root.portrait ? 132px : 100px;
+                property <string> face-title: root.clock-face == "flip" ? root.lbl-flip
+                    : root.clock-face == "analog" ? root.lbl-analog : root.clock-face == "night" ? root.lbl-night : root.lbl-minimal;
+                property <string> palette-title: root.palette == "citrus" ? root.lbl-citrus : root.palette == "alabaster" ? root.lbl-alabaster : root.lbl-lagoon;
+                content-width: self.width; content-height: max(self.height, self.row-y + 2 * self.row-step);
+                preview := QuackBentoCard {
+                    x: 0px; y: 0px; width: parent.width; height: display.preview-h;
+                    radius: Grid.tile-radius; role: "raised";
+                    property <color> caption-ink: root.clock-face == "night" ? #bac1cc : Theme.idle-ink;
+                    background: root.clock-face == "night" ? #000000 : Theme.screen-bg;
                     interactive: true; still: root.is-still;
                     accessible-name: root.tr3("Gallery", "גלריה", "Галерея");
                     clicked => { root.open-clock-editor(); }
-                    Path {
-                        x: 15px; y: 15px; width: 34px; height: 34px;
-                        viewbox-width: 24; viewbox-height: 24;
-                        fill: transparent; stroke: Theme.idle-ink; stroke-width: 2px;
-                        stroke-line-cap: round; stroke-line-join: round;
-                        commands: "M4 9V4H9M15 4H20V9M4 15V20H9M15 20H20V15";
+                    if root.clock-face == "flip" || root.clock-face == "night": QuackFlipClock {
+                        force-night: root.clock-face == "night";
+                        x: (parent.width - self.width) / 2; y: 10px;
+                        hours: root.hours; minutes: root.minutes;
+                        width: self.height * 2.8; height: parent.height - 60px;
+                        fill-slot: true; still: true; slot-gap: 12px; plate-radius: 14px;
                     }
-                }
-                for face[i] in [
-                    { id: "flip", label: root.lbl-flip }, { id: "minimal", label: root.lbl-minimal },
-                    { id: "analog", label: root.lbl-analog }, { id: "night", label: root.lbl-night }
-                ]: face-key := QuackBentoCard {
-                    x: (root.is-rtl ? 3 - i : i) * (self.width + 13px); y: 78px;
-                    width: (parent.width - 39px) / 4; height: root.portrait ? 230px : 184px;
-                    role: root.clock-face == face.id ? "sky" : "raised"; radius: 21px; bordered: false;
-                    interactive: true; still: root.is-still; accessible-name: face.label;
-                    clicked => { root.clock-face = face.id; root.clock-face-changed(face.id); }
-                    FaceThumbnail {
-                        x: 9px; y: 9px; width: parent.width - 18px; height: parent.height - 75px;
-                        face: face.id;
+                    if root.clock-face == "analog": QuackAnalogClock {
+                        x: (parent.width - self.width) / 2; y: 6px;
+                        hours: root.hours; minutes: root.minutes; still: true;
+                        dial-size: parent.height - 56px;
+                    }
+                    if root.clock-face == "minimal": QuackMinimalClock {
+                        x: (parent.width - self.width) / 2; y: (parent.height - 44px - self.height) / 2;
+                        hours: root.hours; minutes: root.minutes; still: true;
+                        digit-size: root.portrait ? 126px : root.palette == "alabaster" ? 64px : 82px;
                     }
                     Text {
-                        x: 5px; y: parent.height - 66px; width: parent.width - 10px; height: 64px;
-                        text: face.label; font-size: 27px; font-weight: 700; color: face-key.surface-ink;
-                        horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                        y: parent.height - 50px; height: 42px; width: parent.width;
+                        text: display.face-title + " · " + display.palette-title;
+                        color: preview.caption-ink;
+                        font-size: 23px; font-weight: 500; horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    SettingsChevron {
+                        x: root.is-rtl ? 30px : parent.width - 50px; rtl: root.is-rtl; ink: preview.caption-ink;
+                    }
+                }
+                faces := Rectangle {
+                    x: 0px; y: display.preview-h + 12px; width: parent.width; height: display.key-h;
+                    border-radius: Grid.tile-radius; background: Theme.track-bg;
+                    for face[i] in [
+                        { id: "flip", label: root.lbl-flip }, { id: "minimal", label: root.lbl-minimal },
+                        { id: "analog", label: root.lbl-analog }, { id: "night", label: root.lbl-night }
+                    ]: face-key := QuackBentoCard {
+                        width: (parent.width - 30px) / 4; height: parent.height - 12px;
+                        x: 6px + (root.is-rtl ? 3 - i : i) * (self.width + 6px); y: 6px;
+                        radius: Grid.control-radius; role: root.clock-face == face.id ? "butter" : "panel-alt";
+                        bordered: false; interactive: true; still: root.is-still;
+                        background: self.pressed || root.clock-face == face.id ? self.surface-bg : transparent;
+                        accessible-name: face.label;
+                        clicked => { root.clock-face = face.id; root.clock-face-changed(face.id); }
+                        Text {
+                            text: face.label; font-size: 25px; font-weight: root.clock-face == face.id ? 700 : 500;
+                            color: face-key.surface-ink; horizontal-alignment: center; vertical-alignment: center;
+                        }
                     }
                 }
                 Text {
-                    y: root.portrait ? 360px : 306px; width: parent.width; height: 52px;
-                    text: root.lbl-palette; font-size: 35px; font-weight: 700; color: Theme.ink-white;
+                    x: 0px; y: display.palette-y - 58px; width: parent.width; height: 48px;
+                    text: root.lbl-palette; font-size: 26px; font-weight: 600; color: Theme.idle-ink;
                     horizontal-alignment: root.is-rtl ? right : left; vertical-alignment: center;
                 }
                 for pal[i] in [
-                    { id: "citrus", label: root.lbl-citrus, s0: #fff9dc, s1: #63d7ef, s2: #ff8100 },
-                    { id: "alabaster", label: root.lbl-alabaster, s0: #f5efe6, s1: #6b91c4, s2: #d95d39 },
-                    { id: "lagoon", label: root.lbl-lagoon, s0: #8de4c4, s1: #72c8f8, s2: #ff7a5c }
+                    { id: "citrus", label: root.lbl-citrus, bg: #39332d, ink: #ffffff, dot: #63d7ef },
+                    { id: "alabaster", label: root.lbl-alabaster, bg: #ebe7dc, ink: #24211e, dot: #d95d39 },
+                    { id: "lagoon", label: root.lbl-lagoon, bg: #1e2a38, ink: #ffffff, dot: #ff7a5c }
                 ]: palette-key := QuackBentoCard {
-                    x: (root.is-rtl ? 2 - i : i) * (self.width + 14px); y: root.portrait ? 435px : 381px;
-                    width: (parent.width - 28px) / 3; height: root.portrait ? 145px : 117px;
-                    role: root.palette == pal.id ? "cream" : "raised"; radius: 20px; bordered: false;
-                    interactive: true; still: root.is-still; accessible-name: pal.label;
+                    x: (root.is-rtl ? 2 - i : i) * (self.width + 14px); y: display.palette-y;
+                    width: (parent.width - 28px) / 3; height: display.key-h;
+                    radius: Grid.tile-radius; bordered: false; interactive: true; still: root.is-still;
+                    background: Theme.is-night ? pal.bg.mix(#11151d, 0.38) : pal.bg;
+                    property <color> ink: Theme.is-night ? Theme.ink-white : pal.ink;
+                    border-width: root.palette == pal.id ? 3px : 0px; border-color: root.accent;
+                    accessible-name: pal.label;
                     clicked => { root.palette = pal.id; root.palette-changed(pal.id); }
-                    for j in 3: Rectangle {
-                        x: (parent.width - self.width) / 2 + (j - 1) * 29px; y: parent.height * 0.33 - 19px;
-                        width: 38px; height: 38px; border-radius: 19px;
-                        background: j == 0 ? pal.s0 : j == 1 ? pal.s1 : pal.s2;
-                        border-width: 1px; border-color: Theme.plate-border.with-alpha(0.15);
+                    Rectangle {
+                        x: root.is-rtl ? parent.width - 46px : 20px;
+                        width: 26px; height: 26px; border-radius: 13px; background: pal.dot;
                     }
                     Text {
-                        x: 5px; y: parent.height * 0.72 - 21px; width: parent.width - 10px; height: 42px;
-                        text: pal.label; font-size: 27px; font-weight: 700; color: palette-key.surface-ink;
-                        horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                        x: root.is-rtl ? 42px : 56px; width: parent.width - 98px;
+                        text: pal.label; font-size: root.portrait ? 22px : 24px; font-weight: 700;
+                        color: palette-key.ink; horizontal-alignment: root.is-rtl ? right : left;
+                        vertical-alignment: center; overflow: elide;
                     }
-                    if root.palette == pal.id: ChoiceMark {
-                        x: root.is-rtl ? 12px : parent.width - 40px; y: 11px; width: 28px; height: 28px;
-                        chosen: true; ink: palette-key.surface-ink; paper: palette-key.surface-bg;
+                    if root.palette == pal.id: Icon {
+                        x: root.is-rtl ? 12px : parent.width - 42px;
+                        width: 29px; height: 29px; source: QuackIcons.check-small; color: palette-key.ink;
                     }
                 }
-                QuackBentoCard {
-                    x: 0px; y: root.portrait ? 638px : 531px;
-                    width: parent.width; height: root.portrait ? 236px : 117px;
-                    role: "raised"; radius: 22px; bordered: false; still: root.is-still;
-                    interactive: true; accessible-name: root.lbl-saver;
-                    clicked => { root.open-screensaver-setup(); }
-                    Rectangle {
-                        x: root.is-rtl ? parent.width - self.width - 26px : 26px;
-                        y: (parent.height - self.height) / 2; width: root.portrait ? 88px : 68px; height: self.width;
-                        border-radius: self.width * 0.23; background: Theme.lime-cream;
-                        Icon { x: parent.width * 0.2; y: self.x; width: parent.width * 0.6; height: self.width; source: QuackIcons.photos-frame; color: Theme.lime-ink; }
-                    }
-                    Text {
-                        x: root.is-rtl ? parent.width - self.width - (root.portrait ? 146px : 120px) : root.portrait ? 146px : 120px;
-                        width: parent.width * 0.40; height: parent.height;
-                        text: root.tr3("Screen saver", "שומר מסך", "Заставка");
-                        font-size: 33px; font-weight: 700; color: Theme.ink-white;
-                        vertical-alignment: center; horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
-                    }
-                    Text {
-                        x: root.is-rtl ? 82px : parent.width - self.width - 82px;
-                        width: parent.width * 0.60 - (root.portrait ? 238px : 212px); height: parent.height;
+                for i in 2: QuackSettingsRow {
+                    x: 0px; y: display.row-y + i * display.row-step;
+                    width: parent.width; height: display.row-step - 12px;
+                    compact: true; still: root.is-still; rtl: root.is-rtl;
+                    title: i == 0 ? root.tr3("Screen saver", "שומר מסך", "Заставка") : root.schedule-label;
+                    accessible-name: i == 0 ? root.lbl-saver : root.schedule-label;
+                    glyph: i == 0 ? QuackIcons.photos-frame : QuackIcons.focus-moon;
+                    tint: i == 0 ? Theme.butter : #dacbff;
+                    trailing: i == 0 ? 310px : 78px;
+                    clicked => { if i == 0 { root.open-screensaver-setup(); } else { root.open-schedule(); } }
+                    if i == 0: Text {
+                        x: root.is-rtl ? 68px : parent.width - 298px; width: 232px;
                         text: root.focus-mode == "sleep" ? root.lbl-paused-sleep
-                            : root.screensaver-summary == "On" ? root.lbl-on
-                            : root.screensaver-summary == "Off" ? root.lbl-off
                             : root.screensaver-summary != "" ? root.screensaver-summary : root.screensaver-enabled ? root.lbl-on : root.lbl-off;
-                        font-size: root.portrait ? 25px : 29px; font-weight: 500; color: Theme.idle-ink;
-                        vertical-alignment: center; horizontal-alignment: root.is-rtl ? left : right; overflow: elide;
+                        color: Theme.idle-ink; font-size: 22px;
+                        horizontal-alignment: root.is-rtl ? left : right; vertical-alignment: center; overflow: elide;
                     }
-                    SettingsChevron { rtl: root.is-rtl; x: root.is-rtl ? 32px : parent.width - 52px; y: (parent.height - self.height) / 2; }
                 }
             }
             if root.settings-section == 4: Rectangle {
+                x: 0px; y: panel.head; width: parent.width; height: parent.height - self.y;
                 for mode[i] in [
-                    { id: "off", label: root.lbl-off, accent: Theme.butter },
-                    { id: "do_not_disturb", label: root.lbl-dnd, accent: Theme.ice-blue },
-                    { id: "sleep", label: root.lbl-sleep, accent: Theme.is-night ? Theme.orange : #d6c9fd }
-                ]: choice := QuackBentoCard {
-                    property <bool> chosen: root.focus-mode == mode.id;
-                    property <color> ink: !self.chosen ? Theme.ink-white : Theme.is-night ? Theme.orange-ink
-                        : i == 0 ? Theme.butter-ink : Theme.ice-ink;
-                    property <color> glyph: self.chosen ? self.ink : Theme.is-night || Theme.palette == "alabaster" ? Theme.panel-accent : mode.accent;
-                    y: i * (root.portrait ? 289px : 218px); width: parent.width; height: root.portrait ? 266px : 200px;
-                    radius: 24px; bordered: false; interactive: true; still: root.is-still;
-                    background: Theme.is-night ? (self.chosen ? Theme.orange : Theme.track-bg)
-                        : self.chosen ? mode.accent : Theme.raised-bg;
-                    accessible-name: mode.label; clicked => { root.focus-changed(mode.id); }
-                    Rectangle {
-                        x: root.is-rtl ? parent.width - 123px : 51px; y: (parent.height - 72px) / 2;
-                        width: 72px; height: 72px;
-                        if i != 1: Icon {
-                            width: parent.width; height: parent.height; color: choice.glyph;
-                            source: i == 0 ? Icons.weather-sunny-32 : QuackIcons.focus-moon;
-                        }
-                        if i == 1: Path {
-                            width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
-                            commands: "M4 12a8 8 0 1 1 16 0a8 8 0 1 1 -16 0ZM4 12H20";
-                            stroke: choice.glyph; stroke-width: 4.5px; fill: transparent;
-                        }
-                    }
-                    VerticalLayout {
-                        x: root.is-rtl ? 118px : 168px; width: parent.width - 286px; height: parent.height;
-                        alignment: center; spacing: 6px;
-                        Text {
-                            text: i == 1 && root.ui-lang == "en" ? "Do not disturb" : mode.label;
-                            font-size: 42px; font-weight: 700; color: choice.ink;
-                            horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
-                        }
-                        if choice.chosen && root.focus-subtitle != "": Text {
-                            text: root.focus-subtitle; font-size: 23px; color: choice.ink;
-                            horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
-                        }
-                    }
-                    ChoiceMark {
-                        x: root.is-rtl ? 46px : parent.width - 92px; y: (parent.height - self.height) / 2;
-                        width: 46px; height: 46px; chosen: choice.chosen; ink: choice.ink; paper: Theme.is-night ? Theme.orange : mode.accent;
-                    }
+                    { id: "off", label: root.lbl-off,
+                      hint: root.tr3("Normal notifications and display", "התראות ותצוגה כרגיל", "Обычные уведомления и экран"),
+                      icon: Icons.weather-sunny-32, tint: Theme.butter },
+                    { id: "do_not_disturb", label: root.lbl-dnd,
+                      hint: root.tr3("Quiet notifications, regular display", "התראות שקטות ותצוגה רגילה", "Без звука, обычный экран"),
+                      icon: Icons.bell-off-28, tint: Theme.ice-blue },
+                    { id: "sleep", label: root.lbl-sleep,
+                      hint: root.tr3("Dim the clock and pause photos", "עמעום השעון והשהיית התמונות", "Тусклые часы и пауза показа фото"),
+                      icon: QuackIcons.focus-moon, tint: #d6c9fd }
+                ]: QuackSettingsRow {
+                    x: 0px; y: i * (self.height + 18px); width: parent.width;
+                    height: min((parent.height - 36px) / 3, root.portrait ? 224px : 164px);
+                    choice: true; selected: root.focus-mode == mode.id; tint: mode.tint;
+                    title: i == 1 && root.ui-lang == "en" ? "Do not disturb" : mode.label;
+                    accessible-name: mode.label; glyph: mode.icon; rtl: root.is-rtl; still: root.is-still;
+                    detail: root.focus-mode == mode.id && root.focus-subtitle != "" ? root.focus-subtitle : mode.hint;
+                    clicked => { root.focus-changed(mode.id); }
                 }
             }
-            if root.settings-section == 1 || root.settings-section == 3: links := Rectangle {
+            if root.settings-section == 1 || root.settings-section == 3: links := Flickable {
+                x: 0px; y: panel.head; width: parent.width; height: parent.height - self.y;
                 property <bool> voice: root.settings-section == 1;
-                property <bool> show-camera: !self.voice && root.camera-available;
-                property <length> gap: root.portrait ? 24px : 19px;
-                property <length> camera-h: root.portrait ? 130px : 106px;
-                property <length> link-h: (self.height - self.gap - (self.show-camera ? self.camera-h + self.gap : 0px)) / 2;
-                for i in 2: card := QuackBentoCard {
-                    property <int> kind: links.voice ? i : 2 + i;
-                    property <bool> show-usage: self.kind == 0 && root.voice-configured && root.api-usage-summary != "";
-                    property <string> label: self.kind == 0 ? root.lbl-wake : self.kind == 1 ? root.lbl-conversations
-                        : self.kind == 2 ? root.lbl-presence : root.lbl-companion;
-                    y: i * (links.link-h + links.gap); width: parent.width; height: links.link-h;
-                    radius: 26px; role: self.kind == 0 ? "sky" : self.kind == 1 ? "cream" : self.kind == 2 ? "ice" : "butter";
-                    accessible-name: self.label; interactive: true; still: root.is-still;
+                property <bool> setup: !root.voice-configured;
+                property <bool> record: !self.setup && root.no-wake && root.wake-word-switchable;
+                property <bool> action: self.voice && (self.setup || self.record);
+                property <bool> usage: self.voice && !self.setup && root.api-usage-summary != "";
+                property <bool> camera: !self.voice && root.camera-available;
+                property <length> step: root.portrait ? 188px : 148px;
+                property <length> after-rows: 2 * self.step + 14px;
+                content-width: self.width;
+                content-height: max(self.height, self.after-rows + (self.action ? 114px : 0px)
+                    + (self.usage ? 162px : self.camera ? self.step : 0px));
+                for i in 2: QuackSettingsRow {
+                    x: 0px; y: i * links.step;
+                    width: parent.width; height: links.step - 16px;
+                    rtl: root.is-rtl; still: root.is-still;
+                    title: links.voice ? (i == 0 ? root.lbl-wake : root.lbl-conversations)
+                        : (i == 0 ? root.lbl-pair-phone : root.lbl-presence);
+                    detail: links.voice ? (i == 1 ? root.lbl-conv-sub : links.setup ? root.summaries[0]
+                        : (root.no-wake ? root.lbl-no-wake : root.wake-word-label)
+                            + (root.wake-word-subtitle == "" ? "" : " · " +
+                                (root.wake-word-subtitle == "Tap to record" ? root.lbl-record : root.wake-word-subtitle)))
+                        : i == 0 ? root.companion-detail : root.lbl-presence-sub;
+                    glyph: links.voice ? (i == 0 ? Icons.microphone-32 : Icons.message-plus-48)
+                        : i == 0 ? Icons.cellphone-28 : QuackIcons.person;
+                    tint: links.voice == (i == 0) ? Theme.sky : Theme.butter;
                     clicked => {
-                        if (self.kind == 0) { root.open-wake-words(); }
-                        else if (self.kind == 1) { root.open-conversations(); }
-                        else if (self.kind == 2) { root.open-presence-setup(); }
-                        else { root.open-companion(); }
+                        if links.voice && i == 0 { root.open-wake-words(); }
+                        else if links.voice { root.open-conversations(); }
+                        else if i == 0 { root.open-companion(); }
+                        else { root.open-presence-setup(); }
                     }
-                    SettingsArt {
-                        kind: card.kind; ink: card.surface-ink;
-                        x: root.portrait ? (parent.width - self.width) / 2 : root.is-rtl ? 55px : parent.width - 279px;
-                        y: (root.portrait ? parent.height * 0.32 : parent.height / 2) - self.height / 2;
-                        transform-scale: root.portrait && !links.voice ? 0.88 : 1.0;
-                    }
+                }
+                if links.action: ShellKey {
+                    x: 0px; y: links.after-rows; width: parent.width; height: 90px;
+                    glyph: links.setup ? Icons.cellphone-28 : Icons.plus-36; glyph-size: 30px;
+                    label: links.setup ? root.setup-action : root.tr3("Record a wake word", "הקלטת מילת הפעלה", "Записать слово пробуждения");
+                    fill: Theme.orange; ink: Theme.orange-ink; type-size: 28px;
+                    activated => { if links.setup { root.open-companion(); } else { root.record-wake-word(); } }
+                }
+                if links.usage: Rectangle {
+                    x: 0px; y: links.after-rows + (links.action ? 114px : 0px);
+                    width: parent.width; height: 158px; background: Theme.panel-alt; border-radius: Grid.tile-radius;
                     VerticalLayout {
-                        x: root.is-rtl ? (root.portrait ? 84px : 290px) : 42px; height: root.portrait ? (card.show-usage ? 220px : 178px) : parent.height;
-                        y: parent.height - self.height; width: parent.width - (root.portrait ? 126px : 332px);
-                        alignment: center; spacing: 7px;
+                        padding: 24px; spacing: 10px; alignment: center;
                         Text {
-                            text: card.kind == 0 && root.ui-lang == "en" ? "Wake words" : card.label;
-                            font-size: 45px; font-weight: 700; color: card.surface-ink;
-                            horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
+                            text: root.tr3("Estimated usage", "שימוש משוער", "Оценка расходов");
+                            font-size: 23px; font-weight: 600; color: Theme.idle-ink;
+                            horizontal-alignment: root.is-rtl ? right : left;
                         }
                         Text {
-                            text: card.kind == 0 ? (!root.voice-configured ? root.summaries[0]
-                                    : (root.wake-word-label == "No wake word" ? root.lbl-no-wake : root.wake-word-label)
-                                        + (root.wake-word-subtitle == "" ? "" : " · " + (root.wake-word-subtitle == "Tap to record" ? root.lbl-record : root.wake-word-subtitle)))
-                                : card.kind == 1 ? root.lbl-conv-sub : card.kind == 2 ? root.lbl-presence-sub
-                                : root.companion-pending-approval ? root.tr3("Approve pairing request", "אישור בקשת צימוד", "Подтвердите сопряжение")
-                                : root.companion-paired-count > 0
-                                    ? root.tr3(root.companion-paired-count == 1 ? "1 phone paired" : root.companion-paired-count + " phones paired",
-                                        "טלפונים מצומדים " + root.companion-paired-count, "Подключено телефонов " + root.companion-paired-count)
-                                    : root.lbl-pair-phone;
-                            color: card.surface-ink; font-size: 29px; font-weight: 500;
-                            horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
-                        }
-                        if card.show-usage: Text {
                             text: root.api-usage-summary; accessible-role: text; accessible-label: self.text;
-                            font-family: "DM Sans Tnum"; font-size: 21px; font-weight: 600;
-                            color: card.surface-ink; horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
+                            font-size: 30px; font-weight: 700; color: root.api-usage-over-budget ? Theme.danger : Theme.ink-white;
+                            horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
                         }
-                        if card.show-usage && root.api-usage-has-budget: Rectangle {
-                            height: 6px; border-radius: 3px; background: card.surface-ink.with-alpha(0.18);
+                        if root.api-usage-has-budget: Rectangle {
+                            height: 10px; background: Theme.rule-top; border-radius: 5px;
                             Rectangle {
                                 x: root.is-rtl ? parent.width - self.width : 0px;
                                 width: parent.width * clamp(root.api-usage-budget-progress, 0.0, 1.0);
-                                height: parent.height; border-radius: 3px;
+                                border-radius: 5px;
                                 background: root.api-usage-over-budget ? Theme.danger
-                                    : root.api-usage-budget-progress >= 0.8 ? Theme.warn : card.surface-ink;
+                                    : root.api-usage-budget-progress >= 0.8 ? Theme.warn : Theme.panel-accent;
                             }
                         }
                     }
-                    Icon {
-                        x: root.is-rtl ? 32px : parent.width - 64px; y: root.portrait ? parent.height - 105px : 33px;
-                        width: 32px; height: 32px; source: root.is-rtl ? Icons.chevron-left-40 : Icons.chevron-right-28;
-                        color: card.surface-ink;
-                    }
                 }
-                if links.show-camera: QuackBentoCard {
-                    y: parent.height - self.height; width: parent.width; height: links.camera-h;
-                    role: "raised"; radius: 20px; bordered: false; still: root.is-still;
-                    Icon {
-                        x: root.is-rtl ? parent.width - 79px : 37px; y: (parent.height - self.height) / 2;
-                        width: 42px; height: 42px; source: Icons.camera-44;
-                        color: Theme.is-night || Theme.palette == "alabaster" ? Theme.panel-accent : Theme.butter;
-                    }
-                    VerticalLayout {
-                        x: root.is-rtl ? 150px : 106px; width: parent.width - 256px; height: parent.height;
-                        alignment: center; spacing: 3px;
-                        camera-label := Text {
-                            text: root.tr3("Allow Camera", "הרשאת מצלמה", "Разрешить камеру");
-                            font-size: 31px; font-weight: 700; color: Theme.ink-white;
-                            horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
-                        }
-                        Text {
-                            text: root.camera-allow ? (root.camera-status != "" ? root.camera-status : root.tr3("Ready", "מוכנה", "Готова"))
-                                : root.tr3("Camera disabled", "מצלמה מושבתת", "Камера отключена");
-                            font-size: 21px; color: root.camera-allow ? Theme.panel-accent : Theme.idle-ink;
-                            horizontal-alignment: root.is-rtl ? right : left; overflow: elide;
-                        }
-                    }
-                    // Only the switch, never the status or label, changes camera permission.
-                    Rectangle {
-                        x: root.is-rtl ? 50px : parent.width - 118px; y: (parent.height - self.height) / 2;
-                        width: 68px; height: 56px; transform-scale: 1.45;
-                        accessible-role: checkbox; accessible-label: camera-label.text; accessible-checked: root.camera-allow;
-                        accessible-action-default => { root.camera-allow-changed(!root.camera-allow); }
-                        QuackToggleSwitch {
-                            x: 6px; y: 12px; checked: root.camera-allow; still: root.is-still;
-                            toggled(allow) => { root.camera-allow-changed(allow); }
-                        }
+                if links.camera: QuackSettingsRow {
+                    x: 0px; y: 2 * links.step; width: parent.width; height: links.step - 16px;
+                    rtl: root.is-rtl; still: root.is-still; interactive: false; show-chevron: false;
+                    glyph: Icons.camera-32; tint: Theme.ok; trailing: 122px;
+                    title: root.tr3("Allow Camera", "הרשאת מצלמה", "Разрешить камеру");
+                    detail: root.camera-allow && root.camera-status != "" ? root.camera-status
+                        : root.tr3("Camera access on this display", "גישה למצלמה בצג הזה", "Доступ к камере на этом экране");
+                    // Only the switch changes the permission.
+                    SettingsSwitch {
+                        x: root.is-rtl ? 28px : parent.width - self.width - 28px;
+                        label: parent.title; on: root.camera-allow; still: root.is-still;
+                        changed-value(allow) => { root.camera-allow-changed(allow); }
                     }
                 }
             }

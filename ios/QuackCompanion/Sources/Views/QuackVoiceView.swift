@@ -4,13 +4,13 @@
 import QuackKit
 import SwiftUI
 
-/// Native Quack iOS voice surface uniting the local MIT Rust `quack-mobile-ffi` harness,
-/// GPU `MeshGradient` living orb, iOS 26/27 `GlassEffectContainer` morphing chrome,
-/// Walkie-Talkie Hold-to-Talk gestures, interactive Undo/Timer cards, and 1-tap Live Vision.
+/// Talk keeps the display's waveform, phase and result hierarchy, with private
+/// captions, a typing field and hold-to-talk controls on the phone.
 struct QuackVoiceView: View {
     @Environment(\.quackPalette) private var palette
     @Environment(\.quackStill) private var isStill
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Bindable var voice: QuackVoiceController
     var showsDismissButton: Bool = true
@@ -22,8 +22,6 @@ struct QuackVoiceView: View {
 
     @State private var textPrompt = ""
     @State private var showAPIKeySheet = false
-    @State private var apiKeyDraft = ""
-    @State private var apiKeySaveError: String?
     @State private var pttHoldTask: Task<Void, Never>?
     @State private var pttDragOffset: CGSize = .zero
     @State private var pttGestureHandled = false
@@ -34,49 +32,52 @@ struct QuackVoiceView: View {
                 palette.screenBg.color
                     .ignoresSafeArea()
 
-                VStack(spacing: 16) {
-                    if voice.hasHomePeer || voice.isIPad {
-                        homeControls
-                    }
-
-                    if voice.isCameraStreaming {
-                        liveVisionStrip
-                            .transition(.scale(scale: 0.94).combined(with: .opacity))
-                    }
-
-                    Spacer(minLength: 8)
-
-                    orbStage
-
-                    captionStage
-
-                    if !voice.toolBadges.isEmpty {
-                        toolBadgesRow
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-
-                    if let error = voice.errorMessage {
-                        QuackInlineNotice(message: error, isError: true) {
-                            voice.stop()
+                VStack(spacing: 10) {
+                    GeometryReader { viewport in
+                        // With the keyboard open the mic turns into Send. Keep Interrupt
+                        // within reach even when captions and tool results need to scroll.
+                        let compact = viewport.size.height < 450
+                        VStack(spacing: 8) {
+                            ScrollView {
+                                VStack(spacing: compact ? 8 : 14) {
+                                    if voice.hasHomePeer || voice.isIPad {
+                                        homeControls
+                                    }
+                                    if voice.isCameraStreaming {
+                                        liveVisionStrip
+                                    }
+                                    Spacer(minLength: 4)
+                                    waveStage(compact: compact)
+                                    captionStage
+                                    if !voice.toolBadges.isEmpty {
+                                        toolBadgesRow
+                                    }
+                                    if !compact { actionRow }
+                                    Spacer(minLength: 4)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: compact ? nil : viewport.size.height)
+                            }
+                            .scrollBounceBehavior(.basedOnSize)
+                            .scrollDismissesKeyboard(.interactively)
+                            if compact { actionRow }
                         }
-                        .padding(.horizontal, 18)
                     }
-
-                    Spacer(minLength: 8)
-
-                    if voice.isHoldToTalkActive {
-                        pttHintStrip
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    if voice.hasAPIKey {
+                        bottomControls
                     }
-
-                    bottomControls
                 }
-                .padding(.top, 10)
-                .padding(.bottom, 16)
-                .animation(.snappy(duration: 0.28), value: voice.phase)
-                .animation(.snappy(duration: 0.28), value: voice.isCameraStreaming)
-                .animation(.snappy(duration: 0.22), value: voice.isHoldToTalkActive)
-                .animation(.snappy(duration: 0.25), value: voice.toolBadges.count)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
+                .animation(isStill || reduceMotion ? nil : .snappy(duration: 0.25), value: voice.phase)
+                .animation(isStill || reduceMotion ? nil : .snappy(duration: 0.25), value: voice.isCameraStreaming)
+            }
+            .navigationTitle("Talk")
+            .onDisappear {
+                pttHoldTask?.cancel()
+                pttHoldTask = nil
+                pttDragOffset = .zero
+                pttGestureHandled = false
+                if voice.isHoldToTalkActive { voice.cancelWalkieTalkie() }
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -84,7 +85,9 @@ struct QuackVoiceView: View {
                         showAPIKeySheet = true
                     } label: {
                         Image(systemName: voice.hasAPIKey ? "key.fill" : "key")
-                            .foregroundStyle(voice.hasAPIKey ? palette.idleInk.color : palette.butter.color)
+                            .foregroundStyle(voice.hasAPIKey ? palette.idleInk.color : palette.warmAccent.color)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Gemini API Key")
                 }
@@ -112,9 +115,7 @@ struct QuackVoiceView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .sheet(isPresented: $showAPIKeySheet) {
-            apiKeySheet
-                .environment(\.quackPalette, palette)
-                .environment(\.quackStill, isStill)
+            LocalGeminiKeySheet(voice: voice)
         }
     }
 
@@ -147,6 +148,8 @@ struct QuackVoiceView: View {
                             effectID: "sync",
                             namespace: topGlassNS
                         ))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Sync with home")
@@ -164,7 +167,7 @@ struct QuackVoiceView: View {
                                 .font(QuackFont.caption())
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(voice.isWallHubMode ? palette.butter.color : palette.idleInk.color)
+                        .foregroundStyle(voice.isWallHubMode ? palette.warmAccent.color : palette.idleInk.color)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
                         .modifier(QuackGlassPillModifier(
@@ -174,6 +177,8 @@ struct QuackVoiceView: View {
                             effectID: "wallhub",
                             namespace: topGlassNS
                         ))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -185,113 +190,101 @@ struct QuackVoiceView: View {
     // MARK: - Opt-In Live Camera Vision Strip
 
     private var liveVisionStrip: some View {
-        ZStack(alignment: .topTrailing) {
-            if voice.isDemoMode {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(palette.raisedBg.color)
-                    .overlay {
-                        VStack(spacing: 6) {
-                            Image(systemName: "camera.viewfinder")
-                                .font(.system(size: 28, weight: .medium))
-                                .foregroundStyle(palette.butter.color)
-                            Text("Live Vision · 1 fps → Gemini Live")
-                                .font(QuackFont.caption())
-                                .foregroundStyle(palette.idleInk.color)
-                        }
+        VStack(spacing: 10) {
+            ZStack(alignment: .bottomLeading) {
+                if voice.isDemoMode {
+                    palette.raisedBg.color.overlay {
+                        Image(systemName: "camera.viewfinder")
+                            .font(.system(size: 28, weight: .medium))
+                            .foregroundStyle(palette.warmAccent.color)
                     }
-            } else {
-                QuackCameraPreviewView(session: voice.visionCapture.session)
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-            }
-
-            HStack(spacing: 6) {
-                Label("Live Vision", systemImage: "eye.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.inkWhite.color)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(.ultraThinMaterial, in: Capsule())
-
-                Button {
-                    voice.stopCameraVision()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(palette.inkWhite.color)
-                        .frame(width: 26, height: 26)
-                        .background(.ultraThinMaterial, in: Circle())
+                } else {
+                    QuackCameraPreviewView(session: voice.visionCapture.session)
                 }
-                .accessibilityLabel("Close Live Vision")
+                LinearGradient(colors: [.clear, .black.opacity(0.85)], startPoint: .center, endPoint: .bottom)
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("Camera on", systemImage: "video.fill").font(QuackFont.headline())
+                    Text("Gemini Live · About 1 frame per second when the scene changes")
+                        .font(QuackFont.caption())
+                }
+                .foregroundStyle(.white)
+                .padding(12)
             }
-            .padding(10)
+            .frame(height: 144)
+            .clipShape(RoundedRectangle(cornerRadius: QuackTokens.Radii.plate, style: .continuous))
+            .privacySensitive()
+
+            QuackActionButton(title: "Stop sharing camera", tone: .panel, fullWidth: true) {
+                voice.stopCameraVision()
+            }
         }
-        .frame(height: 144)
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(palette.plateBorder.color, lineWidth: 1)
-        )
-        .padding(.horizontal, 20)
+        .frame(maxWidth: 520)
+        .padding(.horizontal, 18)
     }
 
-    // MARK: - GPU Living Orb Stage
+    // MARK: - Waveform and current action
 
-    private var orbStage: some View {
-        VStack(spacing: 12) {
-            Button {
-                handlePrimaryOrbTap()
-            } label: {
-                QuackLivingOrbView(
-                    phase: voice.phase,
-                    micLevel: voice.micLevel,
-                    outputLevel: voice.outputLevel,
-                    accentColor: orbGlowColor
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(orbAccessibilityLabel)
+    private var actionRow: some View {
+        primaryActions
+            .frame(maxWidth: 520)
+            .padding(.horizontal, 18)
+    }
 
+    private func waveStage(compact: Bool) -> some View {
+        VStack(spacing: 4) {
+            QuackTalkWaveform(phase: voice.phase, micLevel: voice.micLevel, outputLevel: voice.outputLevel)
+                .frame(height: compact ? 52 : 116)
+                .padding(.horizontal, 30)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if !voice.isHoldToTalkActive && voice.phase != .error { handlePrimaryTap() }
+                }
             Text(phaseHeadline)
                 .font(QuackFont.title())
                 .foregroundStyle(palette.inkWhite.color)
-                .contentTransition(.opacity)
-        }
-    }
-
-    private var orbGlowColor: Color {
-        switch voice.phase {
-        case .listening: palette.butter.color
-        case .thinking, .connecting: palette.sky.color
-        case .speaking: palette.limeCream.color
-        case .error: palette.orange.color
-        case .idle: palette.butter.color
+                .multilineTextAlignment(.center)
+                .accessibilityAddTraits(.isHeader)
         }
     }
 
     private var phaseHeadline: String {
         if voice.isHoldToTalkActive {
-            return "Release to send"
+            return pttDragOffset.width < -60 ? "Release to cancel" : "Release to send"
         }
-        switch voice.phase {
-        case .idle:
-            return voice.hasAPIKey ? "Tap to talk" : "Set Gemini API key"
-        case .connecting:
-            return "Connecting…"
-        case .listening:
-            return "Listening"
-        case .thinking:
-            return "Thinking"
-        case .speaking:
-            return "Speaking · Tap to interrupt"
-        case .error:
-            return "Try again"
-        }
+        if voice.phase == .idle && !voice.hasAPIKey { return "Set up Talk" }
+        return voice.phase.stageLabel
     }
 
-    private var orbAccessibilityLabel: String {
-        switch voice.phase {
-        case .speaking: "Interrupt Quack"
-        case .listening, .thinking, .connecting: "Stop voice session"
-        default: "Start talking to Quack"
+    @ViewBuilder
+    private var primaryActions: some View {
+        if voice.isHoldToTalkActive {
+            HStack(spacing: 10) {
+                QuackActionButton(title: "Cancel", systemImage: "arrow.left", tone: .panel, fullWidth: true) {
+                    pttGestureHandled = true
+                    voice.cancelWalkieTalkie()
+                }
+                QuackActionButton(title: "Lock mic", systemImage: "arrow.up", tone: .butter, fullWidth: true) {
+                    pttGestureHandled = true
+                    voice.lockWalkieTalkieToHandsFree()
+                }
+            }
+        } else if voice.phase == .error {
+            HStack(spacing: 10) {
+                QuackActionButton(title: "Dismiss", tone: .panel, fullWidth: true) {
+                    voice.dismissNotice()
+                }
+                QuackActionButton(title: voice.phase.actionLabel, tone: .butter, fullWidth: true) {
+                    handlePrimaryTap()
+                }
+            }
+        } else {
+            QuackActionButton(
+                title: voice.hasAPIKey ? voice.phase.actionLabel : "Add Gemini key on this device",
+                tone: voice.phase.isActive ? .panel : .butter,
+                fullWidth: true
+            ) {
+                handlePrimaryTap()
+            }
         }
     }
 
@@ -299,6 +292,21 @@ struct QuackVoiceView: View {
 
     private var captionStage: some View {
         VStack(spacing: 8) {
+            if let error = voice.errorMessage {
+                if voice.phase == .error {
+                    Text(error)
+                        .font(QuackFont.body())
+                        .foregroundStyle(palette.idleInk.color)
+                        .multilineTextAlignment(.center)
+                } else {
+                    QuackInlineNotice(message: error, isError: true) { voice.dismissNotice() }
+                }
+            } else if voice.phase == .idle && voice.inputCaption.isEmpty && voice.outputCaption.isEmpty {
+                Text(voice.hasAPIKey ? "Ask a question or type below." : "Talk uses Gemini Live. Your key stays in this device’s Keychain.")
+                    .font(QuackFont.body())
+                    .foregroundStyle(palette.idleInk.color)
+                    .multilineTextAlignment(.center)
+            }
             if !voice.inputCaption.isEmpty {
                 Text(voice.inputCaption)
                     .font(QuackFont.body())
@@ -315,137 +323,107 @@ struct QuackVoiceView: View {
             }
         }
         .padding(.horizontal, 24)
-        .frame(minHeight: 62)
+        .frame(minHeight: 42)
+        .privacySensitive()
     }
 
     private var toolBadgesRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(voice.toolBadges) { badge in
-                    HStack(spacing: 7) {
-                        if !badge.isCompleted {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else {
-                            Image(systemName: badge.isUndone
-                                ? "arrow.uturn.backward.circle.fill"
-                                : (badge.succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill"))
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(badge.isUndone
-                                    ? palette.idleInk.color
-                                    : (badge.succeeded ? palette.limeCream.color : palette.orange.color))
-                        }
-
-                        Text(badge.displayLabel)
-                            .font(QuackFont.caption())
-                            .foregroundStyle(badge.isUndone ? palette.idleInk.color : palette.inkWhite.color)
-                            .strikethrough(badge.isUndone)
-
-                        if let endDate = badge.timerEndDate, !badge.isUndone, endDate > Date() {
-                            Text(timerInterval: Date()...endDate, countsDown: true)
-                                .font(QuackFont.caption().monospacedDigit())
-                                .foregroundStyle(palette.butter.color)
-                                .contentTransition(.numericText(countsDown: true))
-                        }
-
-                        if badge.isCompleted && badge.succeeded && !badge.isUndone, badge.undoPrompt != nil {
-                            Button {
-                                Task { await voice.undoToolBadge(badge) }
-                            } label: {
-                                Text(badge.timerEndDate != nil ? "Cancel" : "Undo")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.butter.color)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(palette.butter.color.opacity(0.16), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(palette.raisedBg.color, in: Capsule())
-                    .overlay(Capsule().strokeBorder(palette.plateBorder.color, lineWidth: 1))
-                }
-            }
-            .padding(.horizontal, 18)
+        let now = Date()
+        // The system animates the countdown. Refresh the buttons only at expiry.
+        let deadlines = voice.toolBadges.compactMap(\.timerEndDate).filter { $0 > now }.sorted()
+        return TimelineView(.explicit([now] + deadlines)) { context in
+            toolBadges(at: context.date)
         }
     }
 
-    private var pttHintStrip: some View {
-        let locking = pttDragOffset.height < -44
-        let canceling = pttDragOffset.width < -60
-        return HStack(spacing: 12) {
-            Label(locking ? "Locked!" : "Slide up to lock", systemImage: locking ? "lock.fill" : "arrow.up")
-                .foregroundStyle(locking ? palette.limeCream.color : palette.idleInk.color)
-            Text("·")
-                .foregroundStyle(palette.plateBorder.color)
-            Label(canceling ? "Release to cancel" : "Slide left to cancel", systemImage: "arrow.left")
-                .foregroundStyle(canceling ? palette.orange.color : palette.idleInk.color)
+    private func toolBadges(at now: Date) -> some View {
+        VStack(spacing: 8) {
+            ForEach(voice.toolBadges) { badge in
+                QuackBentoCard(role: .panel, padding: 12) {
+                    HStack(spacing: 10) {
+                        if !badge.isCompleted {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: badge.isUndone ? "arrow.uturn.backward.circle.fill"
+                                  : badge.succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                .foregroundStyle(badge.isUndone ? palette.idleInk.color
+                                    : badge.succeeded ? QuackTokens.Semantic.ok.color : palette.speechAccent.color)
+                                .accessibilityLabel(badge.isUndone ? "Undone" : badge.succeeded ? "Complete" : "Failed")
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(badge.displayLabel)
+                                .font(QuackFont.body())
+                                .foregroundStyle(badge.isUndone ? palette.idleInk.color : palette.inkWhite.color)
+                                .strikethrough(badge.isUndone)
+                            if let end = badge.timerEndDate, !badge.isUndone, end > now {
+                                Text(timerInterval: now...end, countsDown: true)
+                                    .font(QuackFont.caption().monospacedDigit())
+                                    .foregroundStyle(palette.warmAccent.color)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if badge.canRequestUndo(in: voice.toolBadges, at: now) {
+                            QuackActionButton(
+                                title: badge.timerEndDate == nil ? "Undo" : "Cancel", tone: .panel, compact: true
+                            ) {
+                                Task { await voice.undoToolBadge(badge) }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        .font(QuackFont.caption())
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .background(palette.raisedBg.color, in: Capsule())
+        .frame(maxWidth: 520)
+        .padding(.horizontal, 18)
+        .privacySensitive()
     }
 
     // MARK: - Bottom Liquid Glass Composer, Live Vision & Hold-to-Talk Bar
 
     private var bottomControls: some View {
-        VStack(spacing: 10) {
-            if !voice.hasAPIKey {
+        QuackGlassCluster(spacing: 10) {
+            HStack(spacing: 10) {
                 Button {
-                    showAPIKeySheet = true
+                    Task { await voice.toggleCameraVision() }
                 } label: {
-                    Label("Add Gemini API Key (Keychain)", systemImage: "key.fill")
-                        .font(QuackFont.headline())
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
+                    Image(systemName: voice.isCameraStreaming ? "video.fill" : "camera.viewfinder")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(voice.isCameraStreaming ? palette.warmAccent.color : palette.inkWhite.color)
+                        .frame(width: 44, height: 44)
+                        .modifier(QuackGlassPillModifier(
+                            tint: voice.isCameraStreaming ? palette.butter.color.opacity(0.24) : nil,
+                            fallbackBg: palette.raisedBg.color,
+                            border: palette.plateBorder.color,
+                            effectID: "camera",
+                            namespace: bottomGlassNS
+                        ))
+                        .contentShape(Rectangle())
                 }
-                .modifier(QuackProminentButtonModifier(accent: palette.butter.color, ink: palette.butterInk.color))
-                .padding(.horizontal, 18)
-            } else {
-                QuackGlassCluster(spacing: 10) {
-                    HStack(spacing: 10) {
-                        Button {
-                            Task { await voice.toggleCameraVision() }
-                        } label: {
-                            Image(systemName: voice.isCameraStreaming ? "video.fill" : "camera.viewfinder")
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(voice.isCameraStreaming ? palette.butter.color : palette.inkWhite.color)
-                                .frame(width: 44, height: 44)
-                                .modifier(QuackGlassPillModifier(
-                                    tint: voice.isCameraStreaming ? palette.butter.color.opacity(0.24) : nil,
-                                    fallbackBg: palette.raisedBg.color,
-                                    border: palette.plateBorder.color,
-                                    effectID: "camera",
-                                    namespace: bottomGlassNS
-                                ))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(voice.isCameraStreaming ? "Stop Live Vision" : "Start Live Vision")
+                .buttonStyle(.plain)
+                .accessibilityLabel(voice.isCameraStreaming ? "Stop Live Vision" : "Start Live Vision")
 
-                        TextField("Ask Quack…", text: $textPrompt)
-                            .font(QuackFont.body())
-                            .foregroundStyle(palette.inkWhite.color)
-                            .submitLabel(.send)
-                            .onSubmit { submitTextPrompt() }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
-                            .modifier(QuackGlassPillModifier(
-                                tint: nil,
-                                fallbackBg: palette.raisedBg.color,
-                                border: palette.plateBorder.color,
-                                effectID: "prompt",
-                                namespace: bottomGlassNS
-                            ))
+                TextField("Ask Quack…", text: $textPrompt)
+                    .font(QuackFont.body())
+                    .foregroundStyle(palette.inkWhite.color)
+                    .submitLabel(.send)
+                    .onSubmit { submitTextPrompt() }
+                    .accessibilityLabel("Ask Quack")
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    .modifier(QuackGlassPillModifier(
+                        tint: nil,
+                        fallbackBg: palette.raisedBg.color,
+                        border: palette.plateBorder.color,
+                        effectID: "prompt",
+                        namespace: bottomGlassNS
+                    ))
 
-                        primaryMicOrActionButton
-                    }
-                }
-                .padding(.horizontal, 18)
+                primaryMicOrActionButton
             }
         }
+        .frame(maxWidth: 640)
+        .padding(.horizontal, 18)
     }
 
     private var primaryMicOrActionButton: some View {
@@ -471,7 +449,14 @@ struct QuackVoiceView: View {
                     }
             )
             .accessibilityAddTraits(.isButton)
-            .accessibilityLabel(hasText ? "Send" : (voice.phase.isActive ? "Stop" : "Tap or hold to talk"))
+            .accessibilityIdentifier("talk.primaryAction")
+            .accessibilityLabel(hasText ? "Send" : (voice.phase.isActive ? "Stop voice session" : "Hold to talk"))
+            .accessibilityHint(hasText || voice.phase.isActive ? "" : "Slide left to cancel or up to lock the microphone.")
+            .accessibilityAction {
+                if hasText { submitTextPrompt() }
+                else if voice.phase.isActive { voice.stop() }
+                else { handlePrimaryTap() }
+            }
     }
 
     private func handleMicDragChanged(_ value: DragGesture.Value, hasText: Bool) {
@@ -531,65 +516,9 @@ struct QuackVoiceView: View {
         return voice.phase.isActive ? "stop.fill" : "mic.fill"
     }
 
-    // MARK: - Keychain API Key Sheet
-
-    private var apiKeySheet: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    SecureField("Gemini API key", text: $apiKeyDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } header: {
-                    Text("Direct Gemini Live API")
-                } footer: {
-                    Text("Stored only in iOS Keychain on this device. Connects directly from your iPhone to Google's Gemini Live API using the local Rust Quack harness.")
-                }
-
-                if let apiKeySaveError {
-                    Section {
-                        Text(apiKeySaveError)
-                            .foregroundStyle(.red)
-                    }
-                }
-
-                if voice.hasAPIKey && !voice.isDemoMode {
-                    Section {
-                        Button(role: .destructive) {
-                            voice.clearGeminiAPIKey()
-                            apiKeyDraft = ""
-                            showAPIKeySheet = false
-                        } label: {
-                            Label("Remove Saved Key", systemImage: "trash")
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Gemini API Key")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { showAPIKeySheet = false }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        do {
-                            try voice.saveGeminiAPIKey(apiKeyDraft)
-                            apiKeySaveError = nil
-                            showAPIKeySheet = false
-                        } catch {
-                            apiKeySaveError = error.localizedDescription
-                        }
-                    }
-                    .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }
-    }
-
     // MARK: - Helpers
 
-    private func handlePrimaryOrbTap() {
+    private func handlePrimaryTap() {
         if !voice.hasAPIKey {
             showAPIKeySheet = true
             return
@@ -670,23 +599,6 @@ private struct QuackGlassIDModifier: ViewModifier {
             content.glassEffectID(id, in: namespace)
         } else {
             content
-        }
-    }
-}
-
-private struct QuackProminentButtonModifier: ViewModifier {
-    let accent: Color
-    let ink: Color
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-                .buttonStyle(.glassProminent)
-                .tint(accent)
-        } else {
-            content
-                .foregroundStyle(ink)
-                .background(accent, in: Capsule())
         }
     }
 }

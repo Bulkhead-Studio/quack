@@ -86,6 +86,11 @@ public enum DemoFlockData {
         )
     ]
 
+    public static let calendars = [
+        CalendarSourceInfo(id: "cal-family", title: "Family", sourceTitle: "iCloud", isBirthdays: false),
+        CalendarSourceInfo(id: "cal-birthdays", title: "Birthdays", sourceTitle: "Other", isBirthdays: true)
+    ]
+
     public static let savedUnits: [SavedUnit] = [
         SavedUnit(
             id: kitchenUnitId,
@@ -110,7 +115,7 @@ public enum DemoFlockData {
             lastConnectedAt: Date(),
             homeGroup: .myHome,
             calendarSyncEnabled: true,
-            syncedCalendarIds: ["cal-family", "cal-birthdays"],
+            syncedCalendarIds: calendars.map(\.id),
             lastKnownVersion: "0.3.2",
             lastKnownPalette: .citrus
         ),
@@ -554,6 +559,10 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
             if case .int(let v) = args["volume"] { state.settings.settings.volume = v; state.device.volume = v }
             if case .bool(let v) = args["muted"] { state.settings.settings.muted = v; state.device.muted = v }
             if case .bool(let v) = args["screensaver_enabled"] { state.settings.settings.screensaverEnabled = v; state.screensaver.enabled = v }
+            if case .string(let v) = args["screensaver_album_mix"] {
+                state.settings.settings.screensaverAlbumMix = v
+                state.screensaver.albumMix = v
+            }
             if case .string(let v) = args["screensaver_style"] { state.settings.settings.screensaverStyle = v; state.screensaver.style = v }
             if case .int(let v) = args["screensaver_slide_seconds"] { state.settings.settings.screensaverSlideSeconds = v; state.screensaver.slideSeconds = v }
             if case .int(let v) = args["screensaver_idle_seconds"] { state.settings.settings.screensaverIdleSeconds = v; state.screensaver.idleSeconds = v }

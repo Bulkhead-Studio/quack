@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Guy Dahan -->
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 100 100">
+<ellipse cx="50" cy="50" rx="34" ry="35" fill="#e9a957"/>
+<path d="M29 20Q2 21 7 57Q17 78 32 32ZM71 20Q98 21 93 57Q83 78 68 32Z" fill="#944829"/>
+<ellipse cx="50" cy="67" rx="21" ry="17" fill="#fff0ce"/>
+<ellipse cx="50" cy="59" rx="10" ry="7" fill="#2d2924"/>
+<ellipse cx="50" cy="76" rx="7" ry="9" fill="#e58176"/>
+<ellipse cx="36" cy="43" rx="4.5" ry="5.5" fill="#2d2924"/>
+<ellipse cx="37" cy="41" rx="1.5" ry="1.5" fill="#fff"/>
+<ellipse cx="64" cy="43" rx="4.5" ry="5.5" fill="#2d2924"/>
+<ellipse cx="65" cy="41" rx="1.5" ry="1.5" fill="#fff"/>
+</svg>

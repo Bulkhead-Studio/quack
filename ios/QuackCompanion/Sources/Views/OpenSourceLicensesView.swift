@@ -31,33 +31,20 @@ struct OpenSourceLicensesView: View {
         List {
             Section {
                 ForEach(OpenSourceAttributionCatalog.items) { item in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(alignment: .firstTextBaseline) {
+                    NavigationLink {
+                        AttributionReader(item: item)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(item.name)
-                                .font(QuackFont.headline())
+                                .font(QuackFont.body())
                                 .foregroundStyle(palette.inkWhite.color)
-                            Spacer(minLength: 8)
                             Text(item.license)
                                 .font(QuackFont.caption())
-                                .foregroundStyle(palette.butter.color)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(palette.raisedBg.color, in: Capsule())
+                                .foregroundStyle(palette.idleInk.color)
                         }
-                        Text(item.authors)
-                            .font(QuackFont.caption())
-                            .foregroundStyle(palette.idleInk.color)
-                        Text(item.role)
-                            .font(QuackFont.caption())
-                            .foregroundStyle(palette.inkWhite.color.opacity(0.85))
-                        if let url = URL(string: item.url) {
-                            Link(item.url, destination: url)
-                                .font(QuackFont.caption())
-                                .foregroundStyle(palette.sky.color)
-                        }
+                        .padding(.vertical, 6)
                     }
-                    .padding(.vertical, 4)
-                    .listRowBackground(palette.raisedBg.color.opacity(0.65))
+                    .listRowBackground(palette.panel.color)
                 }
             } header: {
                 Text("Open Source Acknowledgements")
@@ -66,8 +53,54 @@ struct OpenSourceLicensesView: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .quackReadingColumn()
         .background(palette.screenBg.color.ignoresSafeArea())
         .navigationTitle("Open Source")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct AttributionReader: View {
+    @Environment(\.quackPalette) private var palette
+    let item: OpenSourceAttributionItem
+
+    private var documents: [String] {
+        switch item.id {
+        case "quack-ios-core": ["LICENSE-MIT"]
+        case "fonts": ["DM-Sans-LICENSE.txt", "Heebo-LICENSE.txt"]
+        default: []
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(item.name).font(QuackFont.title())
+                Text(item.authors).foregroundStyle(palette.idleInk.color)
+                Text(item.role)
+                Text(item.license).font(QuackFont.headline())
+                ForEach(documents, id: \.self) { name in
+                    if let file = Bundle.main.url(forResource: name, withExtension: nil),
+                       let notice = try? String(contentsOf: file, encoding: .utf8) {
+                        Divider()
+                        Text(verbatim: notice)
+                            .font(QuackFont.body())
+                            .lineSpacing(4)
+                    }
+                }
+                if let url = URL(string: item.url) {
+                    Link(destination: url) {
+                        Label("Project website", systemImage: "arrow.up.right.square")
+                            .frame(minHeight: 44)
+                    }
+                }
+            }
+            .textSelection(.enabled)
+            .frame(maxWidth: 600, alignment: .leading)
+            .padding(20)
+        }
+        .background(palette.screenBg.color.ignoresSafeArea())
+        .navigationTitle("Acknowledgments")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

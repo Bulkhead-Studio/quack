@@ -13,7 +13,8 @@ CLIMATE = "climate.hall_thermostat"
 FAN = "fan.bedroom_ceiling"
 LIGHT = "light.kitchen_island"
 COVER = "cover.living_blinds"
-KELVIN_PRESETS = (2200, 2700, 3200, 4000, 5500)
+KELVIN_PRESETS = (2200, 3025, 3850, 4675, 5500)
+RGB_BUTTONS = ("Amber", "Coral", "Pink", "Purple", "Blue", "Green")
 RGB_PRESETS = (
     [255, 180, 80],
     [255, 112, 92],
@@ -77,18 +78,15 @@ class TouchJourney:
         self.trace.append({"orientation": orientation})
 
     def open_sheet(self, room, name, entity):
-        elements = self.elements()
-        if not any(e.get("role") == "Button" and e.get("label") == room for e in elements):
-            if any(e.get("role") == "Button" and e.get("label") == "Rooms" for e in elements):
-                self.tap("Rooms", label="Rooms", role="Button")
-        # Selecting the header's copy of the room name would collapse the room rail.
-        self.tap(room, label=room, role="Button")
+        if self.call("qa.snapshot").get("home_room") != room:
+            self.tap("Rooms", label="Rooms", role="Button")
+            self.tap(room, label=room, role="Button")
         self.wait(home_room=room)
         self.tap(f"{name} tile body", label=name, role="Button", offset=(0.75, 0.55))
         self.wait(home_sheet_open=True, home_sheet_entity_id=entity)
 
     def close_sheet(self):
-        self.tap("control sheet close", element_id="MintDeviceSheet::close-touch")
+        self.tap("control sheet close", label="Close", role="Button")
         self.wait(page="home-app", home_sheet_open=False)
 
     def entities(self):
@@ -101,38 +99,25 @@ class TouchJourney:
             for e in self.elements()
         )
 
-    def has_label_ci(self, label):
-        want = label.lower()
-        return any(e.get("label", "").lower() == want for e in self.elements())
-
-    def elements_by_id(self, element_id):
-        return sorted(
-            (e for e in self.elements() if e.get("id") == element_id),
-            key=lambda e: (e["bounds"][0], e["bounds"][1]),
+    def selected(self, label):
+        return any(
+            e.get("role") == "Button" and e.get("label", "").casefold() == label.casefold()
+            and e.get("checked") is True for e in self.elements()
         )
+
+    def button_row(self, labels):
+        buttons = sorted(
+            (e for e in self.elements() if e.get("role") == "Button" and e.get("label") in labels),
+            key=lambda e: e["bounds"][0],
+        )
+        observed = tuple(e["label"] for e in buttons)
+        require(observed == tuple(labels), f"expected controls {labels}, found {observed}")
+        return buttons
 
     def tap_element(self, name, element, *, hold_ms=None):
         x, y, width, height = element["bounds"]
         point = (round(x + width * 0.5), round(y + height * 0.5))
         self.tap(name, point=point, hold_ms=hold_ms)
-
-    def tap_sheet_pill(self, name, label):
-        elements = self.elements()
-        want = label.lower()
-        pills = [
-            e for e in elements
-            if e.get("id") == "MintSheetPill::touch" and e.get("type") == "TouchArea"
-        ]
-        matching_texts = [e for e in elements if e.get("label", "").lower() == want]
-        for pill in pills:
-            px, py, pw, ph = pill["bounds"]
-            if any(
-                px <= t["center"][0] <= px + pw and py <= t["center"][1] <= py + ph
-                for t in matching_texts
-            ):
-                self.tap_element(name, pill)
-                return
-        require(False, f"missing sheet pill {name!r} ({label!r})")
 
     def poll_entity(self, entity, predicate, detail, *, timeout_s=2.0):
         deadline = time.monotonic() + timeout_s
@@ -248,11 +233,15 @@ def home_control_sequence(journey, seed, negative_control=False):
             journey.open_sheet("Bedroom", "Bedroom Ceiling Fan", FAN)
             journey.change_and_verify(
                 FAN, "percentage", fan_target,
-                lambda: journey.tap(f"fan speed {percentage}", label=percentage),
+                lambda: journey.tap(f"fan speed {percentage}", label=percentage, role="Button"),
                 percentage, element_id="MintDeviceSheet::status-txt",
             )
+            require(journey.selected(percentage), "fan speed selection not indicated")
             pre_preset = journey.entities()
-            journey.tap_sheet_pill(f"fan preset {preset_target}", preset_target)
+            preset = next((e for e in journey.elements() if e.get("role") == "Button"
+                           and e.get("label", "").casefold() == preset_target), None)
+            require(preset is not None, f"missing preset {preset_target}")
+            journey.tap_element(f"fan preset {preset_target}", preset)
             observed_fan = journey.poll_entity(
                 FAN,
                 lambda e: e["attributes"].get("preset_mode") == preset_target,
@@ -266,7 +255,7 @@ def home_control_sequence(journey, seed, negative_control=False):
                 "observed": observed_fan["attributes"].get("preset_mode"),
             })
             journey.assert_neighbors_unchanged(pre_preset, FAN)
-            require(journey.has_label_ci(preset_target), f"fan sheet did not show preset {preset_target!r}")
+            require(journey.selected(preset_target), f"fan sheet did not show preset {preset_target!r}")
             journey.capture(f"feature-{seed}-fan", annotate=True, expected_size=size)
             journey.close_sheet()
             journey.open_sheet("Bedroom", "Bedroom Ceiling Fan", FAN)
@@ -274,7 +263,7 @@ def home_control_sequence(journey, seed, negative_control=False):
             reopened_fan = journey.call("home.get", entity_id=FAN)["entity"]
             require(
                 reopened_fan["attributes"].get("preset_mode") == preset_target
-                and journey.has_label_ci(preset_target),
+                and journey.selected(preset_target),
                 f"fan preset {preset_target!r} lost on reopen: {reopened_fan}",
             )
         journey.close_sheet()
@@ -297,8 +286,8 @@ def home_light_and_cover_sequence(journey, seed):
     order = ["light", "cover"]
     rng.shuffle(order)
     starting_portrait = rng.choice((False, True))
-    kelvin_choices = [(idx, k) for idx, k in enumerate(KELVIN_PRESETS) if k != 3200]
-    kelvin_idx, kelvin_target = rng.choice(kelvin_choices)
+    kelvin_idx = rng.randrange(len(KELVIN_PRESETS))
+    kelvin_target = KELVIN_PRESETS[kelvin_idx]
     rgb_idx = rng.randrange(len(RGB_PRESETS))
     rgb_target = RGB_PRESETS[rgb_idx]
 
@@ -331,14 +320,11 @@ def home_light_and_cover_sequence(journey, seed):
         if feature == "light":
             journey.open_sheet("Kitchen", "Kitchen Island", LIGHT)
             elements = journey.elements()
-            require(any(e.get("id") == "MintDeviceSheet::light-pwr" for e in elements),
-                    "light sheet missing MintDeviceSheet::light-pwr")
-            require(any(e.get("id") == "MintDeviceSheet::light-slider" for e in elements),
-                    "light sheet missing MintDeviceSheet::light-slider")
-
-            k_touches = journey.elements_by_id("MintDeviceSheet::k-touch")
-            require(len(k_touches) == len(KELVIN_PRESETS),
-                    f"expected {len(KELVIN_PRESETS)} Kelvin swatches, found {len(k_touches)}")
+            require(any(e.get("role") == "Button" and e.get("label") == "Turn off" for e in elements),
+                    "light sheet missing the power button")
+            require(any(e.get("role") == "Slider" and e.get("label") == "Brightness" for e in elements),
+                    "light sheet missing the brightness slider")
+            k_touches = journey.button_row(tuple(f"{k} K" for k in KELVIN_PRESETS))
             pre_k = journey.entities()
             journey.tap_element(f"light warmth {kelvin_target}K", k_touches[kelvin_idx])
             obs_k = journey.poll_entity(
@@ -354,9 +340,8 @@ def home_light_and_cover_sequence(journey, seed):
             })
             journey.assert_neighbors_unchanged(pre_k, LIGHT)
 
-            rgb_touches = journey.elements_by_id("MintDeviceSheet::rgb-touch")
-            require(len(rgb_touches) == len(RGB_PRESETS),
-                    f"expected {len(RGB_PRESETS)} RGB swatches, found {len(rgb_touches)}")
+            require(journey.selected(f"{kelvin_target} K"), "light warmth selection not indicated")
+            rgb_touches = journey.button_row(RGB_BUTTONS)
             pre_rgb = journey.entities()
             journey.tap_element(f"light color {rgb_target}", rgb_touches[rgb_idx])
             obs_rgb = journey.poll_entity(
@@ -371,18 +356,22 @@ def home_light_and_cover_sequence(journey, seed):
                 "observed": obs_rgb["attributes"].get("rgb_color"),
             })
             journey.assert_neighbors_unchanged(pre_rgb, LIGHT)
+            require(journey.selected(RGB_BUTTONS[rgb_idx]) and not journey.selected(f"{kelvin_target} K"),
+                    "light color selection did not replace the warmth selection")
 
             journey.capture(f"feature-{seed}-light", annotate=True, expected_size=size)
             journey.close_sheet()
             journey.open_sheet("Kitchen", "Kitchen Island", LIGHT)
             reopened_light = journey.call("home.get", entity_id=LIGHT)["entity"]
+            require(journey.selected(RGB_BUTTONS[rgb_idx]) and not journey.selected(f"{kelvin_target} K"),
+                    "light color selection lost on reopen")
             require(
                 reopened_light["attributes"].get("color_temp_kelvin") == kelvin_target
                 and reopened_light["attributes"].get("rgb_color") == rgb_target,
                 f"light swatches lost on reopen: {reopened_light}",
             )
             journey.close_sheet()
-            for restore_fields in ({"color_temp_kelvin": 3200}, {"rgb_color": [255, 214, 170]}):
+            for restore_fields in ({"rgb_color": [255, 214, 170]}, {"color_temp_kelvin": 3200}):
                 status = journey.call("home.set", entity_id=LIGHT, action="on", **restore_fields)["status"]
                 require(status == "applied", f"failed to restore {LIGHT}: {status}")
         else:
@@ -390,19 +379,17 @@ def home_light_and_cover_sequence(journey, seed):
             # (safety boundary) and controlled via TouchUi. Verify all transitions through the
             # real touch sheet UI and neighbor immutability via home.list.
             journey.open_sheet("Living Room", "Window Blinds", COVER)
-            cov_touches = journey.elements_by_id("MintDeviceSheet::cov-touch")
-            require(len(cov_touches) == 3,
-                    f"expected 3 Cover Open/Stop/Close buttons, found {len(cov_touches)}")
+            cov_touches = journey.button_row(("Open", "Stop", "Close Window Blinds"))
 
             def wait_cover_status(expected_pct, expected_word):
                 deadline = time.monotonic() + 2.0
                 while not (
-                    journey.visible_value(expected_pct, min_height=50)
+                    journey.visible_value(expected_pct, "MintDeviceSheet::status-txt", min_height=50)
                     and journey.visible_value(expected_word)
                 ) and time.monotonic() < deadline:
                     time.sleep(0.10)
                 require(
-                    journey.visible_value(expected_pct, min_height=50)
+                    journey.visible_value(expected_pct, "MintDeviceSheet::status-txt", min_height=50)
                     and journey.visible_value(expected_word),
                     f"cover sheet did not show {expected_pct!r} / {expected_word!r}",
                 )
@@ -410,25 +397,27 @@ def home_light_and_cover_sequence(journey, seed):
             pre_close = journey.entities()
             journey.tap_element("cover Close", cov_touches[2])
             wait_cover_status("0%", "Closed")
+            require(journey.selected("Close Window Blinds"), "closed position not indicated")
             journey.trace.append({"entity": COVER, "action": "close", "visible": "0%"})
             journey.assert_neighbors_unchanged(pre_close, COVER)
 
             pre_open = journey.entities()
             journey.tap_element("cover Open", cov_touches[0])
-            wait_cover_status("100%", "Fully Open")
+            wait_cover_status("100%", "Fully open")
+            require(journey.selected("Open"), "fully open position not indicated")
             journey.trace.append({"entity": COVER, "action": "open", "visible": "100%"})
             journey.assert_neighbors_unchanged(pre_open, COVER)
 
             pre_stop = journey.entities()
             journey.tap_element("cover Stop", cov_touches[1])
-            wait_cover_status("100%", "Fully Open")
+            wait_cover_status("100%", "Fully open")
             journey.trace.append({"entity": COVER, "action": "stop", "visible": "100%"})
             journey.assert_neighbors_unchanged(pre_stop, COVER)
 
             journey.capture(f"feature-{seed}-cover", annotate=True, expected_size=size)
             journey.close_sheet()
             journey.open_sheet("Living Room", "Window Blinds", COVER)
-            wait_cover_status("100%", "Fully Open")
+            wait_cover_status("100%", "Fully open")
             journey.close_sheet()
 
     observed = journey.entities()
@@ -440,13 +429,17 @@ def home_light_and_cover_sequence(journey, seed):
 
 
 def timer_cancel_target(elements):
-    rows = [el["bounds"] for el in elements if el.get("type") == "TimerLine"]
-    return next((
-        el for el in elements
-        if el.get("id") == "GlyphButton::touch" and el.get("type") == "TouchArea"
-        and any(x <= el["center"][0] <= x + w and y <= el["center"][1] <= y + h
-                for x, y, w, h in rows)
-    ), None)
+    for row in elements:
+        if row.get("type") != "TimerLine":
+            continue
+        x, y, width, height = row["bounds"]
+        for button in elements:
+            if button.get("role") != "Button" or button.get("label") != f"Cancel · {row.get('label')}":
+                continue
+            cx, cy = button["center"]
+            if x <= cx <= x + width and y <= cy <= y + height:
+                return button
+    return None
 
 
 def portrait_timer_sequence(journey):
@@ -478,6 +471,7 @@ def portrait_timer_sequence(journey):
         journey.wait(timer_count=1)
         restored_cancel = timer_cancel_target(journey.elements())
         require(restored_cancel is not None, "restored timer has no visible Cancel touch target")
+        journey.capture("feature-timer-portrait-restored", annotate=False, expected_size=(800, 1280))
         journey.tap("recancel restored timer in portrait", point=restored_cancel["center"])
         journey.wait(timer_count=0)
         journey.open_page("clock", "home")

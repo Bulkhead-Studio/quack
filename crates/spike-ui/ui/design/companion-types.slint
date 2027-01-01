@@ -5,9 +5,10 @@
 // Shared data row structs, localized copy table (`Words`), and standalone helper components
 // used by `companion.slint` (`CompanionWindow`).
 
-import { Theme } from "tokens.slint";
+import { Grid, Theme } from "tokens.slint";
 import { Icons } from "icons.slint";
-import { Icon, PillButton, Feedback } from "components.slint";
+import { Icon, Feedback } from "components.slint";
+import { ShellKey } from "quack-components.slint";
 
 // One tile of the control center: `key` picks its icon ("wifi", "bluetooth", "airplay", "mic",
 // "night", "ha"); the words come from the body (crates/quack/src/ui/control.rs).
@@ -173,48 +174,41 @@ export component HaCheck inherits Rectangle {
     in property <string> repair-label;
     in property <bool> enabled: true;
     callback repair();
-    height: max(76px, label.preferred-height + detail.preferred-height + 32px);
-    border-radius: 16px;
-    background: Theme.surface;
+    in property <bool> rtl;
+    private property <color> tint: root.check.level == 0 ? Theme.ok
+        : root.check.level == 1 ? Theme.warn : root.check.level == 2 ? Theme.danger : Theme.idle-ink;
+    private property <length> trailing: root.check.repair ? 208px : 24px;
+    height: max(132px, label.preferred-height + detail.preferred-height + 48px);
+    border-radius: Grid.card-radius;
+    background: Theme.panel-alt;
     Rectangle {
-        x: 24px;
-        y: 24px;
-        width: 16px;
-        height: 16px;
-        border-radius: 8px;
-        background: root.check.level == 0 ? Theme.ok : root.check.level == 1 ? Theme.warn
-            : root.check.level == 2 ? Theme.danger : transparent;
-        border-width: root.check.level >= 3 ? 2px : 0px;
-        border-color: Theme.text-3;
-    }
-    label := Text {
-        x: 60px;
-        y: 12px;
-        width: parent.width - self.x - (root.check.repair ? 176px : 24px);
-        text: root.check.label;
-        font-size: 24px;
-        color: root.check.level >= 3 ? Theme.text-2 : Theme.text;
-        wrap: word-wrap;
-    }
-    detail := Text {
-        x: 60px;
-        y: 12px + label.preferred-height + 4px;
-        width: label.width;
-        text: root.check.detail;
-        font-size: 20px;
-        color: Theme.text-3;
-        wrap: word-wrap;
-    }
-    if root.check.repair: PillButton {
-        x: parent.width - 12px - self.width;
-        y: (parent.height - self.height) / 2;
-        width: 152px;
-        label: root.repair-label;
-        clicked => {
-            if root.enabled {
-                root.repair();
-            }
+        x: root.rtl ? parent.width - 88px : 22px; width: 66px; height: 66px;
+        background: Theme.raised-bg; border-radius: Grid.control-radius;
+        Icon {
+            width: 36px; height: 36px;
+            source: root.check.level == 0 ? Icons.check-44
+                : root.check.level >= 3 ? Icons.information-28 : Icons.alert-circle-64;
+            color: root.tint;
         }
+    }
+    VerticalLayout {
+        x: root.rtl ? root.trailing : 110px; width: parent.width - 110px - root.trailing;
+        alignment: center; height: parent.height; spacing: 5px;
+        label := Text {
+            text: root.check.label; font-size: 29px; font-weight: 700;
+            color: Theme.ink-white; wrap: word-wrap; horizontal-alignment: root.rtl ? right : left;
+        }
+        detail := Text {
+            text: root.check.detail; font-size: 22px; color: Theme.idle-ink;
+            wrap: word-wrap; horizontal-alignment: root.rtl ? right : left;
+        }
+    }
+    if root.check.repair && root.enabled: ShellKey {
+        x: root.rtl ? 18px : parent.width - self.width - 18px;
+        width: 172px; height: 72px; type-size: 24px; label: root.repair-label;
+        name: root.repair-label + " " + root.check.label; action-key: root.check.id;
+        fill: root.tint.with-alpha(0.10); ink: root.tint;
+        activated => { if root.enabled { root.repair(); } }
     }
 }
 
@@ -274,70 +268,6 @@ export component MirrorHomeButton inherits Rectangle {
         clicked => {
             Feedback.back();
             root.clicked();
-        }
-    }
-}
-
-// The camera's frame (4:3, the photo's shape): the live mirror or a photo, a notice instead
-// when there is no picture, the countdown's number over it, the shot's flash, a line on it.
-export component PhotoFrame inherits Rectangle {
-    in property <image> picture;
-    in property <bool> shown;
-    in property <string> notice;
-    in property <string> count;
-    in property <bool> flash;
-    in property <string> caption;
-    width: 640px;
-    height: 480px;
-    border-radius: 20px;
-    clip: true;
-    background: Theme.surface;
-    if root.shown: Image {
-        width: parent.width;
-        height: parent.height;
-        source: root.picture;
-        image-fit: cover;
-    }
-    if root.notice != "": Text {
-        x: 32px;
-        width: parent.width - 64px;
-        height: parent.height;
-        text: root.notice;
-        font-size: 26px;
-        color: Theme.text-2;
-        wrap: word-wrap;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    if root.count != "": Text {
-        width: parent.width;
-        height: parent.height;
-        text: root.count;
-        font-size: 220px;
-        font-weight: 700;
-        color: Theme.text;
-        stroke: Theme.bg.with-alpha(0.6);
-        stroke-width: 4px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    if root.flash: Rectangle {
-        background: #ffffffcc;
-    }
-    if root.caption != "": Rectangle {
-        y: parent.height - self.height - 20px;
-        x: (parent.width - self.width) / 2;
-        height: 48px;
-        width: caption-text.preferred-width + 40px;
-        border-radius: 24px;
-        background: Theme.bg.with-alpha(0.75);
-        caption-text := Text {
-            x: 20px;
-            height: parent.height;
-            text: root.caption;
-            font-size: 20px;
-            color: Theme.text;
-            vertical-alignment: center;
         }
     }
 }

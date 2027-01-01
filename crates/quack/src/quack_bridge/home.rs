@@ -665,6 +665,18 @@ pub(super) fn build_home_control_sheet(ent: &quack_agent::state::HomeEntity) -> 
         .iter()
         .any(|m| matches!(m.as_str(), "rgb" | "rgbw" | "rgbww" | "hs" | "xy"))
         || attrs.get("rgb_color").is_some();
+    // Some lights publish both a color and a temperature even though only one is active.
+    // Prefer the reported mode. With no mode, treat RGB as active only without a temperature.
+    let rgb_mode = match attrs.get("color_mode").and_then(Value::as_str) {
+        Some("rgb" | "rgbw" | "rgbww" | "hs" | "xy") => true,
+        None => color_temp_kelvin == 0,
+        _ => false,
+    };
+    let active_rgb = if rgb_mode {
+        attrs.get("rgb_color").and_then(|rgb| serde::Deserialize::deserialize(rgb).ok())
+    } else {
+        None
+    };
     let supports_position = ent.domain == "cover"
         && (attrs.get("current_position").is_some()
             || attrs
@@ -710,10 +722,11 @@ pub(super) fn build_home_control_sheet(ent: &quack_agent::state::HomeEntity) -> 
         swing_mode,
         level,
         supports_color_temp,
-        color_temp_kelvin,
+        color_temp_kelvin: if rgb_mode { 0 } else { color_temp_kelvin },
         min_kelvin,
         max_kelvin,
         supports_rgb,
+        active_rgb,
         supports_position,
         percentage_step,
         hvac_modes,
@@ -1460,6 +1473,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn light_sheet_uses_the_reported_mode_for_its_checkmark() {
+        let mut light = quack_agent::state::HomeEntity {
+            entity_id: "light.lamp".into(),
+            domain: "light".into(),
+            friendly_name: "Lamp".into(),
+            device_class: String::new(),
+            state: "on".into(),
+            attributes: json!({
+                "color_mode": "color_temp",
+                "color_temp_kelvin": 3200,
+                "rgb_color": [96, 176, 255],
+            }),
+        };
+        let warm = build_home_control_sheet(&light);
+        assert_eq!(warm.color_temp_kelvin, 3200);
+        assert_eq!(warm.active_rgb, None);
+        light.attributes["color_mode"] = json!("hs");
+        let blue = build_home_control_sheet(&light);
+        assert_eq!(blue.active_rgb, Some([96, 176, 255]));
+        assert_eq!(blue.color_temp_kelvin, 0);
+        light.attributes = json!({"rgb_color": [42, 51, 80]});
+        assert_eq!(build_home_control_sheet(&light).active_rgb, Some([42, 51, 80]));
+        light.attributes = json!({"rgb_color": [0, 150, 256]});
+        assert_eq!(build_home_control_sheet(&light).active_rgb, None);
     }
 
     #[test]

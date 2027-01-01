@@ -10511,6 +10511,9 @@ impl VoicePillBridge {
     }
 
     fn set_pending(&self, text: String) {
+        if text.is_empty() {
+            return;
+        }
         let mut guard = self.pill.lock().unwrap();
         *guard = Some(VoiceToolPillState {
             text,
@@ -10666,6 +10669,8 @@ fn format_pending_tool_pill(
     home_cache: &[quack_agent::state::HomeEntity],
 ) -> String {
     let label = match canonical_tool {
+        // The turn boundary has no visible action. Keep the last receipt and Undo.
+        "conversation.end" | "conversation_end" => return String::new(),
         "home.set" => {
             let eid = canonical_args
                 .get("entity_id")
@@ -11173,6 +11178,33 @@ mod capture_tests {
             "fixed ui_language='en' must block Hebrew drift even when spoken_languages includes he"
         );
         assert!(drift_guard.suppressed);
+    }
+
+    #[tokio::test]
+    async fn ending_conversation_preserves_the_last_undoable_receipt() {
+        let bridge = VoicePillBridge {
+            pill: Arc::new(Mutex::new(None)),
+            ui_dirty: UiDirtyWake::new(false),
+            tokio_handle: tokio::runtime::Handle::current(),
+        };
+        for tool in ["conversation.end", "conversation_end"] {
+            let undo = VoiceToolUndoAction::TimerCancel {
+                timer_id: "tea".into(),
+            };
+            bridge.set_committed(
+                "Tea · 5 min".into(),
+                true,
+                Some(undo.clone()),
+                Duration::from_secs(6),
+            );
+            bridge.set_pending(format_pending_tool_pill(tool, &json!({}), &[]));
+            bridge.finish_receipt("clock");
+            let receipt = bridge.pill.lock().unwrap().take().expect("timer confirmation");
+            assert_eq!(receipt.text, "Tea · 5 min");
+            assert_eq!(receipt.undo_action, Some(undo));
+            bridge.set_pending(format_pending_tool_pill(tool, &json!({}), &[]));
+            assert!(bridge.pill.lock().unwrap().is_none(), "unexpected end status");
+        }
     }
 
     #[tokio::test]

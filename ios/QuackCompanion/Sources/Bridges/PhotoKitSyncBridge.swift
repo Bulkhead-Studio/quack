@@ -409,12 +409,27 @@ public actor PhotoKitSyncBridge {
         return albums
     }
 
-    public nonisolated static func loadCoverThumbnail(assetId: String, pixelSize: CGFloat = 360) async -> UIImage? {
+    /// Album previews never request access or download a photo. The user can
+    /// still grant Photos access explicitly from Choose Album.
+    func authorizedCovers(for albumIds: Set<String>) async -> [String: String] {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard !albumIds.isEmpty, status == .authorized || status == .limited else { return [:] }
+        await prewarmAlbumsIfAuthorized()
+        var covers: [String: String] = [:]
+        for album in cachedAlbums?.albums ?? [] where albumIds.contains(album.id) {
+            covers[album.id] = album.coverAssetId
+        }
+        return covers
+    }
+
+    public nonisolated static func loadCoverThumbnail(
+        assetId: String, pixelSize: CGFloat = 360, allowNetwork: Bool = true
+    ) async -> UIImage? {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
             return nil
         }
         let opts = PHImageRequestOptions()
-        opts.isNetworkAccessAllowed = true
+        opts.isNetworkAccessAllowed = allowNetwork
         opts.deliveryMode = .highQualityFormat
         opts.resizeMode = .fast
         opts.isSynchronous = false

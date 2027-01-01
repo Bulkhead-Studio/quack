@@ -58,6 +58,8 @@ fn test_quack_timer_projection_keeps_native_core_timer_rows() {
 
     assert_eq!(app.ui.screen.get_timer_rows().row_count(), 1);
     assert_eq!(app.ui.screen.get_quack_timer_rows().row_count(), 1);
+    let detail = app.ui.screen.get_quack_timer_rows().row_data(0).unwrap().detail;
+    assert!(detail.starts_with("Ends at "), "voice timer must show its end time");
     assert_eq!(app.ui.screen.qa_snapshot()["timer_count"], 2);
 }
 
@@ -72,7 +74,7 @@ fn test_portrait_timer_list_and_dialog_touch_targets() {
         .unwrap();
     app.call(
         "timer.set",
-        json!({"duration_secs": 3600, "label": "Agent timer"}),
+        json!({"duration_secs": 7200, "label": "Agent timer"}),
     );
     app.app("timers");
     app.settle(ANIMATE);
@@ -85,11 +87,11 @@ fn test_portrait_timer_list_and_dialog_touch_targets() {
         .filter(|el| el["type"] == "TimerLine")
         .collect();
     assert!(!landscape_rows.is_empty());
-    // Quiet Hardware Timers page centers an 880px column inside the 32..1248 Flickable (x=200).
+    // The lead countdown and secondary rows share the 32px page margins.
     assert!(
         landscape_rows
             .iter()
-            .all(|el| el["bounds"][0] == 200.0 && el["bounds"][2] == 880.0),
+            .all(|el| el["bounds"][0] == 32.0 && el["bounds"][2] == 1216.0),
         "unexpected landscape timer row bounds: {landscape_rows:?}"
     );
 
@@ -107,13 +109,13 @@ fn test_portrait_timer_list_and_dialog_touch_targets() {
     let elements = tree["elements"].as_array().unwrap();
     let header = elements
         .iter()
-        .find(|el| el["type"] == "QuackPageHeader")
-        .expect("missing portrait QuackPageHeader on Timers page");
+        .find(|el| el["type"] == "AppHeader")
+        .expect("missing portrait AppHeader on Timers page");
     assert!(fits(header), "portrait page header outside viewport: {header}");
     let new_timer = elements
         .iter()
         .find(|el| el["label"] == "New timer")
-        .expect("missing portrait New timer header action");
+        .expect("missing portrait New timer action");
     assert!(fits(new_timer), "portrait New timer action outside viewport: {new_timer}");
     let mut row_y = Vec::new();
     for row in elements.iter().filter(|el| el["type"] == "TimerLine") {
@@ -143,18 +145,12 @@ fn test_portrait_timer_list_and_dialog_touch_targets() {
     for (remaining, undo, agent_timer) in [(1, true, false), (1, false, false), (0, false, true)] {
         let tree = app.ui.screen.qa_ui_tree().0;
         let elements = tree["elements"].as_array().unwrap();
-        let row = elements.iter().find(|el| el["type"] == "TimerLine").unwrap();
-        let [_, row_y, _, row_h] = bounds(row);
+        let name = if agent_timer { "Agent timer" } else { "Native timer" };
+        let label = format!("Cancel · {name}");
         let cancel = elements
             .iter()
-            .find(|el| {
-                if el["id"] != "GlyphButton::touch" {
-                    return false;
-                }
-                let [_, y, _, h] = bounds(el);
-                y >= row_y && y + h <= row_y + row_h
-            })
-            .unwrap();
+            .find(|el| el["role"] == "Button" && el["label"] == label)
+            .unwrap_or_else(|| panic!("missing {label} action"));
         assert!(fits(cancel), "portrait cancel outside viewport: {cancel}");
         let center: [f32; 2] = serde_json::from_value(cancel["center"].clone()).unwrap();
         let position = slint::LogicalPosition::new(center[0], center[1]);
@@ -503,16 +499,7 @@ fn test_wake_enrollment_from_settings_in_both_orientations() {
     app.controller.attach_wake_enrollment(mic.clone(), frame_rx);
     let enrollment = app.controller.wake_enroll_controller().unwrap();
     let timeout = Duration::from_secs(2);
-    for (orientation, chip, gutter, start, close) in [
-        (
-            "landscape", [818.0, 309.0],
-            [1004.0, 309.0], [883.0, 621.0], [976.0, 162.0],
-        ),
-        (
-            "portrait", [576.0, 549.0],
-            [760.0, 549.0], [639.0, 861.0], [732.0, 402.0],
-        ),
-    ] {
+    for (orientation, edge) in [("landscape", 1112.0), ("portrait", 754.0)] {
         app.call("display.orientation_set", json!({"mode": orientation}));
         app.app("settings");
         app.settle(ANIMATE);
@@ -533,16 +520,17 @@ fn test_wake_enrollment_from_settings_in_both_orientations() {
         app.settle(ANIMATE);
 
         // The Custom chip must respond in the grid and leave the modal's right gutter inert.
+        let gutter = [edge, button_center(&app, "Custom phrase")[1]];
         app.gesture(&[gutter]);
         app.settle(Duration::from_millis(100));
         assert!(!enrollment.snapshot().custom_selected, "{orientation} gutter accepted a tap");
-        app.gesture(&[chip]);
+        app.gesture(&[button_center(&app, "Custom phrase")]);
         assert!(app.wait(timeout, |_| enrollment.snapshot().custom_selected), "{orientation}");
-        app.gesture(&[start]);
+        app.gesture(&[button_center(&app, "Start recording")]);
         assert!(app.wait(timeout, |_| enrollment.snapshot().step == 2), "{orientation}");
         assert_eq!(mic.mode(), MicMode::Enroll);
         app.settle(ANIMATE);
-        app.gesture(&[close]);
+        app.gesture(&[button_center(&app, "Close")]);
         assert!(app.wait(timeout, |_| !enrollment.snapshot().open), "{orientation}");
         assert_eq!(mic.mode(), MicMode::Wake);
         app.settle(ANIMATE);

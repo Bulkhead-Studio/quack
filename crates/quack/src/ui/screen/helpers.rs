@@ -105,14 +105,9 @@ pub fn set_body_text<S: Screen>(app: &S, t: &Locale, name: &str) {
 pub fn set_body_text_with_wake<S: Screen>(app: &S, t: &Locale, name: &str, wake: Option<&str>) {
     app.set_words(&|k| word_with_wake(t, k, name, wake));
     app.set_phrase_starting(t.text("starting"));
-    // Monday first, one letter (L M M G V S D).
+    // Monday first. Short names distinguish Tuesday/Thursday and the weekend.
     let letters: Vec<String> = (1..=7)
-        .map(|i| {
-            t.days[i % 7]
-                .chars()
-                .next()
-                .map_or(String::new(), |c| c.to_uppercase().collect())
-        })
+        .map(|i| t.days[i % 7].chars().take(3).collect())
         .collect();
     app.set_day_letters(&letters);
 }

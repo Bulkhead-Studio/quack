@@ -4,12 +4,11 @@
 import QuackKit
 import SwiftUI
 
-/// Top-level iOS 26/27 Settings tab organized by clear scope boundaries:
-/// Active Home (AI, Music & Smart Home, Photos, Family/Backup, Home Defaults, Manage Homes),
-/// Diagnostics (Logs), This iPhone (Direct Gemini key, Home Sync, Wall Hub), and App.
+/// Shared home services, household management, then preferences for this phone.
 struct QuackSettingsView: View {
     @Environment(\.quackPalette) private var palette
     @Environment(\.quackStill) private var isStill
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @Bindable var coordinator: FlockCoordinator
     @Bindable var voice: QuackVoiceController
@@ -19,12 +18,7 @@ struct QuackSettingsView: View {
     @State private var nameDraft = ""
     @State private var savingName = false
     @State private var showAPIKeySheet = false
-    @State private var apiKeyDraft = ""
-    @State private var apiKeySaveError: String?
-    @State private var showQRScanner = false
-    @State private var showAddRemote = false
     @State private var showCreateHome = false
-    @State private var pairingTarget: DiscoveredUnit?
 
     private func saveName() {
         guard !savingName, !coordinator.isDemoMode else { return }
@@ -118,20 +112,7 @@ struct QuackSettingsView: View {
         return "Add Apple Photos or shared links"
     }
 
-    private var defaultsSubtitle: String {
-        let d = activeHome.defaults
-        let saver = d.screensaverEnabled ? "Screensaver on" : "Screensaver off"
-        return "\(d.palette.displayName) · \(d.clockFace.displayName) · \(saver)"
-    }
-
-    private var manageHomesSubtitle: String {
-        let homeCount = coordinator.unitStore.homes.count
-        let sync = coordinator.homeSyncSummary(for: activeHome.id)
-        if sync.total <= 1 {
-            return "\(homeCount) home\(homeCount == 1 ? "" : "s") · \(sync.total) display"
-        }
-        return "\(homeCount) home\(homeCount == 1 ? "" : "s") · \(sync.linked)/\(sync.total) synced"
-    }
+    private var deviceName: String { voice.isIPad ? "This iPad" : "This iPhone" }
 
     private var appVersionLabel: String {
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0"
@@ -145,164 +126,51 @@ struct QuackSettingsView: View {
                 .ignoresSafeArea()
 
             List {
-                // 1. Active Home Scope
                 Section {
                     NavigationLink {
-                        HomeAccountsDetailView(
-                            coordinator: coordinator,
-                            homeId: activeHome.id,
-                            section: .ai,
-                            title: "Voice & AI"
-                        )
-                        .environment(\.quackPalette, palette)
-                        .environment(\.quackStill, isStill)
+                        HomeAccountsDetailView(coordinator: coordinator, homeId: activeHome.id, section: .ai, title: "Voice & AI")
                     } label: {
                         let summary = homeAISummary(for: primaryHomeUnit)
-                        HStack(spacing: 12) {
-                            Image(systemName: summary.badge == "Local" ? "cpu" : "waveform.circle.fill")
-                                .foregroundStyle(summary.active ? QuackTokens.Semantic.ok.color : palette.butter.color)
-                                .frame(width: 22)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Voice & AI")
-                                    .foregroundStyle(palette.inkWhite.color)
-                                    .lineLimit(1)
-                                Text(summary.subtitle)
-                                    .font(QuackFont.caption())
-                                    .foregroundStyle(palette.idleInk.color)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            QuackStampBadge(
-                                text: summary.badge,
-                                color: summary.active
-                                    ? QuackTokens.Semantic.ok.color
-                                    : ((summary.badge == "Member" || summary.badge == "Empty") ? palette.idleInk.color : palette.butter.color)
-                            )
-                        }
+                        QuackDestinationRow(
+                            title: "Voice & AI", systemImage: "waveform", value: summary.badge,
+                            isWarning: !summary.active && summary.badge != "Member" && summary.badge != "Empty",
+                            showChevron: false
+                        )
+                        .accessibilityHint(summary.subtitle)
                     }
-
                     NavigationLink {
                         HomeAccountsDetailView(
-                            coordinator: coordinator,
-                            homeId: activeHome.id,
-                            section: .musicAndSmartHome,
-                            title: "Music & Smart Home"
+                            coordinator: coordinator, homeId: activeHome.id,
+                            section: .musicAndSmartHome, title: "Music & Smart Home"
                         )
-                        .environment(\.quackPalette, palette)
-                        .environment(\.quackStill, isStill)
                     } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "music.note.house.fill")
-                                .foregroundStyle(palette.sky.color)
-                                .frame(width: 22)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Music & Smart Home")
-                                    .foregroundStyle(palette.inkWhite.color)
-                                Text(smartHomeAndMusicSubtitle)
-                                    .font(QuackFont.caption())
-                                    .foregroundStyle(palette.idleInk.color)
-                                    .lineLimit(1)
-                            }
-                        }
+                        QuackDestinationRow(title: "Music & Smart Home", systemImage: "music.note.house", showChevron: false)
+                            .accessibilityHint(smartHomeAndMusicSubtitle)
                     }
-
                     NavigationLink {
-                        HomePhotosDetailView(
-                            coordinator: coordinator,
-                            homeId: activeHome.id
-                        )
-                        .environment(\.quackPalette, palette)
-                        .environment(\.quackStill, isStill)
+                        HomePhotosDetailView(coordinator: coordinator, homeId: activeHome.id)
                     } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "photo.on.rectangle.angled")
-                                .foregroundStyle(palette.butter.color)
-                                .frame(width: 22)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Photos & Albums")
-                                    .foregroundStyle(palette.inkWhite.color)
-                                Text(photosSubtitle)
-                                    .font(QuackFont.caption())
-                                    .foregroundStyle(palette.idleInk.color)
-                                    .lineLimit(1)
-                            }
-                        }
+                        QuackDestinationRow(
+                            title: "Photos & Albums", systemImage: "photo.on.rectangle",
+                            value: primaryHomeUnit.flatMap { coordinator.state(for: $0.id)?.screensaver.photoCount }
+                                .map { "\($0) photos" },
+                            showChevron: false
+                        )
+                        .accessibilityHint(photosSubtitle)
                     }
-
                     NavigationLink {
                         HomeAccountsDetailView(
-                            coordinator: coordinator,
-                            homeId: activeHome.id,
-                            section: .familyAndSecurity,
-                            title: "Family, Calendar & Backup"
+                            coordinator: coordinator, homeId: activeHome.id, section: .familyAndSecurity, title: "Family & access"
                         )
-                        .environment(\.quackPalette, palette)
-                        .environment(\.quackStill, isStill)
                     } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "person.2.fill")
-                                .foregroundStyle(palette.panelAccent.color)
-                                .frame(width: 22)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Family, Calendar & Backup")
-                                    .foregroundStyle(palette.inkWhite.color)
-                                Text("Calendar sync, voice memory, devices & backup")
-                                    .font(QuackFont.caption())
-                                    .foregroundStyle(palette.idleInk.color)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-
-                    NavigationLink {
-                        HomeDefaultsView(
-                            coordinator: coordinator,
-                            homeId: activeHome.id
-                        )
-                        .environment(\.quackPalette, palette)
-                        .environment(\.quackStill, isStill)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "paintpalette.fill")
-                                .foregroundStyle(palette.orange.color)
-                                .frame(width: 22)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Home Defaults")
-                                    .foregroundStyle(palette.inkWhite.color)
-                                Text(defaultsSubtitle)
-                                    .font(QuackFont.caption())
-                                    .foregroundStyle(palette.idleInk.color)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-
-                    NavigationLink {
-                        ManageHomesView(
-                            coordinator: coordinator,
-                            onOpenQRScanner: { showQRScanner = true },
-                            onOpenAddRemote: { showAddRemote = true }
-                        )
-                        .environment(\.quackPalette, palette)
-                        .environment(\.quackStill, isStill)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "house.and.flag.fill")
-                                .foregroundStyle(QuackTokens.Semantic.ok.color)
-                                .frame(width: 22)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Manage Homes")
-                                    .foregroundStyle(palette.inkWhite.color)
-                                Text(manageHomesSubtitle)
-                                    .font(QuackFont.caption())
-                                    .foregroundStyle(palette.idleInk.color)
-                                    .lineLimit(1)
-                            }
-                        }
+                        QuackDestinationRow(title: "Family & access", systemImage: "person.2",
+                                            showChevron: false)
+                            .accessibilityHint("Calendar, voice memory, devices and backup")
                     }
                 } header: {
                     HStack {
-                        Text(activeHome.name)
+                        let count = coordinator.activeHomeUnits.count
+                        Text("\(activeHome.name) · \(count) \(count == 1 ? "display" : "displays")")
                         Spacer()
                         Menu {
                             ForEach(coordinator.unitStore.homes) { home in
@@ -327,182 +195,43 @@ struct QuackSettingsView: View {
                                     .font(.system(size: 10, weight: .bold))
                             }
                             .font(QuackFont.caption().weight(.semibold))
-                            .foregroundStyle(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
+                            .foregroundStyle(palette.warmAccent.color)
                             .textCase(nil)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("Switch Home, currently \(activeHome.name)")
                     }
                 }
                 .listRowBackground(palette.panel.color)
 
-                // 2. Diagnostics Scope
-                Section("Diagnostics") {
-                    if let displayUnit = primaryHomeUnit {
-                        NavigationLink {
-                            DeviceLogsView(
-                                coordinator: coordinator,
-                                initialUnit: displayUnit,
-                                homeId: activeHome.id
-                            )
-                            .environment(\.quackPalette, palette)
-                            .environment(\.quackStill, isStill)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "doc.text.magnifyingglass")
-                                    .foregroundStyle(QuackTokens.Semantic.cool.color)
-                                    .frame(width: 22)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Logs")
-                                        .foregroundStyle(palette.inkWhite.color)
-                                    Text("Traces, daemon logs & wake events · \(activeHome.name)")
-                                        .font(QuackFont.caption())
-                                        .foregroundStyle(palette.idleInk.color)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
-                    } else {
-                        Text("Pair a display in \(activeHome.name) to see activity.")
-                            .font(QuackFont.caption())
-                            .foregroundStyle(palette.idleInk.color)
-                    }
-                }
-                .listRowBackground(palette.panel.color)
-
-                // 3. This iPhone Scope
-                Section("This iPhone") {
-                    HStack {
-                        Text("Your Name")
-                        TextField("Device name", text: $nameDraft)
-                            .multilineTextAlignment(.trailing)
-                            .textContentType(.name)
-                            .submitLabel(.done)
-                            .onSubmit { saveName() }
-                        if savingName {
-                            ProgressView()
-                        } else if nameDraft != coordinator.unitStore.memberDeviceName {
-                            Button("Save", action: saveName).buttonStyle(.borderless)
-                        }
-                    }
-                    .disabled(savingName || coordinator.isDemoMode)
-                    .onAppear { nameDraft = coordinator.unitStore.memberDeviceName }
-                    if let error = coordinator.errorMessage {
-                        QuackInlineNotice(message: error, isError: true) { coordinator.errorMessage = nil }
-                    }
-                    Button {
-                        apiKeyDraft = ""
-                        apiKeySaveError = nil
-                        showAPIKeySheet = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: voice.hasAPIKey ? "key.fill" : "key")
-                                .foregroundStyle(voice.hasAPIKey ? QuackTokens.Semantic.ok.color : palette.butter.color)
-                                .frame(width: 22)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Gemini API Key")
-                                    .foregroundStyle(palette.inkWhite.color)
-                                Text(voice.hasAPIKey ? "Saved on this iPhone" : "Talk to Gemini on this iPhone")
-                                    .font(QuackFont.caption())
-                                    .foregroundStyle(palette.idleInk.color)
-                            }
-                            Spacer()
-                            QuackStampBadge(
-                                text: voice.hasAPIKey ? "Active" : "Add",
-                                color: voice.hasAPIKey ? QuackTokens.Semantic.ok.color : palette.butter.color
-                            )
-                        }
-                    }
-
-                    if voice.hasHomePeer {
-                        Button(action: onSyncHome) {
-                            HStack(spacing: 12) {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .foregroundStyle(palette.panelAccent.color)
-                                    .frame(width: 22)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Home Voice Sync")
-                                        .foregroundStyle(palette.inkWhite.color)
-                                    Text(syncSubtitle)
-                                        .font(QuackFont.caption())
-                                        .foregroundStyle(palette.idleInk.color)
-                                }
-                                Spacer()
-                                if voice.isSyncingHome {
-                                    ProgressView().controlSize(.small)
-                                }
-                            }
-                        }
-                        .disabled(voice.isSyncingHome)
-                    }
-
-                    if voice.isIPad {
-                        Toggle(isOn: Binding(
-                            get: { voice.isWallHubMode },
-                            set: { newValue in
-                                if newValue != voice.isWallHubMode {
-                                    voice.toggleWallHubMode()
-                                }
-                            }
-                        )) {
-                            HStack(spacing: 12) {
-                                Image(systemName: "ipad.landscape")
-                                    .foregroundStyle(palette.butter.color)
-                                    .frame(width: 22)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Wall Hub Mode")
-                                        .foregroundStyle(palette.inkWhite.color)
-                                    Text("Use this iPad as a room display")
-                                        .font(QuackFont.caption())
-                                        .foregroundStyle(palette.idleInk.color)
-                                }
-                            }
-                        }
-                        .tint(palette.butter.color)
-                    }
-                }
-                .listRowBackground(palette.panel.color)
-
-                // 4. App Scope
-                Section("App") {
+                Section("Manage") {
                     NavigationLink {
-                        OpenSourceLicensesView(embeddedInNavigation: true)
-                            .environment(\.quackPalette, palette)
-                            .environment(\.quackStill, isStill)
+                        ManageHomesView(coordinator: coordinator)
                     } label: {
-                        Label("Open Source Licenses", systemImage: "doc.text")
-                            .foregroundStyle(palette.inkWhite.color)
+                        QuackDestinationRow(title: "Homes & defaults", systemImage: "house", showChevron: false)
                     }
-
-                    Button {
-                        onToggleDemoMode(!coordinator.isDemoMode)
+                    if let displayUnit = coordinator.logDisplays(in: activeHome.id).first {
+                        NavigationLink {
+                            DeviceLogsView(coordinator: coordinator, initialUnit: displayUnit, homeId: activeHome.id)
+                        } label: {
+                            QuackDestinationRow(title: "Activity Log", systemImage: "waveform.path.ecg", showChevron: false)
+                        }
+                    }
+                    NavigationLink {
+                        devicePreferences
                     } label: {
-                        Label(
-                            coordinator.isDemoMode ? "Exit Demo Mode" : "Try Demo Mode",
-                            systemImage: coordinator.isDemoMode ? "xmark.circle" : "sparkles"
-                        )
-                        .foregroundStyle(palette.inkWhite.color)
-                    }
-
-                    HStack {
-                        Text("Version")
-                            .foregroundStyle(palette.inkWhite.color)
-                        Spacer()
-                        Text(appVersionLabel)
-                            .font(QuackFont.tabular(13, bold: false))
-                            .foregroundStyle(palette.idleInk.color)
+                        QuackDestinationRow(title: deviceName, systemImage: voice.isIPad ? "ipad" : "iphone", showChevron: false)
                     }
                 }
                 .listRowBackground(palette.panel.color)
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
+            .quackReadingColumn()
         }
         .navigationTitle("Settings")
-        .navigationBarTitleDisplayMode(.large)
-        .sheet(isPresented: $showAPIKeySheet) {
-            apiKeySheet
-                .environment(\.quackPalette, palette)
-                .environment(\.quackStill, isStill)
-        }
+        .navigationBarTitleDisplayMode(horizontalSizeClass == .regular ? .inline : .large)
         .sheet(isPresented: $showCreateHome) {
             CreateHomeSheet(coordinator: coordinator) {
                 showCreateHome = false
@@ -510,44 +239,156 @@ struct QuackSettingsView: View {
             .environment(\.quackPalette, palette)
             .environment(\.quackStill, isStill)
         }
-        .sheet(isPresented: $showQRScanner) {
-            QRPairingFallbackSheet(coordinator: coordinator) { paired in
-                showQRScanner = false
-                Task { await coordinator.handleUnitPaired(paired) }
-            } onCancel: {
-                showQRScanner = false
-            }
-            .environment(\.quackPalette, palette)
-            .environment(\.quackStill, isStill)
-        }
-        .sheet(isPresented: $showAddRemote) {
-            AddRemoteUnitSheet(
-                coordinator: coordinator,
-                onAddedWithToken: { saved in
-                    showAddRemote = false
-                    coordinator.unitStore.activeUnitId = saved.id
-                    Task { _ = await coordinator.autoLinkSameHomePeers(in: saved.homeId, surfaceNotice: false) }
-                },
-                onNeedsPairing: { remoteTarget in
-                    showAddRemote = false
-                    pairingTarget = remoteTarget
-                },
-                onDismiss: {
-                    showAddRemote = false
+    }
+
+    private var devicePreferences: some View {
+        List {
+            Section {
+                VStack(spacing: 10) {
+                    Image(systemName: voice.isIPad ? "ipad" : "iphone")
+                        .font(.system(size: 32))
+                        .foregroundStyle(palette.warmAccent.color)
+                        .accessibilityHidden(true)
+                    Text(coordinator.unitStore.memberDeviceName)
+                        .font(QuackFont.title())
+                    Text("The name appears on your paired displays. Your Talk key stays on this device.")
+                        .font(QuackFont.subheadline())
+                        .foregroundStyle(palette.idleInk.color)
+                        .multilineTextAlignment(.center)
                 }
-            )
-            .environment(\.quackPalette, palette)
-            .environment(\.quackStill, isStill)
-        }
-        .sheet(item: $pairingTarget) { target in
-            PairingSheetView(coordinator: coordinator, unit: target) { paired in
-                pairingTarget = nil
-                Task { await coordinator.handleUnitPaired(paired) }
-            } onCancel: {
-                pairingTarget = nil
+                .frame(maxWidth: .infinity)
             }
-            .environment(\.quackPalette, palette)
-            .environment(\.quackStill, isStill)
+            .listRowBackground(Color.clear)
+
+            Section("Preferences") {
+                HStack {
+                    Text("Device name")
+                    TextField("Device name", text: $nameDraft)
+                        .multilineTextAlignment(.trailing)
+                        .textContentType(.name)
+                        .submitLabel(.done)
+                        .onSubmit { saveName() }
+                    if savingName {
+                        ProgressView()
+                    } else if nameDraft != coordinator.unitStore.memberDeviceName {
+                        Button("Save", action: saveName).buttonStyle(.borderless)
+                    }
+                }
+                .disabled(savingName || coordinator.isDemoMode)
+                .onAppear { nameDraft = coordinator.unitStore.memberDeviceName }
+                if let error = coordinator.errorMessage {
+                    QuackInlineNotice(message: error, isError: true) { coordinator.errorMessage = nil }
+                }
+                Button {
+                    showAPIKeySheet = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: voice.hasAPIKey ? "key.fill" : "key")
+                            .foregroundStyle(voice.hasAPIKey ? QuackTokens.Semantic.ok.color : palette.warmAccent.color)
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Gemini API Key")
+                                .foregroundStyle(palette.inkWhite.color)
+                            Text(voice.isDemoMode ? "Demo" : voice.hasAPIKey ? "Saved in Keychain" : "Set up Talk on this device")
+                                .font(QuackFont.caption())
+                                .foregroundStyle(palette.idleInk.color)
+                        }
+                        Spacer()
+                        QuackStampBadge(
+                            text: voice.isDemoMode ? "Demo" : voice.hasAPIKey ? "Saved" : "Add",
+                            color: voice.hasAPIKey ? QuackTokens.Semantic.ok.color : palette.warmAccent.color
+                        )
+                    }
+                }
+
+                if voice.hasHomePeer {
+                    Button(action: onSyncHome) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .foregroundStyle(palette.panelAccent.color)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Home Voice Sync")
+                                    .foregroundStyle(palette.inkWhite.color)
+                                Text(syncSubtitle)
+                                    .font(QuackFont.caption())
+                                    .foregroundStyle(palette.idleInk.color)
+                            }
+                            Spacer()
+                            if voice.isSyncingHome {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(voice.isSyncingHome)
+                }
+
+                if voice.isIPad {
+                    Toggle(isOn: Binding(
+                        get: { voice.isWallHubMode },
+                        set: { newValue in
+                            if newValue != voice.isWallHubMode {
+                                voice.toggleWallHubMode()
+                            }
+                        }
+                    )) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "ipad.landscape")
+                                .foregroundStyle(palette.warmAccent.color)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Wall Hub Mode")
+                                    .foregroundStyle(palette.inkWhite.color)
+                                Text("Use this iPad as a room display")
+                                    .font(QuackFont.caption())
+                                    .foregroundStyle(palette.idleInk.color)
+                            }
+                        }
+                    }
+                    .tint(palette.warmAccent.color)
+                }
+            }
+            .listRowBackground(palette.panel.color)
+
+            Section("App") {
+                NavigationLink {
+                    OpenSourceLicensesView(embeddedInNavigation: true)
+                        .environment(\.quackPalette, palette)
+                        .environment(\.quackStill, isStill)
+                } label: {
+                    Label("Open Source Licenses", systemImage: "doc.text")
+                        .foregroundStyle(palette.inkWhite.color)
+                }
+
+                Button {
+                    onToggleDemoMode(!coordinator.isDemoMode)
+                } label: {
+                    Label(
+                        coordinator.isDemoMode ? "Exit Demo Mode" : "Try Demo Mode",
+                        systemImage: coordinator.isDemoMode ? "xmark.circle" : "sparkles"
+                    )
+                    .foregroundStyle(palette.inkWhite.color)
+                }
+
+                HStack {
+                    Text("Version")
+                        .foregroundStyle(palette.inkWhite.color)
+                    Spacer()
+                    Text(appVersionLabel)
+                        .font(QuackFont.tabular(13, bold: false))
+                        .foregroundStyle(palette.idleInk.color)
+                }
+            }
+            .listRowBackground(palette.panel.color)
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .quackReadingColumn()
+        .background(palette.screenBg.color.ignoresSafeArea())
+        .navigationTitle(deviceName)
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showAPIKeySheet) {
+            LocalGeminiKeySheet(voice: voice)
         }
     }
 
@@ -556,82 +397,5 @@ struct QuackSettingsView: View {
             return "Synced \(syncedAt.formatted(date: .omitted, time: .shortened))"
         }
         return "Sync languages, voice & household memory"
-    }
-
-    private var apiKeySheet: some View {
-        NavigationStack {
-            ZStack {
-                palette.screenBg.color.ignoresSafeArea()
-                VStack(alignment: .leading, spacing: 16) {
-                    QuackBentoCard(role: .panel) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            QuackSectionEyebrow(title: "Direct Gemini Live Key")
-                            Text("Your key stays on this iPhone.")
-                                .font(QuackFont.caption())
-                                .foregroundStyle(palette.idleInk.color)
-
-                            SecureField("AIza...", text: $apiKeyDraft)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .padding(12)
-                                .background(
-                                    palette.raisedBg.color,
-                                    in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                                )
-                                .foregroundStyle(palette.inkWhite.color)
-
-                            if let apiKeySaveError {
-                                Text(apiKeySaveError)
-                                    .font(QuackFont.caption())
-                                    .foregroundStyle(QuackTokens.Semantic.danger.color)
-                            }
-                        }
-                    }
-
-                    QuackActionButton(
-                        title: "Save Key",
-                        systemImage: "checkmark",
-                        tone: .butter,
-                        fullWidth: true,
-                        isDisabled: apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ) {
-                        do {
-                            try voice.saveGeminiAPIKey(apiKeyDraft)
-                            apiKeyDraft = ""
-                            apiKeySaveError = nil
-                            showAPIKeySheet = false
-                        } catch {
-                            apiKeySaveError = error.localizedDescription
-                        }
-                    }
-
-                    if voice.hasAPIKey {
-                        QuackActionButton(
-                            title: "Remove Saved Key",
-                            systemImage: "trash",
-                            tone: .danger,
-                            fullWidth: true
-                        ) {
-                            voice.clearGeminiAPIKey()
-                            showAPIKeySheet = false
-                        }
-                    }
-
-                    Spacer()
-                }
-                .padding(18)
-            }
-            .navigationTitle("Gemini API Key")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        showAPIKeySheet = false
-                    }
-                }
-            }
-        }
-        .presentationDetents([.medium])
-        .presentationCornerRadius(QuackTokens.Radii.screen)
     }
 }

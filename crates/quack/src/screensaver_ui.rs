@@ -196,6 +196,7 @@ fn lock_cache(cache: &SharedPixelCache) -> std::sync::MutexGuard<'_, DecodedPixe
 }
 
 pub enum ScreensaverWorkerMsg {
+    AlbumCovers { generation: u64, images: Vec<(String, PhotoPixels)> },
     SlideReady(DecodedSlide),
     NeighborReady { dir: NeighborDir, slide: DecodedSlide },
     PrefetchFinished { batch_gen: u64, keys: Vec<SlideKey>, cancelled: bool },
@@ -251,6 +252,9 @@ pub struct ScreensaverUiState {
     last_focus_mode: Option<FocusMode>,
     last_projected_settings: Option<ProjectedScreensaverSettings>,
     last_projected_albums: Option<Vec<ScreensaverAlbumView>>,
+    album_cover_paths: Vec<(String, PathBuf)>,
+    album_cover_generation: Arc<AtomicU64>,
+    album_covers: HashMap<String, Image>,
     last_projected_syncing: Option<bool>,
     last_service_poll: Instant,
     active_qr_session_id: Option<String>,
@@ -296,6 +300,9 @@ impl ScreensaverUiState {
             last_focus_mode: None,
             last_projected_settings: None,
             last_projected_albums: None,
+            album_cover_paths: Vec::new(),
+            album_cover_generation: Arc::default(),
+            album_covers: HashMap::new(),
             last_projected_syncing: None,
             last_service_poll: now - SERVICE_POLL_INTERVAL,
             active_qr_session_id: None,
@@ -769,6 +776,14 @@ impl ScreensaverUiState {
         let mut cached_status: Option<serde_json::Value> = None;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                ScreensaverWorkerMsg::AlbumCovers { generation, images } => {
+                    if setup_open && generation == self.album_cover_generation.load(Ordering::Acquire) {
+                        self.album_covers = images.into_iter()
+                            .map(|(id, pixels)| (id, Image::from_rgba8(pixels)))
+                            .collect();
+                        force_service_sync = true;
+                    }
+                }
                 ScreensaverWorkerMsg::PrefetchFinished {
                     batch_gen,
                     keys,
@@ -937,8 +952,9 @@ impl ScreensaverUiState {
 
         // 2. Keep SQLite album counts and focal scans off the tray gesture. Suppression,
         // worker draining and cleanup still run. Leave a refresh due on dismissal.
+        let release_covers = !setup_open && !self.album_cover_paths.is_empty();
         let sync_due =
-            dirty || force_service_sync || self.last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL;
+            release_covers || dirty || force_service_sync || self.last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL;
         if control_open && self.active_qr_session_id.is_none() {
             self.last_service_poll = Instant::now() - SERVICE_POLL_INTERVAL;
         } else if sync_due {
@@ -1057,6 +1073,41 @@ impl ScreensaverUiState {
         }
     }
 
+    // Thumbnails have a separate, short lifetime from the slideshow. Cap decoded storage at
+    // 12 × 320² RGBA pixels, cancel obsolete batches, and drop all covers on dismissal.
+    fn update_album_covers(&mut self, controller: &Arc<QuackApplianceController>, open: bool) {
+        let paths = if open {
+            controller.runtime().ctx.screensaver.album_cover_paths(12)
+        } else {
+            Vec::new()
+        };
+        if paths == self.album_cover_paths {
+            return;
+        }
+        let generation = self.album_cover_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.album_covers.clear();
+        self.album_cover_paths.clone_from(&paths);
+        if paths.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let dirty = controller.ui_dirty_flag();
+        let active = Arc::clone(&self.album_cover_generation);
+        controller.tokio_handle().spawn_blocking(move || {
+            let mut images = Vec::new();
+            for (id, path) in paths {
+                if active.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                if let Some(pixels) = decode_photo_path(&path, 320) {
+                    images.push((id, pixels));
+                }
+            }
+            let _ = tx.send(ScreensaverWorkerMsg::AlbumCovers { generation, images });
+            dirty.store(true, Ordering::Release);
+        });
+    }
+
     fn sync_from_service(
         &mut self,
         controller: &Arc<QuackApplianceController>,
@@ -1077,7 +1128,7 @@ impl ScreensaverUiState {
         if svc_active {
             if hidden_count > self.last_hidden_count {
                 self.undo_toast_flag.store(false, Ordering::Release);
-                screen.set_screensaver_toast("Photo hidden", true);
+                screen.set_screensaver_toast("Hidden from screen saver", true);
                 self.toast_until = Some(Instant::now() + Duration::from_secs(5));
             } else if hidden_count < self.last_hidden_count
                 || self.undo_toast_flag.swap(false, Ordering::AcqRel)
@@ -1112,6 +1163,7 @@ impl ScreensaverUiState {
             screen.set_screensaver_syncing(syncing);
         }
 
+        self.update_album_covers(controller, screen.get_quack_screensaver_setup_open());
         let static_ids: HashSet<&str> = svc.config().sources.iter().map(|s| s.id()).collect();
         let album_views: Vec<ScreensaverAlbumView> = albums
             .iter()
@@ -1136,6 +1188,9 @@ impl ScreensaverUiState {
                     id: a.id.clone(),
                     label: a.label.clone(),
                     photo_count: a.photo_count as i32,
+                    cover: if selected {
+                        self.album_covers.get(&a.id).cloned().unwrap_or_default()
+                    } else { Image::default() },
                     selected,
                     status: row_status,
                     removable,

@@ -14,7 +14,7 @@ struct DeviceLogsView: View {
     @Environment(\.quackStill) private var isStill
 
     @Bindable var coordinator: FlockCoordinator
-    private let homeId: String?
+    private let homeId: String
     @State private var selectedUnitId: String
     @State private var severityFilter: DeviceLogSeverityFilter = .all
     @State private var typeFilter: DeviceLogTypeFilter = .all
@@ -26,24 +26,14 @@ struct DeviceLogsView: View {
     @State private var loadError: String?
     @State private var loadGeneration: Int = 0
 
-    init(coordinator: FlockCoordinator, initialUnit: SavedUnit?, homeId: String? = nil) {
+    init(coordinator: FlockCoordinator, initialUnit: SavedUnit, homeId: String) {
         self.coordinator = coordinator
         self.homeId = homeId
-        let scoped = homeId.map { coordinator.unitStore.units(in: $0) } ?? coordinator.unitStore.savedUnits
-        let fallbackList = scoped.isEmpty ? coordinator.unitStore.savedUnits : scoped
-        let fallbackId = initialUnit?.id
-            ?? coordinator.unitStore.activeUnit.flatMap { active in fallbackList.contains(where: { $0.id == active.id }) ? active.id : nil }
-            ?? fallbackList.first?.id
-            ?? ""
-        _selectedUnitId = State(initialValue: fallbackId)
+        _selectedUnitId = State(initialValue: initialUnit.id)
     }
 
     private var savedUnits: [SavedUnit] {
-        if let homeId {
-            let scoped = coordinator.unitStore.units(in: homeId)
-            if !scoped.isEmpty { return scoped }
-        }
-        return coordinator.unitStore.savedUnits
+        coordinator.logDisplays(in: homeId)
     }
 
     private var selectedUnit: SavedUnit? {
@@ -51,7 +41,7 @@ struct DeviceLogsView: View {
     }
 
     private var filterTaskKey: String {
-        "\(selectedUnitId)|\(severityFilter.rawValue)|\(typeFilter.rawValue)|\(timeframe.rawValue)|\(searchText)"
+        "\(selectedUnit?.id ?? "")|\(severityFilter.rawValue)|\(typeFilter.rawValue)|\(timeframe.rawValue)|\(searchText)"
     }
 
     private var hasActiveFilters: Bool {
@@ -79,14 +69,14 @@ struct DeviceLogsView: View {
                                 Task { await loadLogs() }
                             }
                             .font(QuackFont.tabular(13, bold: true))
-                            .foregroundStyle(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
+                            .foregroundStyle(palette.warmAccent.color)
                         }
                         .padding(.vertical, 4)
                     }
                     .listRowBackground(palette.panel.color)
                 }
 
-                if let response {
+                if let response, selectedUnit != nil {
                     if response.items.isEmpty {
                         Section {
                             VStack(alignment: .center, spacing: 8) {
@@ -108,7 +98,7 @@ struct DeviceLogsView: View {
                                         searchText = ""
                                     }
                                     .font(QuackFont.tabular(13, bold: true))
-                                    .foregroundStyle(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
+                                    .foregroundStyle(palette.warmAccent.color)
                                     .padding(.top, 2)
                                 }
                             }
@@ -127,8 +117,6 @@ struct DeviceLogsView: View {
                                     logRow(item)
                                 }
                             }
-                        } header: {
-                            summaryHeader(for: response)
                         } footer: {
                             if response.truncated {
                                 Text("Showing the newest \(response.items.count) of \(response.totalMatched) matching events.")
@@ -151,7 +139,7 @@ struct DeviceLogsView: View {
                     .listRowBackground(palette.panel.color)
                 } else if selectedUnit == nil {
                     Section {
-                        Text("Pair a Quack display first to inspect its logs and voice traces.")
+                        Text("Connect to a display you own in this home to view its activity.")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
                             .padding(.vertical, 6)
@@ -161,8 +149,9 @@ struct DeviceLogsView: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
+            .quackReadingColumn()
         }
-        .navigationTitle("Logs")
+        .navigationTitle("Activity Log")
         .navigationBarTitleDisplayMode(.large)
         .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search events, providers, models…")
         .refreshable {
@@ -183,7 +172,7 @@ struct DeviceLogsView: View {
                 .accessibilityLabel("Refresh logs")
             }
         }
-        .onChange(of: selectedUnitId) { _, _ in
+        .onChange(of: filterTaskKey) { _, _ in
             response = nil
             loadError = nil
         }
@@ -200,9 +189,9 @@ struct DeviceLogsView: View {
 
     private var filterBarSection: some View {
         Section {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if savedUnits.count > 1, let unit = selectedUnit {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    if let unit = selectedUnit {
                         Menu {
                             ForEach(savedUnits) { candidate in
                                 Button {
@@ -216,38 +205,62 @@ struct DeviceLogsView: View {
                                 }
                             }
                         } label: {
-                            filterChipLabel(
-                                title: unit.friendlyName,
-                                systemImage: "display",
-                                active: false
-                            )
+                            HStack {
+                                Text(unit.friendlyName)
+                                    .font(QuackFont.title())
+                                    .foregroundStyle(palette.inkWhite.color)
+                                    .multilineTextAlignment(.leading)
+                                if savedUnits.count > 1 {
+                                    Image(systemName: "chevron.up.chevron.down").font(QuackFont.caption())
+                                }
+                            }
+                            .frame(minHeight: 44)
                         }
+                        .disabled(savedUnits.count < 2)
                     }
-
-                    severityMenu
-                    typeMenu
+                    Spacer(minLength: 0)
                     timeframeMenu
-
-                    if hasActiveFilters {
-                        Button {
-                            severityFilter = .all
-                            typeFilter = .all
-                            timeframe = .hour24
-                            searchText = ""
-                        } label: {
-                            filterChipLabel(
-                                title: "Clear",
-                                systemImage: "xmark",
-                                active: false
-                            )
-                        }
-                    }
                 }
-                .padding(.vertical, 2)
+                if let response { summaryHeader(for: response) }
+                QuackSegmentedTrack(
+                    items: [
+                        QuackSegmentItem(id: DeviceLogSeverityFilter.all, label: "All"),
+                        QuackSegmentItem(id: .warn, label: "Warnings"),
+                        QuackSegmentItem(id: .error, label: "Errors")
+                    ],
+                    selection: severityFilter,
+                    tone: .butter
+                ) { severityFilter = $0 }
+                DisclosureGroup {
+                    ViewThatFits(in: .horizontal) {
+                        HStack { severityMenu; typeMenu }
+                        VStack(alignment: .leading) { severityMenu; typeMenu }
+                    }
+                    .padding(.vertical, 8)
+                } label: {
+                    Text(extraFiltersLabel).font(QuackFont.subheadline())
+                }
+                if hasActiveFilters {
+                    Button("Clear filters") {
+                        severityFilter = .all
+                        typeFilter = .all
+                        timeframe = .hour24
+                        searchText = ""
+                    }
+                    .buttonStyle(.borderless)
+                    .frame(minHeight: 44)
+                }
             }
-            .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
-            .listRowBackground(Color.clear)
+            .padding(.vertical, 6)
         }
+        .listRowBackground(palette.panel.color)
+    }
+
+    private var extraFiltersLabel: String {
+        var labels: [String] = []
+        if ![.all, .warn, .error].contains(severityFilter) { labels.append(severityFilter.displayName) }
+        if typeFilter != .all { labels.append(typeFilter.displayName) }
+        return labels.isEmpty ? "More filters" : labels.joined(separator: " · ")
     }
 
     private var severityMenu: some View {
@@ -327,7 +340,7 @@ struct DeviceLogsView: View {
         active: Bool,
         accentColor: Color? = nil
     ) -> some View {
-        let defaultAccent = palette.id.isLight ? palette.panelAccent.color : palette.butter.color
+        let defaultAccent = palette.warmAccent.color
         let accent = accentColor ?? defaultAccent
         let shape = RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
         return HStack(spacing: 5) {
@@ -376,19 +389,18 @@ struct DeviceLogsView: View {
     private func summaryHeader(for res: DeviceLogsResponse) -> some View {
         let errs = res.counts.count(for: .error)
         let warns = res.counts.count(for: .warn)
-        let unitLabel = res.unitName.isEmpty ? (selectedUnit?.friendlyName ?? "Display") : res.unitName
         let countLabel = (res.truncated || res.totalMatched > res.items.count)
             ? "\(res.items.count) of \(res.totalMatched) shown"
             : "\(res.totalMatched) shown"
         return HStack(spacing: 8) {
-            Text("\(unitLabel) · \(countLabel)")
+            Text(countLabel).font(QuackFont.caption())
             Spacer()
             if errs > 0 {
-                Text("\(errs) err")
+                Text("\(errs) \(errs == 1 ? "error" : "errors")")
                     .foregroundStyle(QuackTokens.Semantic.danger.color)
             }
             if warns > 0 {
-                Text("\(warns) warn")
+                Text("\(warns) \(warns == 1 ? "warning" : "warnings")")
                     .foregroundStyle(QuackTokens.Semantic.warn.color)
             }
             if !res.gitSha.isEmpty && res.gitSha != "unknown" {
@@ -468,6 +480,7 @@ struct DeviceLogsView: View {
     private func loadLogs() async {
         loadGeneration &+= 1
         let gen = loadGeneration
+        let request = filterTaskKey
         guard let unit = selectedUnit else {
             response = nil
             loadError = nil
@@ -483,7 +496,7 @@ struct DeviceLogsView: View {
             search: searchText,
             limit: 200
         )
-        guard !Task.isCancelled, gen == loadGeneration else { return }
+        guard !Task.isCancelled, gen == loadGeneration, request == filterTaskKey else { return }
         isLoading = false
         switch result {
         case .success(let payload):
@@ -510,6 +523,56 @@ struct DeviceLogDetailView: View {
                 .ignoresSafeArea()
 
             List {
+                let steps = item.traceTimings
+                if let first = steps.first(where: { $0.id == "first_audio_ms" })
+                    ?? steps.first(where: { $0.id == "total_ms" }) ?? steps.first {
+                    Section {
+                        VStack(alignment: .leading, spacing: 7) {
+                            Text(unitName.isEmpty ? item.fullTimestampLabel : "\(unitName) · \(item.fullTimestampLabel)")
+                                .font(QuackFont.caption())
+                                .foregroundStyle(palette.idleInk.color)
+                            Text(first.formattedDuration)
+                                .font(QuackFont.largeTitle().monospacedDigit())
+                            Text(first.id == "first_audio_ms" ? "First audio" : first.label)
+                                .font(QuackFont.body())
+                        }
+                        .padding(.vertical, 8)
+                    }
+                    .listRowBackground(palette.panel.color)
+                }
+                let timings = steps
+                if !timings.isEmpty {
+                    let maxMs = max(1, timings.map(\.ms).max() ?? 1)
+                    Section("Voice Turn Timings") {
+                        ForEach(timings) { step in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(step.label)
+                                        .font(QuackFont.caption())
+                                        .foregroundStyle(palette.inkWhite.color)
+                                    Spacer()
+                                    Text(step.formattedDuration)
+                                        .font(QuackFont.tabular(12, bold: true))
+                                        .foregroundStyle(QuackTokens.Semantic.listeningCyan.color)
+                                }
+                                GeometryReader { geo in
+                                    let ratio = min(1.0, max(0.04, Double(step.ms) / Double(maxMs)))
+                                    let barShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.thumb, style: .continuous)
+                                    ZStack(alignment: .leading) {
+                                        barShape.fill(palette.trackBg.color)
+                                        barShape
+                                            .fill(QuackTokens.Semantic.listeningCyan.color.opacity(0.85))
+                                            .frame(width: geo.size.width * ratio)
+                                    }
+                                }
+                                .frame(height: 6)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                    .listRowBackground(palette.panel.color)
+                }
+
                 Section("Overview") {
                     detailRow(label: "Title", value: item.title)
                     HStack {
@@ -549,42 +612,9 @@ struct DeviceLogDetailView: View {
                     .listRowBackground(palette.panel.color)
                 }
 
-                let timings = item.traceTimings
-                if !timings.isEmpty {
-                    let maxMs = max(1, timings.map(\.ms).max() ?? 1)
-                    Section("Voice Turn Timings") {
-                        ForEach(timings) { step in
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Text(step.label)
-                                        .font(QuackFont.caption())
-                                        .foregroundStyle(palette.inkWhite.color)
-                                    Spacer()
-                                    Text(step.formattedDuration)
-                                        .font(QuackFont.tabular(12, bold: true))
-                                        .foregroundStyle(QuackTokens.Semantic.listeningCyan.color)
-                                }
-                                GeometryReader { geo in
-                                    let ratio = min(1.0, max(0.04, Double(step.ms) / Double(maxMs)))
-                                    let barShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.thumb, style: .continuous)
-                                    ZStack(alignment: .leading) {
-                                        barShape.fill(palette.trackBg.color)
-                                        barShape
-                                            .fill(QuackTokens.Semantic.listeningCyan.color.opacity(0.85))
-                                            .frame(width: geo.size.width * ratio)
-                                    }
-                                }
-                                .frame(height: 6)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-                    .listRowBackground(palette.panel.color)
-                }
-
                 let rows = item.sortedDetailRows
                 if !rows.isEmpty {
-                    Section("Details") {
+                    DisclosureGroup("Event details") {
                         ForEach(rows) { row in
                             if row.isMultiline {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -604,34 +634,42 @@ struct DeviceLogDetailView: View {
                     }
                     .listRowBackground(palette.panel.color)
                 }
+                Section {
+                    DisclosureGroup("Review before sharing") {
+                        Text("Review the full event for personal details before copying or sharing.")
+                            .font(QuackFont.subheadline())
+                            .foregroundStyle(palette.idleInk.color)
+                        Text(verbatim: item.prettyJSON)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .privacySensitive()
+                        Button {
+                            #if canImport(UIKit)
+                            UIPasteboard.general.string = item.prettyJSON
+                            #endif
+                            copiedNotice = true
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.6))
+                                copiedNotice = false
+                            }
+                        } label: {
+                            Label(copiedNotice ? "Copied" : "Copy JSON", systemImage: copiedNotice ? "checkmark" : "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                        ShareLink(item: item.prettyJSON) {
+                            Label("Share entry", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                .listRowBackground(palette.panel.color)
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
+            .quackReadingColumn()
         }
         .navigationTitle(item.type.singularLabel)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    #if canImport(UIKit)
-                    UIPasteboard.general.string = item.prettyJSON
-                    #endif
-                    copiedNotice = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.6))
-                        copiedNotice = false
-                    }
-                } label: {
-                    Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
-                }
-                .accessibilityLabel("Copy entry JSON")
-
-                ShareLink(item: item.prettyJSON) {
-                    Image(systemName: "square.and.arrow.up")
-                }
-                .accessibilityLabel("Share entry")
-            }
-        }
     }
 
     private func detailRow(label: String, value: String, monospaced: Bool = false) -> some View {

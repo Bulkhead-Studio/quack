@@ -204,7 +204,7 @@ struct QuackCompanionApp: App {
         .environment(\.quackPalette, activePalette)
         .environment(\.quackStill, activePalette.id == .night || reduceMotion)
         .preferredColorScheme(activePalette.id.isLight ? .light : .dark)
-        .tint(activePalette.id.isLight ? activePalette.panelAccent.color : activePalette.butter.color)
+        .tint(activePalette.warmAccent.color)
         .onOpenURL { url in
             handleIncomingURL(url)
         }
@@ -386,7 +386,7 @@ private struct RootAppView: View {
                 Label("Settings", systemImage: "gearshape.fill")
             }
         }
-        .tint(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
+        .tint(palette.warmAccent.color)
         .modifier(QuackTabBarMinimizeModifier())
     }
 }

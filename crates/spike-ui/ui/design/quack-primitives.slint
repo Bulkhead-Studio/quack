@@ -212,6 +212,8 @@ export component QuackPhotoCard inherits Rectangle {
 // 8px radius, 3px inset, 2px gap, 5px keys, selectable sky/butter/orange/cream fill + matching ink.
 export component QuackSegmentedTrack inherits Rectangle {
     in property <[QuackSegmentOption]> options: [];
+    // Use the stable name for tabs whose visible label includes a changing count.
+    in property <bool> name-by-id;
     in-out property <string> selected-id: "";
     // "sky" (YouTube, Climate Mode, Clock Face), "butter" (Sounds source/sort, Fan, Swing, Sleep),
     // "orange" (Scenes, Lyrics/Cover, Focus), or "cream".
@@ -282,7 +284,7 @@ export component QuackSegmentedTrack inherits Rectangle {
 
             seg-touch := TouchArea {
                 accessible-role: button;
-                accessible-label: opt.label;
+                accessible-label: root.name-by-id ? opt.id : opt.label;
                 accessible-checkable: true;
                 accessible-checked: parent.is-active;
                 accessible-action-default => {
@@ -300,13 +302,13 @@ export component QuackSegmentedTrack inherits Rectangle {
     }
 }
 
-// Reusable Nest-Hub-style push-down top band exposing its animated `inset-height` and keeping
-// children mounted across its 130ms exit transition (`visible: self.y > self.stack-offset - self.height`,
-// which reduces to `visible: y > -height` when `stack-offset == 0px`).
+// Animated docked band. Expose only the occupied height during entry and exit.
 export component QuackTopPushBar inherits Rectangle {
     in property <bool> shown: false;
     in property <length> bar-height: 70px;
     in property <length> stack-offset: 0px;
+    // A nonzero anchor reserves space below the app without displacing the header.
+    in property <length> bottom-edge: 0px;
     in property <bool> still: false;
     in property <color> bar-bg: Theme.panel;
     in property <color> bottom-rule-color: Theme.rule-top;
@@ -325,9 +327,10 @@ export component QuackTopPushBar inherits Rectangle {
     out property <length> inset-height: max(0px, root.bar-height + root.slide-offset-y);
 
     x: 0px;
-    y: root.stack-offset + root.slide-offset-y;
+    y: root.bottom-edge > 0px ? root.bottom-edge - root.inset-height
+        : root.stack-offset + root.slide-offset-y;
     height: root.bar-height;
-    visible: root.shown || self.y > root.stack-offset - self.height;
+    visible: root.shown || self.inset-height > 0px;
     background: root.bar-bg;
     clip: true;
 

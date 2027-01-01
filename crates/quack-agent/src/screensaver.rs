@@ -6306,6 +6306,18 @@ impl ScreensaverService {
         pb.scheduler.current_presentation().cloned()
     }
 
+    /// Read-only representatives from the same selected, deduplicated, privacy-filtered pool
+    /// used for playback. Never reserve a slide, fetch an asset, or mark a photo as shown.
+    pub fn album_cover_paths(&self, limit: usize) -> Vec<(String, PathBuf)> {
+        let pb = self.playback.lock().unwrap();
+        let mut seen = HashSet::new();
+        pb.scheduler.pool.iter()
+            .filter(|photo| !photo.asset_path.as_os_str().is_empty() && seen.insert(&photo.album_id))
+            .take(limit)
+            .map(|photo| (photo.album_id.clone(), photo.asset_path.clone()))
+            .collect()
+    }
+
     /// Targeted metadata-only focal point update for already-indexed photos: updates SQLite
     /// `photos` focal columns in a single transaction and refreshes the live in-memory
     /// `PhotoScheduler` pool and history (including `history[0]` / current slide) without
@@ -9690,6 +9702,23 @@ mod tests {
         assert!(svc.hydrate_neighbor_slide(missing).await.is_none());
         assert_eq!(svc.current_presentation(), Some(current));
         assert!(svc.dirty_shown.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn album_covers_follow_the_playable_pool_without_advancing_or_fetching() {
+        let dir = tempdir().unwrap();
+        let svc = indexed_portraits(dir.path());
+        let pres = svc.start(None, None, true, "classic", "alternate").unwrap().unwrap();
+        let slide = svc.hydrate_slide(pres, true, "classic").await.unwrap();
+        assert!(svc.album_cover_paths(0).is_empty());
+        let before = svc.current_presentation();
+        let covers = svc.album_cover_paths(8);
+        assert_eq!(covers.len(), 1);
+        assert_eq!(covers[0].0, "portraits");
+        assert!(covers[0].1.is_file());
+        assert_eq!(svc.current_presentation(), before);
+        svc.hide_current_slot_with_on_this_day("primary", true, "classic", "alternate", true).unwrap();
+        assert!(!svc.album_cover_paths(8).iter().any(|(_, path)| path == &slide.primary.asset_path));
     }
 
     #[test]

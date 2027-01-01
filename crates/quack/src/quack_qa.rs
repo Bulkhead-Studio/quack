@@ -2631,6 +2631,7 @@ impl QaDemoHomeAdapter {
                 json!({
                     "brightness": 200,
                     "supported_color_modes": ["color_temp", "rgb"],
+                    "color_mode": "color_temp",
                     "color_temp_kelvin": 3200,
                     "min_color_temp_kelvin": 2200,
                     "max_color_temp_kelvin": 5500,
@@ -2735,6 +2736,7 @@ impl HomeAdapter for QaDemoHomeAdapter {
                     entry.attributes["brightness"] = b.clone();
                 }
                 if let Some(k) = params.get("color_temp_kelvin").and_then(Value::as_u64) {
+                    entry.attributes["color_mode"] = json!("color_temp");
                     entry.attributes["color_temp_kelvin"] = json!(k.clamp(1500, 10000));
                 }
                 if let Some(rgb) = params.get("rgb_color").and_then(Value::as_array) {
@@ -2745,6 +2747,7 @@ impl HomeAdapter for QaDemoHomeAdapter {
                             .filter(|&v| v <= 255)
                             .collect();
                         if channels.len() == 3 {
+                            entry.attributes["color_mode"] = json!("rgb");
                             entry.attributes["rgb_color"] =
                                 json!([channels[0], channels[1], channels[2]]);
                         }

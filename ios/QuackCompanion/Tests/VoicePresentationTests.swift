@@ -11,11 +11,33 @@ import XCTest
 /// The fixture contains a paired display so automatic routing copy would actually appear.
 @MainActor
 final class VoicePresentationTests: XCTestCase {
+    func testDismissedVoiceActionCannotUndoANewRequest() async {
+        let voice = QuackVoiceController(isDemoMode: true)
+        let old = VoiceToolBadge(
+            id: "old", tool: "timer.set", isCompleted: true, timerLabel: "Tea",
+            undoPrompt: VoiceToolBadge.defaultUndoPrompt(for: "timer.set", timerLabel: "Tea")
+        )
+        XCTAssertTrue(voice.toolBadges.isEmpty)
+        let before = voice.outputCaption
+        await voice.undoToolBadge(old)
+        XCTAssertEqual(voice.outputCaption, before, "A stale badge falsely reported a cancelled timer")
+        XCTAssertTrue(voice.toolBadges.isEmpty)
+    }
+
+    func testVoiceColorRolesMatchRoomDisplay() {
+        for id in QuackPaletteID.allCases {
+            let colors = QuackTokens.palette(id)
+            XCTAssertEqual(colors.voiceColor(for: .listening), colors.coolAccent.color)
+            XCTAssertEqual(colors.voiceColor(for: .thinking), colors.warmAccent.color)
+            XCTAssertEqual(colors.voiceColor(for: .speaking), colors.speechAccent.color)
+        }
+    }
+
     func testPairedVoiceSheetShowsTalkInBothOrientations() async throws {
         let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .flatMap(\.windows).first { $0.isKeyWindow })
         let parent = try XCTUnwrap(window.rootViewController)
-        for size in [CGSize(width: 800, height: 1280), CGSize(width: 1280, height: 800)] {
+        for size in [CGSize(width: 390, height: 844), CGSize(width: 800, height: 1280), CGSize(width: 1280, height: 800)] {
             let view = QuackVoiceView(voice: QuackVoiceController(isDemoMode: true),
                                       onSyncHome: {}, onOpenLicenses: {})
                 .environment(\.quackPalette, QuackTokens.citrus)
@@ -48,7 +70,7 @@ final class VoicePresentationTests: XCTestCase {
             let pixels = try XCTUnwrap(image.cgImage)
             try VNImageRequestHandler(cgImage: pixels).perform([recognize])
             let labels = (recognize.results ?? []).compactMap { $0.topCandidates(1).first?.string.lowercased() }
-            XCTAssertTrue(labels.contains { $0.contains("talk") }, "\(size): \(labels)")
+            XCTAssertTrue(labels.contains { $0.contains("start talking") }, "\(size): \(labels)")
             XCTAssertFalse(labels.contains { $0.contains("kitchen") || $0.contains("nearby display") }, "\(size): \(labels)")
         }
     }

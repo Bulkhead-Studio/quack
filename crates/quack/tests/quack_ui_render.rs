@@ -113,10 +113,21 @@ fn count_bright_pixels(
 fn assert_bento_dock(image: &SharedPixelBuffer<Rgba8Pixel>) {
     let w = image.width() as usize;
     let y = image.height() as usize - 100;
-    // Sample inside the leading edge of each key, clear of icons and ripples.
-    assert_rgb(image, 52, y, [255, 218, 135]);
+    let leading = if w == 800 { 48 } else { 124 };
+    // The Home and Apps keys share one quiet surface. Only Voice has the orange fill.
+    assert_rgb(image, leading, y, [45, 41, 37]);
     assert_rgb(image, w * 35 / 100, y, [255, 129, 0]);
-    assert_rgb(image, w - 52, y, [99, 215, 239]);
+    assert_rgb(image, w - leading, y, [45, 41, 37]);
+}
+
+fn assert_timer_ink(image: &SharedPixelBuffer<Rgba8Pixel>, pause: (f32, f32), ink: [u8; 3]) {
+    let (x, y) = (pause.0 as usize, pause.1 as usize);
+    let count = |x0, x1, y0, y1| {
+        (y0..y1).flat_map(|row| (x0..x1).map(move |col| pixel_at(image, col, row)))
+            .filter(|p| [p.r, p.g, p.b] == ink).count()
+    };
+    assert!(count(x - 19, x + 19, y - 19, y + 19) > 60, "pause glyph needs contrast");
+    assert!(count(x - 246, x - 60, y - 17, y + 47) > 600, "countdown needs contrast");
 }
 
 fn assert_fullscreen_voice(image: &SharedPixelBuffer<Rgba8Pixel>, color: [u8; 3]) {
@@ -139,6 +150,21 @@ fn accessible_center(w: &impl Screen, label: &str, role: &str) -> (f32, f32) {
         .find(|el| el["label"] == label && el["role"] == role && el["enabled"] != false)
         .unwrap_or_else(|| panic!("missing {role}: {label}"));
     (el["center"][0].as_f64().unwrap() as f32, el["center"][1].as_f64().unwrap() as f32)
+}
+
+/// Simulate a live update before the scroll view has classified a short tap.
+fn refresh_during_press(w: &impl Screen, label: &str, role: &str, refresh: impl FnOnce()) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+
+    slint::platform::update_timers_and_animations();
+    let (x, y) = accessible_center(w, label, role);
+    let position = slint::LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    w.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+    refresh();
+    slint::platform::update_timers_and_animations();
+    w.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+    slint::platform::update_timers_and_animations();
 }
 
 fn expand_home_clock(w: &impl Screen) {
@@ -257,7 +283,7 @@ fn render_all<S: Screen>(w: &S) {
     assert_bento_dock(&idle_flip);
     expand_home_clock(w);
     let standby = render_and_save(w, &out_dir, "01b-clock-standby.png");
-    assert_rgb(&standby, 60, 140, [27,25,23]);
+    assert_rgb(&standby, 60, 168, [27,25,23]);
     assert!(count_bright_pixels(&standby, 60, 140, 1220, 660, 160) > 10_000);
     set_legacy_cast(w);
     let legacy_flip = w.window().take_snapshot().expect("Clock with legacy cast");
@@ -351,8 +377,9 @@ fn render_all<S: Screen>(w: &S) {
     w.set_sounds_controls_visible(false);
     w.set_sounds_fullbleed("Tiny Alien Underwater", &alien_sub, alien_img, true, "");
     let s10 = render_and_save(w, &out_dir, "10-sounds-alien-generated.png");
-    // Sample the sky badge just above the generated sparkle.
-    assert_rgb(&s10, 1226, 53, [99, 215, 239]);
+    let (x, y) = accessible_center(w, "Generated", "Text");
+    assert!(x > 1030.0 && y < 106.0);
+    assert!(count_bright_pixels(&s10, 1010, 32, 1254, 102, 186) > 440);
 
     w.clear_sounds_fullbleed();
     w.set_ha_configured(true);
@@ -740,13 +767,21 @@ fn render_sounds_feature(w: &impl Screen, out_dir: &Path, file: &str, size: (u32
     assert_eq!(pinned.try_recv().unwrap(), "dump-truck");
     assert!(taps.try_recv().is_err(), "the pin must not play the card beneath it");
 
-    // Keep the grid stable until Done and send exactly one change per selected filter.
+    // Only applying a draft can change the catalog. Keep filters silent.
     let (changes, events) = std::sync::mpsc::channel();
     let source = changes.clone();
     let sort = changes.clone();
     w.on_sounds_category_selected(move |id| changes.send(id).unwrap());
     w.on_sounds_source_cycled(move || source.send("source".to_owned()).unwrap());
     w.on_sounds_sort_cycled(move || sort.send("sort".to_owned()).unwrap());
+    tap("Filters");
+    tap("Nature");
+    tap("Cancel filters");
+    tap("Filters");
+    tap("Custom");
+    tap("Reset");
+    tap("Show sounds");
+    assert!(events.try_recv().is_err(), "cancelled and reset drafts must not change the catalog");
     tap("Filters");
     let sheet = if size.0 > size.1 {
         "15c-sounds-filters.png"
@@ -758,7 +793,7 @@ fn render_sounds_feature(w: &impl Screen, out_dir: &Path, file: &str, size: (u32
     tap("Custom");
     tap("A–Z");
     assert!(events.try_recv().is_err(), "filters apply together");
-    tap("Done");
+    tap("Show sounds");
     let mut applied: Vec<_> = events.try_iter().collect();
     applied.sort();
     assert_eq!(applied, ["animals", "sort", "source"]);
@@ -978,7 +1013,12 @@ fn render_jobs_progress_and_reactive_sound_tiles<S: Screen>(w: &S) {
         w.set_jobs(&[drawing, running_whale.clone(), ready_duck_cave.clone()]);
         let busy = render_and_save(w, &out_dir, filename);
         if page == "sounds-library" {
-            assert_rgb(&busy, 72, 144, [99, 215, 239]);
+            accessible_center(w, "Creating whale sound", "Text");
+            accessible_center(w, "Preparing sound", "Text");
+            accessible_center(w, "50%", "Text");
+            let active = pixel_at(&busy, 108, 396);
+            let inactive = pixel_at(&busy, 340, 396);
+            assert!(active.b > inactive.b + 80, "the progress bar should be half filled");
         }
         for y in 0..80 {
             assert_eq!(&idle.as_slice()[y*1280+1060..(y+1)*1280], &busy.as_slice()[y*1280+1060..(y+1)*1280],
@@ -1198,6 +1238,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         min_kelvin: 0,
         max_kelvin: 0,
         supports_rgb: false,
+        active_rgb: None,
         supports_position: false,
         percentage_step: 25,
         hvac_modes: vec![
@@ -1290,7 +1331,7 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
         "YouTube browse grid must render video thumbnails"
     );
     // The photo mask must reveal the shell at the first card's rounded corner.
-    assert_rgb(&s23, 24, 144, [36, 33, 30]);
+    assert_rgb(&s23, 24, 190, [36, 33, 30]);
     assert_rgb(&s23, 2, 798, [36, 33, 30]);
 
     // 24. 24-youtube-playing.png (16:9 dark video stage + warm-gold scrubber + glass transport)
@@ -1333,13 +1374,13 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     w.set_music_lyrics_open(false);
     w.set_page("airplay");
     let s25 = render_and_save(w, &out_dir, "25-airplay-app.png");
-    assert_rgb(&s25, 2, 2, [36, 33, 30]);
-    assert_rgb(&s25, 80, 200, [45, 41, 37]);
+    let tint = pixel_at(&s25, 2, 2);
+    assert!(tint.b > tint.r + 20, "the cover supplies a cool tint");
     assert_rgb(&s25, 2, 798, [36, 33, 30]);
 
     w.set_music_lyrics_open(true);
     let s25b = render_and_save(w, &out_dir, "25b-music-lyrics.png");
-    assert_rgb(&s25b, 2, 2, [36, 33, 30]);
+    assert_eq!(pixel_at(&s25b, 2, 2), tint, "lyrics preserve the album tint");
     assert!(
         count_bright_pixels(&s25b, 464, 140, 1180, 560, 140) > 1500,
         "Synced lyrics must render crisply on the right half in Lyrics mode"
@@ -1382,11 +1423,18 @@ fn render_v0_apps_and_calendar_glance<S: Screen>(w: &S) {
     let (x, y) = accessible_center(w, "Focus", "Button");
     lane_b_dispatch_tap(w.window(), x, y);
     let focus = render_and_save(w, &out_dir, "26b-focus.png");
-    // Check the active Night orange and the idle track clear of the button labels.
-    let (x, y) = accessible_center(w, "Sleep", "Button");
-    assert_rgb(&focus, x as usize + 66, y as usize, [84,52,38]);
-    let (x, y) = accessible_center(w, "Off", "Button");
-    assert_rgb(&focus, x as usize + 66, y as usize, [13,16,23]);
+    // The chosen Night row has a check and outline. Unselected options keep the same layout.
+    let (sx, sy) = accessible_center(w, "Sleep", "Button");
+    let (ox, oy) = accessible_center(w, "Off", "Button");
+    assert_eq!(sx, ox);
+    let highlight = |y: f32| {
+        (y as usize - 90..=y as usize + 90)
+            .flat_map(|y| (sx as usize - 200..=sx as usize + 440).map(move |x| (x, y)))
+            .map(|(x, y)| pixel_at(&focus, x, y))
+            .filter(|p| p.r == 182 && p.g == 209 && p.b == 217)
+            .count()
+    };
+    assert!(highlight(sy) > highlight(oy) + 240, "the Night selection must have a visible mark");
     w.set_quack_settings(&QuackSettingsView { clock_face: "flip".into(), ..Default::default() });
 
     // 27. 27-clock-calendar-glance.png (Flip Clock + optional Calendar Next-Event glance card)
@@ -1543,6 +1591,7 @@ fn render_voice_feedback() {
     let fb = prepared.fb_window().unwrap();
     let w = &prepared.screen;
     w.set_still(true);
+    Screen::set_clock(w, "07:24");
     Screen::set_state(w, "home");
     Screen::set_page(w, "wake-words");
     let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -1572,6 +1621,18 @@ fn render_voice_feedback() {
             w.set_wake_words_page(&page);
             slint::platform::update_timers_and_animations();
             w.window().take_snapshot().expect("wake phrase list");
+            let tap = |label| {
+                w.window().take_snapshot().expect("wake phrase actions");
+                let (x, y) = accessible_center(w, label, "Button");
+                lane_b_dispatch_tap(w.window(), x, y);
+            };
+            if lang == "en" {
+                tap("Hey Quack …");
+                render_and_save_at_size(w, &out, &format!("wake-manage-{orientation}.png"), size);
+                accessible_center(w, "Add a voice", "Button");
+                tap("Close");
+                assert!(toggles.borrow().is_empty());
+            }
             let (x, y) = accessible_center(w, "Okay Quack", "Checkbox");
             lane_b_dispatch_tap(w.window(), x, y);
             assert_eq!(toggles.take(), [("okay_quack".to_owned(), true)]);
@@ -1594,19 +1655,23 @@ fn render_voice_feedback() {
                 "{orientation} {lang}"
             );
             if lang == "en" {
-                let tap = |label| {
-                    w.window().take_snapshot().expect("wake phrase actions");
-                    let (x, y) = accessible_center(w, label, "Button");
-                    lane_b_dispatch_tap(w.window(), x, y);
-                };
                 tap("Hey Quack …");
                 tap("Delete wake word");
                 assert!(deleted.borrow().is_empty(), "first tap only asks for confirmation");
-                tap("Close");
+                render_and_save_at_size(w, &out, &format!("wake-delete-{orientation}.png"), size);
+                tap("Cancel");
                 tap("Hey Quack …");
                 tap("Delete wake word");
                 assert!(deleted.borrow().is_empty(), "closing forgets confirmation");
-                tap("Delete?");
+                // A refresh can reorder the list while the confirmation is open.
+                page.items.swap(0, 2);
+                w.set_wake_words_page(&page);
+                w.window().take_snapshot().unwrap();
+                let (tree, _) = w.qa_ui_tree();
+                if !tree["elements"].as_array().unwrap().iter().any(|el| el["label"] == "Delete") {
+                    tap("Delete wake word");
+                }
+                tap("Delete");
                 assert_eq!(deleted.take(), ["hey_quack"]);
                 assert!(toggles.borrow().is_empty(), "opening the menu must not toggle a phrase");
             }
@@ -1650,11 +1715,11 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
     let empty_page = save("29b-wake-words-empty.png", "33b-portrait-wake-words-empty.png");
     let empty_bg = pixel_at(&empty_page, 16, 200);
     assert_eq!((empty_bg.r, empty_bg.g, empty_bg.b), (36,33,30), "Empty Wake Words page background");
-    if portrait {
-        assert!(count_bright_pixels(&empty_page, 32, 116, 768, 280, 60) > 1_200);
-    } else {
-        assert!(count_bright_pixels(&empty_page, 48, 116, 1232, 280, 60) > 1_200);
-    }
+    let (cx, cy) = if portrait { (400, 640) } else { (640, 400) };
+    assert!(count_bright_pixels(&empty_page, cx - 180, cy - 220, cx + 180, cy, 90) > 1_200,
+        "the empty list explains how to start recording");
+    assert!(count_bright_pixels(&empty_page, cx - 160, cy + 90, cx + 160, cy + 210, 70) > 10_000,
+        "the record action must remain visible");
 
     // 30. 30-wake-enroll-step1.png (Localized 3-language Quack preset picker + Custom)
     let presets = vec![
@@ -1697,9 +1762,9 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
     let s30 = save("30-wake-enroll-step1.png", "34-portrait-wake-enroll-step1.png");
     if portrait {
         assert!(count_bright_pixels(&s30, 60, 360, 740, 920, 100) > 1500);
-        // The modal spans x=24..776 (width=min(760, 800-48)=752), with preset content ending at x=744.
+        // The modal spans x=34..766 with preset content ending at x=734.
         assert_eq!(
-            count_bright_pixels(&s30, 746, 505, 772, 705, 60),
+            count_bright_pixels(&s30, 740, 505, 760, 705, 60),
             0,
             "preset chips overflow the modal's right padding"
         );
@@ -1707,7 +1772,7 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
         assert!(count_bright_pixels(&s30, 300, 150, 980, 650, 120) > 1500);
     }
 
-    // 31. 31-wake-enroll-step2.png (Hands-free 4-take recorder with Mint gold wave & dots)
+    // 31. 31-wake-enroll-step2.png (Hands-free recorder with live input and one mark per take)
     w.set_wake_enroll(&WakeEnrollView {
         open: true,
         step: 2,
@@ -2027,6 +2092,11 @@ fn render_startup_welcome_for_size(
         frames.push(snap);
     }
 
+    image::save_buffer(
+        out_dir.join(format!("startup-{fw}x{fh}.png")), frames[1].as_bytes(),
+        fw, fh, image::ColorType::Rgba8,
+    ).expect("save full-resolution welcome mark");
+
     // Build 3x2 contact strip (2x box downsampled per panel, 8px #181a1f separator).
     let pw = (fw / 2) as usize;
     let ph = (fh / 2) as usize;
@@ -2198,14 +2268,29 @@ fn assert_music_transport(frame: &SharedPixelBuffer<Rgba8Pixel>) {
         assert!(px.r < 120 && px.g < 120);
     }
     assert_rgb(frame, left + 139, h - 65, [255, 218, 135]);
-    // Right-flanked Stop button (56x56 at x = w - 80, y = h - 92).
-    assert_rgb(frame, w - 72, h - 64, [26, 24, 22]);
-    assert!(count_bright_pixels(frame, w - 68, h - 80, w - 36, h - 48, 140) > 25);
+    // A separate Stop key stays in the trailing corner for every source.
+    assert_rgb(frame, w - 88, h - 64, [26, 24, 22]);
+    assert!(count_bright_pixels(frame, w - 78, h - 80, w - 46, h - 48, 140) > 25);
     for y in h - 16..h {
         for x in 0..w {
             assert_rgb(frame, x, y, [36, 33, 30]);
         }
     }
+}
+
+fn assert_sender_controls(w: &impl Screen, frame: &SharedPixelBuffer<Rgba8Pixel>) {
+    let (width, height) = (frame.width() as usize, frame.height() as usize);
+    accessible_center(w, "Control playback on the sender", "Text");
+    accessible_center(w, "Stop playback", "Button");
+    let (tree, _) = w.qa_ui_tree();
+    assert!(!tree["elements"].as_array().unwrap().iter().any(|e| {
+        matches!(e["label"].as_str(), Some("Previous track" | "Next track" | "Seek track position"))
+    }), "sender-only playback cannot expose remote actions");
+    assert_rgb(frame, width / 2, height - 65, [36, 33, 30]);
+    assert!(
+        count_bright_pixels(frame, width - 68, height - 80, width - 36, height - 48, 150) > 20,
+        "the local Stop action must remain visible"
+    );
 }
 
 fn render_airplay_landscape_and_mirror(w: &impl Screen, out_dir: &Path, cover: &Image) {
@@ -2234,8 +2319,8 @@ fn render_airplay_landscape_and_mirror(w: &impl Screen, out_dir: &Path, cover: &
     w.set_page("airplay");
 
     let land_closed = render_and_save(w, out_dir, "lane-a-airplay-landscape.png");
-    assert_rgb(&land_closed, 2, 2, [36, 33, 30]);
-    assert_rgb(&land_closed, 80, 220, [45, 41, 37]);
+    let tint = pixel_at(&land_closed, 2, 2);
+    assert!(tint.b > tint.r + 20 && tint.b <= 92, "album tint must be cool and dark");
     assert_music_transport(&land_closed);
     let toggles = std::rc::Rc::new(std::cell::Cell::new(0));
     let events = toggles.clone();
@@ -2263,9 +2348,7 @@ fn render_airplay_landscape_and_mirror(w: &impl Screen, out_dir: &Path, cover: &
     w.set_music_lyrics_open(false);
     w.set_music_control_target("");
     let land_no_remote = render_and_save(w, out_dir, "lane-a-airplay-landscape-noremote.png");
-    assert_rgb(&land_no_remote, 1100, 710, [36, 33, 30]);
-    accessible_center(w, "Stop playback", "Button");
-    assert!(count_bright_pixels(&land_no_remote, 1212, 720, 1244, 752, 150) > 20, "Stop remains available");
+    assert_sender_controls(w, &land_no_remote);
 
     // 2. MirrorTransport HLS controls with redesigned -10 / +10 icons in Landscape (1280x800).
     w.set_music(None);
@@ -2306,7 +2389,8 @@ fn render_airplay_portrait(w: &impl Screen, out_dir: &Path, cover: &Image) {
 
     let port_closed =
         render_and_save_at_size(w, out_dir, "lane-a-airplay-portrait.png", (800, 1280));
-    assert_rgb(&port_closed, 2, 2, [36, 33, 30]);
+    let tint = pixel_at(&port_closed, 2, 2);
+    assert!(tint.b > tint.r + 20 && tint.b <= 92, "portrait uses the same album tint");
     assert_music_transport(&port_closed);
     assert!(count_bright_pixels(&port_closed, 732, 1200, 764, 1232, 150) > 20, "Stop remains available");
 
@@ -2321,6 +2405,11 @@ fn render_airplay_portrait(w: &impl Screen, out_dir: &Path, cover: &Image) {
         count_bright_pixels(&port_lyrics, 56, 460, 744, 1060, 140) > 1500,
         "Portrait synced lyrics stage must render crisply"
     );
+
+    w.set_music_lyrics_open(false);
+    w.set_music_control_target("");
+    let sender = render_and_save_at_size(w, out_dir, "lane-a-airplay-portrait-noremote.png", (800, 1280));
+    assert_sender_controls(w, &sender);
 }
 
 // ---- Lane B Regression Tests (Bugs #3, #9, #10, #17, #18, #19, #20, #23) --------------------
@@ -2399,30 +2488,30 @@ fn lane_b_home_swipe_down_state_machine_both_orientations() {
         w.set_control_open(false);
         let _ = w.window().take_snapshot();
 
-        // 2. Expanded Home body swipe down -> hides controls/notifications WITHOUT opening tray.
+        // Expanded and compact clocks use the same single pull. A reversed drag cancels.
         w.invoke_reveal_clock_controls();
         let _ = w.window().take_snapshot();
         assert!(w.get_clock_controls_shown(), "{label}: controls revealed");
         lane_b_dispatch_swipe(w.window(), cx, 260.0, cx, 460.0, 10);
-        assert!(
-            !w.get_clock_controls_shown(),
-            "{label}: expanded Home body swipe-down must hide controls"
-        );
-        assert!(
-            !w.get_control_open(),
-            "{label}: expanded Home body swipe-down must NOT open tray yet"
-        );
-
-        // 3. Second body swipe down on now-idle Home -> opens Control Tray.
-        lane_b_dispatch_swipe(w.window(), cx, 260.0, cx, 460.0, 10);
-        assert!(
-            w.get_control_open(),
-            "{label}: second body swipe-down on idle Home must open Control Tray"
-        );
+        assert!(w.get_control_open(), "{label}: the first pull must open Controls");
         w.set_control_open(false);
         let _ = w.window().take_snapshot();
+        w.invoke_reveal_clock_controls();
+        use slint::LogicalPosition;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let position = LogicalPosition::new(cx, 260.0);
+        let button = PointerEventButton::Left;
+        w.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        w.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(cx, 424.0),
+        });
+        assert!(w.get_control_dragging());
+        w.window().dispatch_event(WindowEvent::PointerMoved { position });
+        w.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert!(!w.get_control_open() && !w.get_control_dragging());
+        assert!(w.get_clock_controls_shown(), "{label}: cancel preserves the dock");
 
-        // 4. Expanded Home top-tip strip swipe down (y <= 68) -> opens Control Tray directly.
+        // The bezel pull works even with the dock open.
         w.invoke_reveal_clock_controls();
         let _ = w.window().take_snapshot();
         assert!(w.get_clock_controls_shown(), "{label}: controls revealed again");
@@ -2787,7 +2876,7 @@ fn lane_b_weather_overview_and_daily_view_both_orientations() {
         Screen::set_still(w, true);
         Screen::set_night(w, false, "", false);
 
-        let (x, y) = accessible_center(w, "5 days", "Button");
+        let (x, y) = accessible_center(w, "7 days", "Button");
         lane_b_dispatch_tap(w.window(), x, y);
         let overview_snap = w.window().take_snapshot().expect("daily overview");
         assert!(count_diff(&hourly_snap, &overview_snap, 10) > 1_000, "{orient}: forecast did not change");
@@ -2804,6 +2893,17 @@ fn lane_b_weather_overview_and_daily_view_both_orientations() {
             &out_dir.join(format!("lane-b-weather-daily-{orient}.png")),
         )
         .expect("save weather daily png");
+
+        // Location is a temporary choice. It must not reset the selected date or range.
+        let (x, y) = accessible_center(w, "Location", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        accessible_center(w, "Ask Quack", "Button");
+        accessible_center(w, "Open companion", "Button");
+        save_png(w, &out_dir.join(format!("weather-location-{orient}.png"))).unwrap();
+        let (x, y) = accessible_center(w, "Close", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        let restored_detail = w.window().take_snapshot().unwrap();
+        assert!(count_diff(&daily_snap, &restored_detail, 4) < 500, "{orient}: Location lost the selected day");
 
         // Tapping top-left Back to Weather chevron returns to Weather overview (never exits Weather).
         lane_b_dispatch_tap(w.window(), 48.0, 42.0);
@@ -2871,18 +2971,16 @@ fn lane_b_volume_hud_muted_render() {
     save_png(w, &out_dir.join("lane-b-volume-hud-muted-landscape.png"))
         .expect("save volume hud muted png");
 
-    // Bar track sits at y=41..47, x=76..1148. With Muted (fill=0), zero bright white fill pixels.
-    let fill_bright = count_bright_pixels(&snap_muted, 80, 41, 1140, 47, 180);
-    assert_eq!(
-        fill_bright, 0,
-        "VolumeHud bar must be completely empty when muted, found {fill_bright} bright px"
-    );
-    // Right readout ("Muted") must render visible bright pixels inside x=1160..1260, y=20..68.
-    let readout_bright = count_bright_pixels(&snap_muted, 1160, 20, 1260, 68, 120);
-    assert!(
-        readout_bright > 120,
-        "VolumeHud 'Muted' readout must render clearly, got {readout_bright} bright px"
-    );
+    // The centered rail is completely empty, with a legible muted label beside it.
+    let rail = |frame: &SharedPixelBuffer<Rgba8Pixel>| {
+        (30..40).flat_map(|y| (460..900).map(move |x| pixel_at(frame, x, y)))
+            .filter(|p| p.b > 160 && p.g > 150 && p.r < 130).count()
+    };
+    assert_eq!(rail(&snap_muted), 0);
+    let readout_bright = count_bright_pixels(&snap_muted, 944, 10, 1050, 60, 120);
+    assert!(readout_bright > 120, "Muted must be legible beside the track");
+    Screen::set_volume_hud(w, 90, false);
+    assert!(rail(&w.window().take_snapshot().unwrap()) > 2400, "live volume must fill the rail");
 
     // 2. level == 0 even with muted=false must also render identical Muted HUD (never "1").
     Screen::set_volume_hud(w, 0, false);
@@ -2912,12 +3010,19 @@ fn lane_b_conversations_states_both_orientations() {
     let saves = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let changes = saves.clone();
     Screen::on_save_chat_toggled(w, move |on| changes.borrow_mut().push(on));
-    let change_saving = |expected: bool| {
+    let cleared = std::rc::Rc::new(std::cell::Cell::new(false));
+    let event = cleared.clone();
+    Screen::on_chat_clear(w, move || event.set(true));
+    let tap = |label: &str| {
+        w.window().take_snapshot().unwrap();
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    let change_saving = || {
         let (x, y) = accessible_center(w, "Save conversations on this device", "Switch");
         lane_b_dispatch_tap(w.window(), x - 200.0, y);
         assert!(saves.borrow().is_empty(), "tapping privacy copy must not change saving");
         lane_b_dispatch_tap(w.window(), x, y);
-        assert_eq!(saves.take(), [expected]);
     };
     let mut history = History::in_memory();
     history.push(
@@ -2971,7 +3076,10 @@ fn lane_b_conversations_states_both_orientations() {
             "{orient}: chat off state must render empty prompt and enable-history action"
         );
 
-        change_saving(true);
+        change_saving();
+        assert_eq!(saves.take(), [true]);
+        w.set_save_chat(true);
+        save_png(w, &out_dir.join(format!("lane-b-chat-empty-{orient}.png"))).unwrap();
 
         // 2. History ON — Session list view (3 distinct session cards).
         w.set_save_chat(true);
@@ -2995,12 +3103,29 @@ fn lane_b_conversations_states_both_orientations() {
             "{orient}: session list must render distinct session cards"
         );
 
-        change_saving(false);
+        change_saving();
+        assert!(saves.borrow().is_empty());
+        save_png(w, &out_dir.join(format!("lane-b-chat-disable-{orient}.png"))).unwrap();
+        tap("Cancel");
+        assert!(saves.borrow().is_empty(), "cancel must leave saving enabled");
+        tap("Clear conversations");
+        save_png(w, &out_dir.join(format!("lane-b-chat-clear-{orient}.png"))).unwrap();
+        assert!(!cleared.get());
+        tap("Cancel");
+        assert!(!cleared.get());
+        tap("Clear conversations");
+        tap("Clear all");
+        assert!(cleared.replace(false));
+        assert!(saves.borrow().is_empty(), "clearing history does not disable saving");
+        change_saving();
+        assert!(saves.borrow().is_empty());
+        tap("Stop & delete");
+        assert_eq!(saves.take(), [false]);
+        assert!(!cleared.get());
 
         // 3. History ON — Open single session thread (session "0" with 2 exchanges).
-        w.set_chat_open_session_title("What's the weather like this afternoon?".into());
-        w.set_chat_open_session_meta("Today · 08:15 · 2 turns".into());
-        w.set_chat_open_session_id("0".into());
+        tap("Open conversation What's the weather like this afternoon?");
+        assert_eq!(w.get_chat_open_session_id().as_str(), "0");
         let thread_snap = w.window().take_snapshot().expect("chat thread snap");
         save_png(w, &out_dir.join(format!("lane-b-chat-thread-{orient}.png")))
             .expect("save chat thread png");
@@ -3023,6 +3148,95 @@ fn lane_b_conversations_states_both_orientations() {
             "chat",
             "{orient}: left-edge swipe in open session must remain on Conversations"
         );
+
+        // Without Talk the header is shorter. A pull from the bezel and a tap
+        // on Back must each reach their own control at the same x coordinate.
+        Screen::on_shell_history(w, |page, direction, _| {
+            if page == "chat" && direction == -1 { "quack-settings".into() }
+            else { String::new() }
+        });
+        Screen::set_quack_voice_configured(w, false);
+        w.window().take_snapshot().unwrap();
+        let (x, _) = accessible_center(w, "Back", "Button");
+        lane_b_dispatch_swipe(w.window(), x, 20.0, x, 220.0, 10);
+        assert!(w.get_control_open(), "{orient}: a bezel pull must open the tray");
+        w.set_control_open(false);
+        tap("Back");
+        assert_eq!(w.get_page().as_str(), "quack-settings", "{orient}: Back under the bezel");
+        Screen::set_quack_voice_configured(w, true);
+    }
+}
+
+#[test]
+fn sound_player_pin_replay_and_categories_in_both_orientations() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    let packs = sounds_library_fixture(&repo_root());
+    let photos = repo_root().join("crates/spike-ui/fixtures/sounds");
+    let art = load_rgba_png(&photos.join("mallard-duck.png"));
+    Screen::set_still(w, true);
+    Screen::set_state(w, "home");
+    Screen::set_page(w, "sounds-library");
+    let tap = |name: &str| {
+        let (x, y) = accessible_center(w, name, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    let no_confirmation = || {
+        let (tree, _) = w.qa_ui_tree();
+        assert!(!tree["elements"].as_array().unwrap().iter()
+            .any(|el| el["label"] == "Saved to Pinned" || el["label"] == "Removed from Pinned"));
+    };
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("sounds-{orientation}-{name}.png"), size,
+        );
+        Screen::set_sounds_library_filters(w, "all", "Sort: Recent", "Pinned");
+        Screen::set_sounds_library_packs(w, &packs[..2]);
+        capture("pinned");
+        let (_, y) = accessible_center(w, "Unpin Dump Truck", "Button");
+        assert!(y < 200.0, "save indicators should clear the caption");
+        Screen::set_sounds_library_packs(w, &[]);
+        capture("empty");
+        accessible_center(w, "No pinned sounds", "Text");
+        tap("See all sounds");
+        Screen::set_sounds_library_filters(w, "all", "Sort: Recent", "All packs");
+        Screen::set_sounds_library_packs(w, &packs);
+        Screen::set_sounds_pinned(w, true);
+        Screen::set_sounds_visual_key(w, "mallard-duck");
+        Screen::set_sounds_controls_visible(w, false);
+        Screen::set_sounds_fullbleed(w, "Mallard Duck", "Утка-кряква · ברווז בר", art.clone(), false, "");
+        capture("far");
+        no_confirmation();
+        Screen::set_sounds_controls_visible(w, true);
+        capture("controls");
+        accessible_center(w, "Unpin", "Button");
+        tap("Unpin");
+        no_confirmation();
+        Screen::set_sounds_pinned(w, false);
+        slint::platform::update_timers_and_animations();
+        accessible_center(w, "Removed from Pinned", "Text");
+        tap("Pin");
+        Screen::set_sounds_pinned(w, true);
+        capture("saved");
+        accessible_center(w, "Saved to Pinned", "Text");
+        Screen::set_sounds_visual_key(w, "mallard-duck-2");
+        slint::platform::update_timers_and_animations();
+        no_confirmation();
+        tap("Replay");
+        capture("replay");
+        accessible_center(w, "Replaying", "Text");
+        Screen::set_sounds_visual_key(w, "alien-underwater");
+        Screen::set_sounds_controls_visible(w, false);
+        let alien = load_rgba_png(&photos.join("alien-underwater.png"));
+        Screen::set_sounds_fullbleed(w, "Tiny Alien Underwater", "", alien, true, "");
+        capture("generated");
+        let (x, y) = accessible_center(w, "Generated", "Text");
+        assert!(x > size.0 as f32 * 0.7 && y < 110.0);
+        Screen::clear_sounds_fullbleed(w);
+        slint::platform::update_timers_and_animations();
     }
 }
 
@@ -3221,7 +3435,7 @@ fn check_sounds_overlay_and_tray(
 }
 
 #[test]
-fn lane_3_home_presence_swipe_down_race_stays_hidden() {
+fn lane_3_home_presence_manual_expand_and_tray_pull_race() {
     use quack::settings::FirstStart;
     use quack::ui::backlight::WakeSource;
     use quack::ui::screen::{ScreenOptions, Ui, UiOptions};
@@ -3300,13 +3514,11 @@ fn lane_3_home_presence_swipe_down_race_stays_hidden() {
             "{label}: initial presence approach on idle Home must reveal controls"
         );
 
-        // 2. User swipes down on Home while near -> hides notifications/controls & latches suppression.
-        lane_b_dispatch_swipe(w.window(), cx, 260.0, cx, 460.0, 10);
-        assert!(
-            !w.get_clock_controls_shown(),
-            "{label}: swipe-down on expanded Home must hide notifications/controls"
-        );
-        assert!(!w.get_control_open(), "{label}: swipe-down on expanded Home must not open tray");
+        // The expand key now owns manual hide and the existing presence suppression.
+        let _ = w.window().take_snapshot();
+        expand_home_clock(w);
+        assert!(!w.get_clock_controls_shown(), "{label}: expand must hide the dock");
+        assert!(!w.get_control_open());
         assert_eq!(
             w.get_clock_controls_hide_cooldown(),
             8,
@@ -3332,7 +3544,7 @@ fn lane_3_home_presence_swipe_down_race_stays_hidden() {
         slint::platform::update_timers_and_animations();
         assert!(
             !w.get_clock_controls_shown(),
-            "{label}: IR flutter + WakeSource::Presence after swipe-down must NOT re-popup controls"
+            "{label}: IR flutter + WakeSource::Presence after manual hide must NOT re-popup controls"
         );
 
         // 4. Staying near past cooldown expiry keeps presence suppressed until user leaves.
@@ -3374,7 +3586,8 @@ fn lane_3_home_presence_swipe_down_race_stays_hidden() {
         );
 
         // 6. Walking away DURING cooldown clears suppression once the 1s timer expires.
-        lane_b_dispatch_swipe(w.window(), cx, 260.0, cx, 460.0, 10);
+        let _ = w.window().take_snapshot();
+        expand_home_clock(w);
         assert!(!w.get_clock_controls_shown());
         w.set_quack_auto_presence(&far);
         slint::platform::update_timers_and_animations();
@@ -3604,6 +3817,7 @@ fn lane_3_home_back_and_forward_swipes_never_leave_home() {
 fn voice_unconfigured_home_and_settings_render_clearly() {
     let out_dir = PathBuf::from(
         std::env::var("QUACK_VOICE_SETUP_OUT")
+            .or_else(|_| std::env::var("QUACK_UI_QA_DIR"))
             .unwrap_or_else(|_| "/tmp/quack-voice-setup-proof".into()),
     );
     let _ = std::fs::create_dir_all(&out_dir);
@@ -3641,7 +3855,7 @@ fn voice_unconfigured_home_and_settings_render_clearly() {
         // Tapping the unconfigured voice tile opens Phone Companion.
         let before = companion_opens.get();
         let tap_x = (size.0 / 2) as f32;
-        let tap_y = (size.1 - 166) as f32;
+        let tap_y = (size.1 - 100) as f32;
         let pos = slint::LogicalPosition::new(tap_x, tap_y);
         w.window()
             .dispatch_event(slint::platform::WindowEvent::PointerPressed {
@@ -3668,6 +3882,16 @@ fn voice_unconfigured_home_and_settings_render_clearly() {
             size,
         );
         accessible_center(&w, "Set up Voice in Phone Companion", "Text");
+        let (x, y) = accessible_center(&w, "Set up Voice on phone", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert_eq!(companion_opens.get(), before + 2);
+
+        w.set_state("error".into());
+        render_and_save_at_size(&w, &out_dir, &format!("voice-setup-{label}.png"), size);
+        let (x, y) = accessible_center(&w, "Pair a phone", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert_eq!(companion_opens.get(), before + 3);
+        w.set_state("home".into());
 
         // Once configured, the Home setup pill disappears cleanly.
         w.set_quack_voice_configured(true);
@@ -3677,7 +3901,7 @@ fn voice_unconfigured_home_and_settings_render_clearly() {
         assert_bento_dock(&img_ok);
         assert_ne!(img_ok.as_bytes(), img.as_bytes(), "voice setup label must update");
         lane_b_dispatch_tap(w.window(), tap_x, tap_y);
-        assert_eq!(companion_opens.get(), before + 1, "configured voice must not open setup");
+        assert_eq!(companion_opens.get(), before + 3, "configured voice must not open setup");
     }
 }
 
@@ -3715,15 +3939,17 @@ fn render_setup_qr_portrait_800x1280() {
     Screen::set_page(w, "setup");
 
     let img = render_and_save_at_size(w, &out_dir, "29-setup-qr-portrait.png", (800, 1280));
-    // Centered white QR plate sits at x=240..560, y=168..488 -> top border at y=170 must be pure white.
-    let plate_corner = pixel_at(&img, 400, 176);
-    assert!(
-        plate_corner.r > 240 && plate_corner.g > 240 && plate_corner.b > 240,
-        "Portrait setup QR card must have crisp white plate around QR ({plate_corner:?})"
-    );
-    // Wrapped instructions below QR (y=520..820) and action button at bottom must be visible without right clipping.
-    assert!(count_bright_pixels(&img, 40, 520, 760, 960, 110) > 800);
-    assert!(count_bright_pixels(&img, 200, 1100, 600, 1220, 110) > 150);
+    // The 340px plate begins at y=122. Keep all four margins white and
+    // verify that the modules in the center are still black and white.
+    for (x, y) in [(400, 128), (236, 292), (564, 292), (400, 456)] {
+        assert_rgb(&img, x, y, [255, 255, 255]);
+    }
+    assert_rgb(&img, 400, 140, [0, 0, 0]);
+    assert_rgb(&img, 400, 150, [255, 255, 255]);
+    // Instructions, network, and Later all fit without sharing a text baseline.
+    assert!(count_bright_pixels(&img, 40, 575, 760, 1120, 110) > 800);
+    assert!(count_bright_pixels(&img, 32, 1154, 500, 1248, 110) > 150);
+    assert!(count_bright_pixels(&img, 544, 1154, 768, 1248, 110) > 150);
 }
 
 #[test]
@@ -4013,13 +4239,13 @@ fn screensaver_clock_never_double_renders_with_home_clock_during_fade() {
             "landscape",
             (1280u32, 800u32),
             (360usize, 260usize, 920usize, 520usize),
-            (200usize, 670usize, 242usize, 754usize),
+            (40usize, 645usize, 254usize, 705usize),
         ),
         (
             "portrait",
             (800u32, 1280u32),
             (180usize, 300usize, 620usize, 980usize),
-            (200usize, 1150usize, 242usize, 1238usize),
+            (40usize, 1120usize, 244usize, 1164usize),
         ),
     ] {
         w.set_still(false);
@@ -4162,20 +4388,20 @@ fn render_centered_weather_fallback_ha_and_dialogs() {
         "Weather fallback must render centered recovery card in portrait"
     );
 
-    // 2. Home Assistant repair/unlink page centers cleanly in landscape and stays on-screen in portrait.
+    // 2. A display with no link has a single setup action in both orientations.
     Screen::set_ha_configured(w, false);
     Screen::set_page(w, "ha");
     w.window().set_size(slint::PhysicalSize::new(1280, 800));
     let ha_land = render_and_save_at_size(w, &out_dir, "ux-ha-landscape.png", (1280, 800));
     assert!(
-        count_bright_pixels(&ha_land, 220, 20, 420, 110, 115) > 80,
-        "HA page header must span centered left side (x=220..420), not sit shifted right to x=424"
+        count_bright_pixels(&ha_land, 40, 8, 260, 88, 115) > 80,
+        "Home Assistant title must sit in the standard header"
     );
     w.window().set_size(slint::PhysicalSize::new(800, 1280));
     let ha_port = render_and_save_at_size(w, &out_dir, "ux-ha-portrait.png", (800, 1280));
     assert!(
-        count_bright_pixels(&ha_port, 520, 1120, 720, 1270, 115) > 120,
-        "HA Unlink button must stay visible inside 800px portrait viewport"
+        count_bright_pixels(&ha_port, 216, 1152, 584, 1242, 90) > 5_000,
+        "Set up must stay visible inside the portrait viewport"
     );
 
     // 3. Landscape New Timer dialog + Undo toast must be centered around x=640 (not x=828).
@@ -4413,7 +4639,7 @@ fn wave1_unified_top_push_inset_and_volume_drag_rescue() {
     let _ = w.window().take_snapshot().expect("standby full-voice snap");
     assert_eq!(Screen::get_qa_top_push_inset(w), 70.0);
 
-    // Other apps use the docked 112px top voice bar cleanly stacked under VolumeHud (64 + 112 = 176px).
+    // Settings reserves the top edge for volume and the bottom edge for voice.
     Screen::set_page(w, "quack-settings");
     let _ = w.window().take_snapshot().expect("stacked snap");
     assert!(
@@ -4421,11 +4647,9 @@ fn wave1_unified_top_push_inset_and_volume_drag_rescue() {
         "stacked VolumeHud inset must compact to 64px, got {}",
         Screen::get_qa_volume_hud_inset(w)
     );
-    assert!(
-        (Screen::get_qa_top_push_inset(w) - 176.0).abs() < 0.5,
-        "stacked top-push-inset must equal 64 + 112 = 176px, got {}",
-        Screen::get_qa_top_push_inset(w)
-    );
+    assert_eq!(Screen::get_qa_top_push_inset(w), 64.0);
+    assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+    assert!(accessible_center(w, "Voice bar", "Button").1 > 700.0);
 
     Screen::set_page(w, "home");
 
@@ -4516,31 +4740,42 @@ fn render_bento_shell_reference_states() {
         timer("cookies", "Cookies", "11:30"),
     ];
     Screen::set_calendar_glance(w, true, "Pediatrician", "Tomorrow 09:30");
-    Screen::set_jobs(
-        w,
-        &[
-            JobCardView {
-                id: "whale".into(),
-                kind: "sounds.create".into(),
-                label: "Creating whale sound".into(),
-                status: "running".into(),
-                stage: "50%".into(),
-                action_label: String::new(),
-                error: String::new(),
-                progress: 0.5,
-            },
-            JobCardView {
-                id: "cave".into(),
-                kind: "sounds.create".into(),
-                label: "Duck in a cave".into(),
-                status: "ready".into(),
-                stage: "Ready".into(),
-                action_label: "Play".into(),
-                error: String::new(),
-                progress: 1.0,
-            },
-        ],
-    );
+    let jobs = [
+        JobCardView {
+            id: "whale".into(),
+            kind: "sounds.create".into(),
+            label: "Creating whale sound".into(),
+            status: "running".into(),
+            stage: "50%".into(),
+            action_label: String::new(),
+            error: String::new(),
+            progress: 0.5,
+        },
+        JobCardView {
+            id: "cave".into(),
+            kind: "sounds.create".into(),
+            label: "Duck in a cave".into(),
+            status: "ready".into(),
+            stage: "Ready".into(),
+            action_label: "Play".into(),
+            error: String::new(),
+            progress: 1.0,
+        },
+        JobCardView {
+            id: "spaceship".into(),
+            kind: "canvas.image".into(),
+            label: "Spaceship".into(),
+            status: "failed".into(),
+            stage: String::new(),
+            action_label: String::new(),
+            error: "Network timeout".into(),
+            progress: 0.0,
+        },
+    ];
+    Screen::set_jobs(w, &jobs[..2]);
+    let retries = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let retried = retries.clone();
+    Screen::on_job_retry_clicked(w, move |id| retried.borrow_mut().push(id));
     Screen::set_music(
         w,
         Some(&MusicView {
@@ -4571,21 +4806,7 @@ fn render_bento_shell_reference_states() {
         memory_badge: "On this day".into(),
         ..Default::default()
     };
-    let button_center = |label: &str| {
-        let (tree, _) = w.qa_ui_tree();
-        let el = tree["elements"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| {
-                item["label"] == label && item["role"] == "Button" && item["enabled"] != false
-            })
-            .unwrap_or_else(|| panic!("missing touch target {label}"));
-        (
-            el["center"][0].as_f64().unwrap() as f32,
-            el["center"][1].as_f64().unwrap() as f32,
-        )
-    };
+    let button_center = |label: &str| accessible_center(w, label, "Button");
     let tap_button = |label: &str| {
         let (x, y) = button_center(label);
         lane_b_dispatch_tap(w.window(), x, y);
@@ -4614,6 +4835,15 @@ fn render_bento_shell_reference_states() {
         Screen::set_music(w, None);
         Screen::set_quack_timer_rows(w, &timers);
         w.set_standby(false);
+        let _ = w.window().take_snapshot();
+        let mut replacement = timers.clone();
+        replacement[0].id = "replacement".into();
+        refresh_during_press(w, "Pause", "Button", || {
+            Screen::set_quack_timer_rows(w, &replacement);
+            let _ = w.window().take_snapshot();
+        });
+        assert!(timer_calls.borrow().is_empty(), "do not pause a replacement timer");
+        Screen::set_quack_timer_rows(w, &timers);
         for (palette, background) in [
             ("citrus", [36, 33, 30]),
             ("alabaster", [235, 231, 220]),
@@ -4624,6 +4854,12 @@ fn render_bento_shell_reference_states() {
             assert_rgb(&home, 2, 2, background);
             let (x, y) = button_center("Open Timers");
             assert!(y < 126.0 && x > size.0 as f32 / 2.0, "timer belongs in the status row");
+            let expected = match palette {
+                "alabaster" => [43, 36, 16],
+                "lagoon" => [141, 228, 196],
+                _ => [255, 218, 135],
+            };
+            assert_timer_ink(&home, button_center("Pause"), expected);
             let h = size.1 as usize;
             let width = size.0 as usize;
             let (left, top) = if orientation == "portrait" { (36, h / 2) } else { (width / 2 + 18, 128) };
@@ -4636,6 +4872,10 @@ fn render_bento_shell_reference_states() {
         capture("tray-controls");
         tap_button("Updates");
         capture("tray-updates");
+        refresh_during_press(w, "Add one minute to Pasta", "Button", || {
+            Screen::set_quack_timer_rows(w, &replacement);
+        });
+        Screen::set_quack_timer_rows(w, &timers);
         tap_button("Add one minute to Pasta");
         tap_button("Dismiss Cookies");
         tap_button("Close tray");
@@ -4648,7 +4888,54 @@ fn render_bento_shell_reference_states() {
         );
         assert_eq!(cancellations.take(), ["cookies"]);
         Screen::set_quack_timer_rows(w, &[]);
+        Screen::set_jobs(w, &jobs);
+        Screen::set_calendar_glance(w, false, "", "");
+        tap_button("Control Tray");
+        tap_button("Updates");
+        capture("tray-tasks");
+        let check_dismiss_only = || {
+            button_center("Dismiss Spaceship");
+            assert!(!w.qa_ui_tree().0["elements"].as_array().unwrap().iter().any(|e| {
+                e["role"] == "Button" && e["label"] == "Retry Spaceship"
+            }), "a failed job without a retry action can only be dismissed");
+        };
+        button_center("Play Duck in a cave");
+        check_dismiss_only();
+        tap_button("Spaceship");
+        capture("tasks-sheet");
+        check_dismiss_only();
+        // Supply an explicit retry callback for the replacement and held-press tests.
+        let mut retryable = jobs.clone();
+        retryable[2].action_label = "Retry".into();
+        let mut long_list = retryable.to_vec();
+        long_list.extend((0..9).map(|i| JobCardView {
+            id: format!("drawing-{i}"),
+            label: format!("Drawing {i}"),
+            ..retryable[2].clone()
+        }));
+        Screen::set_jobs(w, &long_list);
+        refresh_during_press(w, "Retry Spaceship", "Button", || {
+            long_list.remove(2);
+            Screen::set_jobs(w, &long_list);
+        });
+        assert!(retries.borrow().is_empty(), "do not retry a different task");
+        Screen::set_jobs(w, &retryable);
+        tap_button("Retry Spaceship");
+        assert_eq!(retries.take(), ["spaceship"]);
+        Screen::set_jobs_sheet_open(w, false);
+        Screen::set_jobs(w, &jobs[..2]);
+        Screen::set_calendar_glance(w, true, "Pediatrician", "Tomorrow 09:30");
         capture("home-idle");
+        Screen::set_clock_face(w, "analog");
+        capture("home-analog");
+        Screen::set_clock_face(w, "night");
+        w.set_quack_focus_mode("sleep".into());
+        Screen::set_night(w, true, "07:00", true);
+        capture("home-sleep");
+        accessible_center(w, "Alarm   07:00", "Text");
+        w.set_quack_focus_mode("off".into());
+        Screen::set_night(w, false, "", false);
+        Screen::set_clock_face(w, "flip");
         Screen::set_music(
             w,
             Some(&MusicView {
@@ -4665,17 +4952,30 @@ fn render_bento_shell_reference_states() {
         capture("home-music");
         Screen::set_quack_timer_rows(w, &timers);
         capture("home-timer-music");
+        let timer_position = button_center("Open Timers");
+        let pause_position = button_center("Pause");
+        let (_, player_y) = button_center("Open media player");
+        assert_eq!(player_y > 146.0, size.0 < size.1, "portrait needs its own transport row");
+        assert!(button_center("Next media").0 < size.0 as f32);
         Screen::set_night(w, true, "", false);
-        assert_rgb(&capture("home-night"), 2, 2, [0, 0, 0]);
+        let night_timer = capture("home-night");
+        assert_rgb(&night_timer, 2, 2, [0, 0, 0]);
+        assert_timer_ink(&night_timer, pause_position, [232, 217, 184]);
         Screen::set_night(w, false, "", false);
         Screen::set_voice_tool_pill(w, "Kitchen light · Off", true, true);
         Screen::set_answer(w, "אור המטבח כבוי · Свет на кухне выключен");
         Screen::set_state(w, "speaking");
         capture("home-voice-reply");
-        Screen::set_voice_tool_pill(w, "", true, false);
         Screen::set_state(w, "home");
+        capture("home-receipt");
+        let (undo_x, _) = button_center("Undo");
+        assert!((undo_x - (size.0 as f32 / 2.0 - 36.0)).abs() < 2.0,
+            "Undo must fill the dock space beside Close");
+        Screen::set_voice_tool_pill(w, "", true, false);
         w.set_standby(true);
         capture("standby");
+        assert_eq!(button_center("Open Timers"), timer_position);
+        assert_eq!(button_center("Pause"), pause_position);
         Screen::set_volume_shown(w, true);
         Screen::set_state(w, "listening");
         capture("standby-volume-voice");
@@ -4702,7 +5002,7 @@ fn render_bento_shell_reference_states() {
         let (apps, _) = button_center("יישומים");
         let (home, _) = button_center("בית");
         assert!(apps < size.0 as f32 / 2.0 && home > apps);
-        assert_rgb(&rtl, 48, size.1 as usize - 100, [99, 215, 239]);
+        assert_bento_dock(&rtl);
         Screen::set_night(w, true, "", false);
         slint::platform::update_timers_and_animations();
         w.window().take_snapshot().expect("settled Night Home");
@@ -4721,13 +5021,48 @@ fn render_bento_shell_reference_states() {
         Screen::set_ui_language(w, "en");
         tap_button("Display");
         let display = capture("settings-display");
-        let (left, top) = if orientation == "portrait" { (29, 308) } else { (360, 119) };
+        let (cx, cy) = accessible_center(w, "Gallery", "Button");
+        let (_, faces_y) = accessible_center(w, "Flip", "Button");
+        let (_, palette_y) = accessible_center(w, "Alabaster", "Button");
+        assert!(cy < faces_y && faces_y < palette_y);
         assert!(
-            count_bright_pixels(&display, left, top, left + 300, top + 56, 160) > 300,
-            "the clock heading must sit above the faces, clear of the palette heading"
+            count_bright_pixels(
+                &display,
+                cx as usize - 200,
+                cy as usize - 68,
+                cx as usize + 200,
+                cy as usize + 68,
+                160
+            ) > 300,
+            "the selected clock must be visible before its settings"
         );
         tap_button("Alabaster");
         assert_eq!(w.get_palette().as_str(), "alabaster");
+        for (face, value) in [("Minimal", "minimal"), ("Analog", "analog"), ("Night", "night")] {
+            tap_button(face);
+            assert_eq!(w.get_clock_face().as_str(), value);
+            let preview = capture(&format!("look-{value}"));
+            // The light palette still needs a dark dial or plate behind the pale digits.
+            let mut plate = 0;
+            let mut hour = 0;
+            let mut minute = 0;
+            for y in (cy as usize - 54)..(cy as usize + 16) {
+                for x in (cx as usize - 160)..(cx as usize + 160) {
+                    let p = pixel_at(&preview, x, y);
+                    match (p.r, p.g, p.b) {
+                        (0..=40, 0..=40, 0..=40) => plate += 1,
+                        (255, 212, 71) | (165, 187, 199) => hour += 1,
+                        (250, 246, 235) | (206, 209, 216) => minute += 1,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                plate > 1800 && hour > 24 && minute > 24,
+                "{orientation} {face} preview needs dark backing and both hands or digits, got {plate}/{hour}/{minute}"
+            );
+        }
+        tap_button("Flip");
         tap_button("Citrus");
         // Move between categories without returning to the index. Sleep delays appear on demand.
         tap_button("Home");
@@ -4739,6 +5074,12 @@ fn render_bento_shell_reference_states() {
         lane_b_dispatch_tap(w.window(), x, y);
         tap_button("Empty sleep 2m");
         assert_eq!(w.get_quack_presence_empty_sleep_secs(), 120);
+        let (tree, _) = w.qa_ui_tree();
+        assert!(!tree["elements"].as_array().unwrap().iter().any(|el| el["label"] == "Pause Around Pets"));
+        let (x, y) = accessible_center(w, "Ultrasonic Approach", "Checkbox");
+        lane_b_dispatch_tap(w.window(), x, y);
+        capture("settings-delays");
+        accessible_center(w, "Pause Around Pets", "Checkbox");
         tap_button("Done");
         assert!(!Screen::get_quack_presence_setup_open(w));
         button_center("Presence");
@@ -4770,7 +5111,19 @@ fn render_bento_shell_reference_states() {
         Screen::set_state(w, "home");
         Screen::set_night(w, true, "", false);
         let night = capture("saver-night");
-        let bright_samples: Vec<_> = (40..size.1 as usize / 2)
+        // The underlying Home page can expose the same remaining time and action names.
+        let photo_center = |label: &str, role: &str| {
+            let (tree, _) = w.qa_ui_tree();
+            let el = tree["elements"].as_array().unwrap().iter()
+                .filter(|el| el["label"] == label && el["role"] == role && el["enabled"] != false)
+                .max_by_key(|el| el["z_index"].as_u64())
+                .unwrap_or_else(|| panic!("missing {label} in the screensaver"));
+            (el["center"][0].as_f64().unwrap() as f32, el["center"][1].as_f64().unwrap() as f32)
+        };
+        let (timer_x, timer_y) = photo_center("04:12", "Text");
+        assert!(timer_x > size.0 as f32 * 0.6 && timer_y < 106.0);
+        // The timer remains readable above the dimmed image.
+        let bright_samples: Vec<_> = (116..size.1 as usize / 2)
             .step_by(16)
             .flat_map(|y| (40..size.0 as usize - 40).step_by(16).map(move |x| (x, y)))
             .filter(|&(x, y)| pixel_at(&day, x, y).r >= 80)
@@ -4832,6 +5185,7 @@ fn render_bento_shell_reference_states() {
             day.as_bytes() != hud.as_bytes(),
             "{orientation}: revealing the HUD changes the frame"
         );
+        assert_eq!(photo_center("04:12", "Text"), (timer_x, timer_y));
         // Opening the top HUD must not lift or shift bottom clock/caption whispers or scrim.
         let half_pixels = (size.1 as usize / 2) * size.0 as usize;
         assert_eq!(
@@ -4839,13 +5193,32 @@ fn render_bento_shell_reference_states() {
             &hud.as_slice()[half_pixels..],
             "{orientation}: bottom half (clock/caption whispers) must stay rock-steady when HUD opens"
         );
+        let undo = std::rc::Rc::new(std::cell::Cell::new(false));
+        let event = undo.clone();
+        Screen::on_quack_screensaver_undo_hide(w, move || event.set(true));
+        Screen::set_screensaver_toast(w, "Hidden from screen saver", true);
+        capture("saver-undo");
+        let (x, y) = photo_center("Undo", "Button");
+        assert!(y > timer_y + 52.0 || x < timer_x - 156.0,
+            "Undo at {x},{y} should clear the timer at {timer_x},{timer_y}");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert!(undo.get());
+        Screen::set_screensaver_toast(w, "", false);
         let (tree, _) = w.qa_ui_tree();
         let elements = tree["elements"].as_array().unwrap();
+        // The shell also owns full-screen input planes above the photo HUD.
+        // Bound this search by the timer drawn on the current slide.
+        let timer_z = elements.iter()
+            .filter(|el| el["label"] == "04:12" && el["role"] == "Text")
+            .filter_map(|el| el["z_index"].as_u64())
+            .max()
+            .unwrap();
         let saver_scrim_z = elements
             .iter()
             .rev()
             .find(|item| {
-                item["type"] == "TouchArea"
+                item["z_index"].as_u64().is_some_and(|z| z < timer_z)
+                    && item["type"] == "TouchArea"
                     && item["label"].is_null()
                     && item["bounds"][0].as_f64() == Some(0.0)
                     && item["bounds"][1].as_f64() == Some(0.0)
@@ -4990,6 +5363,7 @@ fn render_bento_shell_reference_states() {
 fn render_companion_app_first_and_split_flap_both_orientations() {
     let out_dir = PathBuf::from(
         std::env::var("QUACK_COMPANION_PROOF_OUT")
+            .or_else(|_| std::env::var("QUACK_UI_QA_DIR"))
             .unwrap_or_else(|_| "/tmp/quack-companion-proof".into()),
     );
     let _ = std::fs::create_dir_all(&out_dir);
@@ -5001,6 +5375,29 @@ fn render_companion_app_first_and_split_flap_both_orientations() {
     Screen::set_night(w, false, "", false);
     w.set_character_visible(false);
     Screen::set_state(w, "home");
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::{cell::Cell, rc::Rc};
+    let count = || Rc::new(Cell::new(0));
+    let review = count();
+    let approve = count();
+    let unpair = count();
+    let deny = count();
+    let rotate = count();
+    let register = |value: &Rc<Cell<i32>>| {
+        let value = value.clone();
+        move || value.set(value.get() + 1)
+    };
+    Screen::on_quack_companion_open_requested(w, register(&review));
+    Screen::on_quack_companion_approve_pairing(w, register(&approve));
+    Screen::on_quack_companion_deny_pairing(w, register(&deny));
+    Screen::on_quack_companion_unpair_all(w, register(&unpair));
+    Screen::on_quack_companion_rotate_code(w, register(&rotate));
+    let tap = |label: &str| {
+        w.window().take_snapshot().unwrap();
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    Screen::set_companion_display_name(w, "Kitchen");
     w.set_clock("09:41".into());
     w.set_clock_hours("09".into());
     w.set_clock_minutes("41".into());
@@ -5013,11 +5410,18 @@ fn render_companion_app_first_and_split_flap_both_orientations() {
         }
         w.window().set_size(slint::PhysicalSize::new(size.0, size.1));
 
-        // 1. Phone Companion overlay: App-first view (zero QR by default).
+        let capture = |key: &str| render_and_save_at_size(
+            w, &out_dir, &format!("companion-{key}-{label}.png"), size,
+        );
+        // 1. Show the iPhone route first. A QR is visible by explicit choice only.
+        Screen::set_quack_voice_configured(w, true);
+        Screen::set_companion_qr(w, Some(Image::from_rgba8(
+            quack::companion_ui::encode_qr_rgba("https://quack.example/pairing-demo", 220).unwrap(),
+        )));
         w.set_companion_snapshot(
             "http://192.0.2.42:8080",
             "Open Quack on your iPhone on the same Wi-Fi",
-            1,
+            0,
             false,
             "",
             "",
@@ -5031,13 +5435,21 @@ fn render_companion_app_first_and_split_flap_both_orientations() {
         );
         assert!(count_bright_pixels(&app_first, 100, 100, size.0 as usize - 100, size.1 as usize - 100, 80) > 1500);
 
-        // 2. Phone Companion overlay: Split-flap 6-digit approval state.
+        tap("Show Browser QR Code");
+        let qr = capture("browser");
+        assert_ne!(app_first.as_bytes(), qr.as_bytes());
+        tap("New QR Code");
+        assert_eq!(rotate.take(), 1);
+        tap("Back to iPhone App Pairing");
+
+        // 2. Only the review sheet may approve a pending phone.
+
         w.set_companion_snapshot(
             "http://192.0.2.42:8080",
             "Match the 6-digit code in the Quack app",
-            1,
+            0,
             true,
-            "Guy's iPhone",
+            "iPhone",
             "482 917",
         );
         let pending = render_and_save_at_size(
@@ -5048,7 +5460,24 @@ fn render_companion_app_first_and_split_flap_both_orientations() {
         );
         assert_ne!(app_first.as_bytes(), pending.as_bytes(), "{label}: pending split-flap must differ from app-first");
 
-        // 3. Top-of-screen floating Tap-to-Approve split-flap banner (overlay closed).
+        accessible_center(w, "Kitchen", "Text");
+        Screen::set_companion_display_name(w, "Bedroom");
+        capture("review");
+        accessible_center(w, "Bedroom", "Text");
+        Screen::set_companion_display_name(w, "Kitchen");
+        let (x, y) = accessible_center(w, "Approve Pairing", "Button");
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        w.window().dispatch_event(WindowEvent::PointerMoved { position });
+        w.window().dispatch_event(WindowEvent::PointerPressed { button, position });
+        w.set_companion_snapshot("http://192.0.2.42:8080", "", 0, true, "Phone", "010 045");
+        w.window().dispatch_event(WindowEvent::PointerReleased { button, position });
+        assert_eq!(approve.get(), 0, "a replacement request needs its own review");
+        tap("Decline Pairing");
+        assert_eq!(deny.take(), 1);
+        w.set_companion_snapshot("http://192.0.2.42:8080", "", 0, true, "iPhone", "482 917");
+
+        // 3. On Home, review opens the sheet and never grants phone access.
         w.set_companion_open(false);
         let banner = render_and_save_at_size(
             w,
@@ -5057,6 +5486,29 @@ fn render_companion_app_first_and_split_flap_both_orientations() {
             size,
         );
         assert!(count_bright_pixels(&banner, 40, 16, size.0 as usize - 40, 120, 80) > 800);
+
+        tap("Review");
+        assert_eq!(review.take(), 1);
+        assert_eq!(approve.get(), 0);
+        w.set_companion_open(true);
+        tap("Approve Pairing");
+        assert_eq!(approve.take(), 1);
+        w.set_companion_snapshot("http://192.0.2.42:8080", "", 0, false, "", "");
+        capture("waiting");
+        w.set_companion_snapshot("http://192.0.2.42:8080", "", 1, false, "", "");
+        capture("linked");
+        tap("Unpair All");
+        capture("unpair");
+        assert_eq!(unpair.get(), 0);
+        tap("Cancel");
+        assert_eq!(unpair.get(), 0);
+        tap("Unpair All");
+        tap("Confirm unpair all");
+        assert_eq!(unpair.take(), 1);
+        w.set_companion_snapshot("", "Phone Companion is turned off", 0, false, "", "");
+        capture("off");
+        tap("Done");
+        assert!(!Screen::get_quack_companion_open(w));
 
         // 4. Screensaver Add-Photos overlay: App-first (zero QR by default).
         w.set_companion_snapshot("http://192.0.2.42:8080", "", 1, false, "", "");
@@ -5170,6 +5622,12 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
         Screen::set_state(w, "listening");
         slint::platform::update_timers_and_animations();
         assert_fullscreen_voice(&capture("listening-after-standby"), [99, 215, 239]);
+        let stop = accessible_center(w, "Stop", "Button");
+        Screen::set_volume_hud(w, 55, false);
+        Screen::set_volume_shown(w, true);
+        capture("voice-volume");
+        assert_eq!(accessible_center(w, "Stop", "Button"), stop, "the HUD must leave Stop in place");
+        Screen::set_volume_shown(w, false);
         Screen::set_still(w, false);
         let wave_ink = |level: f32| {
             Screen::set_wave(w, &[level; 72]);
@@ -5184,6 +5642,9 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
 
         for app in ["apps", "home-app", "youtube", "airplay", "sounds-library", "weather", "quack-settings"] {
             Screen::set_page(w, app);
+            let (sample_x, sample_y) = if app == "quack-settings" {
+                (22, height as usize - 56)
+            } else { (3, 106) };
             for (phase, color) in [
                 ("listening", [99, 215, 239]),
                 ("thinking", [255, 218, 135]),
@@ -5192,7 +5653,7 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
                 Screen::set_state(w, phase);
                 let img = w.window().take_snapshot().unwrap();
                 assert_eq!(w.get_qa_voice_bar_height(), 112.0);
-                assert_rgb(&img, 3, 106, color);
+                assert_rgb(&img, sample_x, sample_y, color);
             }
             Screen::set_state(w, "speaking");
             Screen::set_answer(w, "");
@@ -5202,7 +5663,7 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
             let second = w.window().take_snapshot().unwrap();
             assert!(first.as_bytes() == second.as_bytes(), "{app} painted live text");
             assert_eq!(w.get_qa_voice_bar_height(), 112.0);
-            assert_rgb(&second, 3, 106, [255, 129, 0]);
+            assert_rgb(&second, sample_x, sample_y, [255, 129, 0]);
         }
 
         Screen::set_page(w, "quack-settings");
@@ -5210,18 +5671,23 @@ fn wave_1d_home_tiles_clock_faces_and_live_voice_in_both_orientations() {
         w.set_volume_hud_percent(55);
         w.set_volume_shown(true);
         slint::platform::update_timers_and_animations();
-        assert!(w.get_qa_top_push_inset() > 150.0, "volume HUD + voice bar must stack cleanly");
+        assert_eq!(w.get_qa_top_push_inset(), 64.0);
+        assert_eq!(w.get_qa_voice_bar_height(), 112.0);
         capture("settings-volume-voice");
         w.set_volume_shown(false);
         let (x, y) = accessible_center(w, "Voice bar", "Button");
         lane_b_dispatch_tap(w.window(), x, y);
-        lane_b_dispatch_swipe(w.window(), x, 24.0, x, 88.0, 4);
+        lane_b_dispatch_swipe(w.window(), x, y - 32.0, x, y + 32.0, 4);
         assert_eq!(w.get_qa_voice_bar_height(), 112.0);
 
         Screen::set_page(w, "home");
         Screen::set_state(w, "error");
         slint::platform::update_timers_and_animations();
-        assert_eq!(w.get_qa_voice_bar_height(), 112.0, "Home errors use the top bar");
+        assert_eq!(w.get_qa_voice_bar_height(), 0.0, "errors leave the app bar free");
+        capture("voice-error");
+        let (x, y) = accessible_center(w, "Close", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert!(!w.get_qa_voice_error_visible());
         Screen::set_state(w, "home");
     }
 }
@@ -5272,7 +5738,23 @@ fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
             w, &out, &format!("wave-1d-{width}x{height}-{name}.png"), (width, height),
         );
         let loading = |surface: &str| {
-            assert!(gold_mark_pixels(&capture(surface)) > 250, "{surface} lacks the branded mark");
+            let shot = capture(surface);
+            let status = match surface {
+                "cast-connecting" => "Connecting to Cast…",
+                "youtube-buffering" | "youtube-buffering-with-cached-poster" => "Loading video…",
+                "airplay-connecting" => "Connecting to AirPlay…",
+                "music-connecting" => "Getting track details…",
+                "screenshare-connecting" => "Waiting for the screen…",
+                "sounds-generating" => "Creating birdsong",
+                _ => {
+                    assert!(gold_mark_pixels(&shot) > 250, "{surface} lacks the branded mark");
+                    return;
+                }
+            };
+            let (x, y) = accessible_center(w, status, "Text");
+            let (x, y) = (x as usize, y as usize);
+            assert!(count_bright_pixels(&shot, x - 165, y - 35, x + 165, y + 35, 160) > 520,
+                "{surface} needs a readable status");
         };
         Screen::set_page(w, "youtube");
         Screen::set_youtube_playback(w, false, Image::default(), "", "", "", "", 0.0, false);
@@ -5281,12 +5763,16 @@ fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
         let browse = capture("youtube-browse");
         let card_right = width as usize / 2 - 8;
         let card_h = if height > width {
-            ((width as usize - 48 - 16) / 2 * 9 + 8) / 16 + 92
+            ((card_right - 24) as f32 * 0.82).round() as usize
         } else {
-            (height as usize - 144 - 24 - 16) / 2
+            (height as usize - 230) / 2
         };
-        let card_bottom = 144 + card_h;
-        assert_rgb(&browse, card_right - 65, card_bottom - 48, [45, 41, 37]);
+        let card_bottom = 190 + card_h;
+        let (x, y) = accessible_center(w, "02:14", "Text");
+        assert!(x < card_right as f32 && (201.0..250.0).contains(&y));
+        let (x, y) = accessible_center(w, "Field notes", "Text");
+        assert!(x < card_right as f32 && (card_bottom - 65..card_bottom).contains(&(y as usize)));
+        assert!(count_bright_pixels(&browse, 44, card_bottom - 106, card_right - 32, card_bottom - 16, 190) > 400);
         accessible_center(w, "Cast", "Button");
         accessible_center(w, "Pond birds", "Button");
         let (tree, _) = w.qa_ui_tree();
@@ -5296,6 +5782,15 @@ fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
         let (x, y) = accessible_center(w, "Latest played", "Button");
         lane_b_dispatch_tap(w.window(), x, y);
         assert_eq!(selected.take(), "Latest played");
+        Screen::set_youtube_browse(w, &[], "Latest played");
+        capture("youtube-empty");
+        let (x, y) = accessible_center(w, "Browse all", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert_eq!(selected.take(), "All");
+        Screen::set_youtube_browse(w, &rows[2..3], "Nature");
+        capture("youtube-category");
+        accessible_center(w, "Glowing Reefs", "Button");
+        Screen::set_youtube_browse(w, &rows, "All");
 
         Screen::set_youtube_receiver_active(w, true);
         loading("cast-connecting");
@@ -5330,7 +5825,7 @@ fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
             lane_b_dispatch_tap(w.window(), x, y);
         }
         assert_eq!(actions.take(), ["resume", "listen"]);
-        let playlist = capture("youtube-playlist-icon");
+        capture("youtube-playlist-icon");
         accessible_center(w, "Captions off", "Button");
         accessible_center(w, "Previous video", "Button");
         let (x, y) = accessible_center(w, "Cast", "Button");
@@ -5340,11 +5835,10 @@ fn wave_1d_loading_duck_and_youtube_controls_in_both_orientations() {
         assert!(!tree["elements"].as_array().unwrap().iter().any(|el| {
             el["label"].as_str().is_some_and(|label| label.contains("Cast from YouTube app"))
         }));
+        let (x, y) = accessible_center(w, "Done", "Button");
         lane_b_dispatch_tap(w.window(), x, y);
         let (x, y) = accessible_center(w, "Up next", "Button");
-        // The top stroke crosses the icon center, where the old four-square glyph had a gap.
-        let center_stroke = (7..=9).any(|dy| pixel_at(&playlist, x as usize, y as usize - dy).r > 190);
-        assert!(center_stroke);
+        assert!(x < width as f32 / 4.0 && y > height as f32 / 2.0);
         lane_b_dispatch_tap(w.window(), x, y);
         capture("youtube-playlist-open");
         accessible_center(w, "Morning chorus", "Button");
@@ -5798,7 +6292,7 @@ fn home_fullscreen_voice_exposes_false_wake_and_live_undo_and_gates_media_contro
         w.set_ui_lang("en".into());
         w.set_t(english_words.clone());
 
-        // 1b. False wake also renders cleanly on the docked top voice bar (e.g. over Settings)
+        // 1b. False wake also renders cleanly on the bottom voice bar in Settings
         // in both landscape and portrait, including the long Russian label without overlapping Stop.
         Screen::set_page(w, "settings");
         Screen::set_state(w, "listening");
@@ -5809,9 +6303,23 @@ fn home_fullscreen_voice_exposes_false_wake_and_live_undo_and_gates_media_contro
             (w.get_qa_voice_bar_height() - 112.0).abs() <= 0.5,
             "docked voice bar must be 112px tall ({label})"
         );
-        assert_rgb(&bar_en_img, 4, 4, [99, 215, 239]);
+        assert_rgb(&bar_en_img, 22, bar_en_img.height() as usize - 56, [99, 215, 239]);
         assert!(has_button("False wake"), "False wake missing on docked voice bar ({label})");
         assert!(has_button("Stop"), "Stop missing alongside False wake on docked voice bar ({label})");
+        // The bar reuses its trailing button. A replacement must get a fresh tap.
+        let before = undos.get();
+        refresh_during_press(w, "False wake", "Button", || {
+            w.set_voice_tool_pill("Kitchen light · On", true, true);
+        });
+        assert_eq!(false_wakes.get(), fw_before + 3);
+        assert_eq!(undos.get(), before, "False wake turned into Undo on release");
+        refresh_during_press(w, "Undo", "Button", || {
+            w.set_voice_tool_pill("Bedroom light · Off", true, true);
+        });
+        assert_eq!(undos.get(), before, "Undo followed a different action in Settings");
+        tap_button("Undo");
+        assert_eq!(undos.get(), before + 1);
+        w.set_voice_tool_pill("", true, false);
         tap_button("False wake");
         assert_eq!(false_wakes.get(), fw_before + 4);
 
@@ -5857,11 +6365,24 @@ fn home_fullscreen_voice_exposes_false_wake_and_live_undo_and_gates_media_contro
         );
         assert!(has_button("Undo"), "Undo missing during active Full Voice reply ({label})");
         assert!(has_button("Stop"), "Stop missing alongside Full Voice Undo ({label})");
-        let undo_before = undos.get();
-        tap_button("Undo");
-        assert_eq!(undos.get(), undo_before + 1);
-        w.set_voice_tool_pill("", true, false);
-        Screen::set_state(w, "home");
+        // Exercise the same outcome during the reply, on the Home dock and
+        // as a floating confirmation after leaving Home.
+        for (page, state) in [("home", "speaking"), ("home", "home"), ("settings", "home")] {
+            Screen::set_page(w, page);
+            Screen::set_state(w, state);
+            w.set_voice_tool_pill("Kitchen light · On", true, true);
+            let before = undos.get();
+            refresh_during_press(w, "Undo", "Button", || {
+                w.set_voice_tool_pill("Bedroom light · Off", true, true);
+            });
+            assert_eq!(undos.get(), before, "{page} {state} undid the replacement action");
+            refresh_during_press(w, "Undo", "Button", || {
+                w.set_voice_tool_pill("Bedroom light · Off", true, true);
+            });
+            assert_eq!(undos.get(), before + 1, "{page} {state} dropped a valid tap");
+            w.set_voice_tool_pill("", true, false);
+        }
+        Screen::set_page(w, "home");
 
         // 3. HomeMediaCard hides Pause/Next when music_control_target == "" and restores them on "airplay".
         Screen::set_music(
@@ -5991,7 +6512,7 @@ fn brightness_hud_and_screensaver_empty_caption_render_landscape_and_portrait() 
     }
     fb.set_size(slint::PhysicalSize::new(1280, 800));
 
-    // 2. Stacked with docked voice bar on non-home app -> 64 + 112 = 176px.
+    // 2. Settings reserves 64px for brightness above and 112px for voice below.
     Screen::set_page(w, "quack-settings");
     Screen::set_state(w, "listening");
     let _ = w.window().take_snapshot().expect("brightness stacked snap");
@@ -6000,11 +6521,9 @@ fn brightness_hud_and_screensaver_empty_caption_render_landscape_and_portrait() 
         "stacked BrightnessHud inset must compact to 64px, got {}",
         Screen::get_qa_brightness_hud_inset(w)
     );
-    assert!(
-        (Screen::get_qa_top_push_inset(w) - 176.0).abs() < 0.5,
-        "stacked top-push-inset must equal 64 + 112 = 176px, got {}",
-        Screen::get_qa_top_push_inset(w)
-    );
+    assert_eq!(Screen::get_qa_top_push_inset(w), 64.0);
+    assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+    assert!(accessible_center(w, "Voice bar", "Button").1 > 700.0);
     Screen::set_page(w, "home");
     Screen::set_state(w, "home");
 
@@ -6202,6 +6721,115 @@ fn screensaver_follows_finger_then_hands_off_without_a_second_fade() {
 }
 
 #[test]
+fn screensaver_albums_preview_and_link_are_private_and_local() {
+    use quack::ui::ScreensaverAlbumView;
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    let fixture = repo_root().join("crates/spike-ui/fixtures/youtube");
+    let albums = [
+        ScreensaverAlbumView {
+            id: "pond".into(), label: "Pond life".into(), selected: true,
+            status: "Ready".into(), photo_count: 4, removable: false,
+            cover: load_rgba_png(&fixture.join("pond-morning.png")),
+        },
+        ScreensaverAlbumView {
+            id: "ocean".into(), label: "Coral reefs".into(), selected: true,
+            status: "Ready".into(), photo_count: 3, removable: true,
+            cover: load_rgba_png(&fixture.join("deep-ocean.png")),
+        },
+    ];
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let calls = events.clone();
+    Screen::on_quack_screensaver_start_qr_link(w, move || calls.borrow_mut().push("link"));
+    let calls = events.clone();
+    Screen::on_quack_screensaver_stop_qr_link(w, move || calls.borrow_mut().push("close"));
+    let calls = events.clone();
+    Screen::on_quack_screensaver_restore_hidden(w, move || calls.borrow_mut().push("restore"));
+    let calls = events.clone();
+    Screen::on_quack_screensaver_open_setup(w, move || calls.borrow_mut().push("setup"));
+    let calls = events.clone();
+    Screen::on_quack_screensaver_album_removed(w, move |id| {
+        assert_eq!(id, "ocean");
+        calls.borrow_mut().push("remove");
+    });
+    let tap = |name: &str| {
+        let (tree, _) = w.qa_ui_tree();
+        let found = tree["elements"].as_array().unwrap().iter().rev()
+            .find(|el| el["role"] == "Button" && el["label"] == name && el["enabled"] != false)
+            .unwrap_or_else(|| panic!("missing photo action {name}"));
+        lane_b_dispatch_tap(w.window(), found["center"][0].as_f64().unwrap() as f32,
+            found["center"][1].as_f64().unwrap() as f32);
+    };
+    Screen::set_state(w, "home");
+    Screen::set_page(w, "home");
+    Screen::set_still(w, true);
+    Screen::set_clock(w, "07:24");
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("slideshow-{orientation}-{name}.png"), size,
+        );
+        Screen::set_screensaver_settings(w, true, "", true, true, "memories", 18, 60, "shuffle", false, 18_000);
+        Screen::set_screensaver_hidden_count(w, 0);
+        Screen::set_screensaver_albums(w, &[]);
+        Screen::set_screensaver_active(w, true);
+        capture("none");
+        tap("Open settings");
+        assert_eq!(events.take(), ["setup"]);
+        Screen::set_screensaver_active(w, false);
+        Screen::set_screensaver_setup_open(w, true);
+        capture("start");
+        tap("Add album");
+        capture("link");
+        assert!(!w.get_quack_screensaver_qr_open());
+        assert!(events.borrow().is_empty(), "phone instructions must not start a browser session");
+        tap("Show browser QR");
+        assert!(w.get_quack_screensaver_qr_open());
+        capture("browser-wait");
+        tap("Back to iPhone");
+        assert!(!w.get_quack_screensaver_qr_open());
+        tap("Show browser QR");
+        tap("Done");
+        assert_eq!(events.take(), ["link", "close", "link", "close"]);
+        assert!(!w.get_quack_screensaver_qr_open());
+        Screen::set_screensaver_albums(w, &albums);
+        capture("albums");
+        let (_, add_y) = accessible_center(w, "Add album", "Button");
+        let (_, row_y) = accessible_center(w, "Pond life", "Button");
+        assert!(add_y + 88.0 < row_y, "album actions must sit above the first cover");
+        tap("Add album");
+        tap("Done");
+        tap("Slideshow");
+        capture("auto");
+        tap("Split");
+        capture("split");
+        tap("Back");
+        Screen::set_screensaver_hidden_count(w, 3);
+        capture("restore");
+        tap("Restore all");
+        tap("Remove Coral reefs");
+        capture("confirm");
+        tap("Cancel");
+        assert_eq!(events.take(), ["restore"]);
+        tap("Remove Coral reefs");
+        tap("Remove album");
+        assert_eq!(events.take(), ["remove"]);
+        w.set_quack_focus_mode("sleep".into());
+        capture("sleep");
+        accessible_center(w, "Paused in Sleep", "Text");
+        let (tree, _) = w.qa_ui_tree();
+        assert!(!tree["elements"].as_array().unwrap().iter().any(|el|
+            el["role"] == "Button" && el["label"] == "Preview"
+        ));
+        w.set_quack_focus_mode("off".into());
+        Screen::set_screensaver_setup_open(w, false);
+        slint::platform::update_timers_and_animations();
+    }
+}
+
+#[test]
 fn screensaver_setup_layout_and_display_options_landscape_and_portrait() {
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -6247,17 +6875,29 @@ fn screensaver_setup_layout_and_display_options_landscape_and_portrait() {
                 .unwrap_or_else(|| panic!("{label} setup missing {name}"));
             let bounds = &control["bounds"];
             let top = bounds[1].as_f64().unwrap();
-            assert!(top >= 92.0 && top + bounds[3].as_f64().unwrap() <= f64::from(height) - 14.0);
+            assert!(top >= 0.0 && (name == "Back" || top >= 92.0)
+                && top + bounds[3].as_f64().unwrap() <= f64::from(height) - 14.0, "offscreen {name}: {bounds}");
             lane_b_dispatch_tap(
                 w.window(), control["center"][0].as_f64().unwrap() as f32,
                 control["center"][1].as_f64().unwrap() as f32,
             );
         };
+        tap("Slideshow");
         for (name, wire) in [("Single", "classic"), ("Split", "diptych"), ("Auto", "memories")] {
             tap(name);
             assert_eq!(w.get_quack_screensaver_style().as_str(), wire);
             capture(wire);
         }
+        tap("Alternate");
+        assert_eq!(w.get_quack_screensaver_mix_mode().as_str(), "alternate");
+        tap("30s");
+        assert_eq!(w.get_quack_screensaver_idle_seconds(), 30);
+        tap("Manual");
+        assert_eq!(w.get_quack_screensaver_idle_seconds(), 0);
+        tap("60s");
+        assert_eq!(w.get_quack_screensaver_slide_seconds(), 60);
+        tap("Back");
+        capture("changed");
         tap("Clock overlay");
         assert!(!w.get_quack_screensaver_show_clock());
         assert!(w.get_quack_screensaver_show_caption());
@@ -6269,14 +6909,6 @@ fn screensaver_setup_layout_and_display_options_landscape_and_portrait() {
         assert_eq!(events.take(), [
             "classic", "diptych", "memories", "clock=false", "caption=false", "clock=true", "caption=true",
         ]);
-        if width > height {
-            lane_b_dispatch_swipe(w.window(), 300.0, 650.0, 300.0, 440.0, 12);
-            std::thread::sleep(Duration::from_millis(400));
-            slint::platform::update_timers_and_animations();
-            capture("scrolled");
-            tap("Alternate");
-            assert_eq!(w.get_quack_screensaver_mix_mode().as_str(), "alternate");
-        }
         w.set_still(false);
         slint::platform::update_timers_and_animations();
         Screen::set_screensaver_setup_open(w, false);
@@ -6643,6 +7275,101 @@ fn render_quack_settings_api_usage_landscape_and_portrait() {
 }
 
 #[test]
+fn youtube_modes_and_autoplay_respect_selected_actions() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    let fixtures = repo_root().join("crates/spike-ui/fixtures/youtube");
+    let frame = load_rgba_png(&fixtures.join("big-trucks.png"));
+    let next = YouTubeVideoView {
+        id: "lmnopqrstuv".into(), title: "Morning chorus".into(), category: "Nature".into(),
+        channel: "Field notes".into(), duration: "02:14".into(),
+        thumb: load_rgba_png(&fixtures.join("pond-morning.png")),
+    };
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let calls = events.clone();
+    Screen::on_youtube_toggle_audio_only(w, move || calls.borrow_mut().push("return"));
+    let calls = events.clone();
+    Screen::on_youtube_cancel_autoplay(w, move || calls.borrow_mut().push("cancel"));
+    let calls = events.clone();
+    Screen::on_youtube_play_up_next(w, move || calls.borrow_mut().push("play"));
+    let selection = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let selected = selection.clone();
+    Screen::on_youtube_video_clicked(w, move |id| *selected.borrow_mut() = id);
+    let tap = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    Screen::set_still(w, true);
+    Screen::set_state(w, "home");
+    Screen::set_youtube_receiver_available(w, true, true);
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("video-{orientation}-{name}.png"), size,
+        );
+        Screen::set_page(w, "youtube");
+        Screen::set_youtube_playback(w, true, frame.clone(), "Dump Trucks at Work", "Little Machines",
+            "02:14", "06:42", 1.0 / 3.0, false);
+        Screen::set_youtube_poster(w, frame.clone());
+        Screen::set_youtube_playback_ext(w, 134, 402, Some(true), 0);
+        Screen::set_youtube_up_next(w, std::slice::from_ref(&next));
+        capture("controls");
+        let (mx, my) = (size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+        lane_b_dispatch_tap(w.window(), mx, my);
+        capture("watch");
+        assert!(!w.get_qa_youtube_hud_shown());
+        lane_b_dispatch_tap(w.window(), mx, my);
+        let (x, y) = accessible_center(w, "Seek video position", "Slider");
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        w.window().dispatch_event(WindowEvent::PointerMoved { position });
+        w.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        capture("seek");
+        assert_eq!(w.get_qa_youtube_display_position().as_str(), "03:21");
+        w.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        Screen::set_youtube_playback(w, true, frame.clone(), "Dump Trucks at Work", "Little Machines",
+            "03:21", "06:42", 0.5, false);
+        Screen::set_youtube_playback_ext(w, 201, 402, Some(true), 0);
+        Screen::set_youtube_captions(w, true, "The truck carries stone across the quarry.");
+        capture("captions");
+        accessible_center(w, "Captions on", "Button");
+        Screen::set_youtube_captions(w, false, "");
+        Screen::set_youtube_audio_only(w, true);
+        capture("listen");
+        tap("Resume video");
+        Screen::set_youtube_audio_only(w, false);
+        tap("Up next");
+        capture("queue");
+        tap("Morning chorus");
+        assert_eq!(selection.take(), next.id);
+        Screen::set_youtube_playback_ext(w, 402, 402, Some(true), 3);
+        capture("autoplay");
+        tap("Cancel");
+        assert_eq!(events.take(), ["return", "cancel"]);
+        Screen::set_youtube_playback_ext(w, 402, 402, Some(true), 0);
+        slint::platform::update_timers_and_animations();
+        Screen::set_youtube_playback_ext(w, 402, 402, Some(true), 1);
+        tap("Play now");
+        assert_eq!(events.take(), ["play"]);
+        Screen::set_youtube_playback_ext(w, 402, 402, Some(true), 0);
+        tap("Cast");
+        Screen::set_youtube_kids_blocked(w, true, "limit");
+        capture("kids");
+        accessible_center(w, "Back to Clock", "Button");
+        let (tree, _) = w.qa_ui_tree();
+        assert!(!tree["elements"].as_array().unwrap().iter().any(|el| {
+            matches!(el["label"].as_str(), Some("Cast" | "Done" | "Up next" | "Play now" | "Resume video" | "Pause"))
+        }));
+        Screen::set_youtube_playback(w, false, Image::default(), "", "", "", "", 0.0, false);
+        Screen::set_youtube_kids_blocked(w, false, "");
+        slint::platform::update_timers_and_animations();
+    }
+}
+
+#[test]
 fn render_youtube_tv_code_landscape_and_portrait() {
     let root = repo_root();
     let out_dir = qa_output_dir(&root);
@@ -6680,41 +7407,31 @@ fn render_youtube_tv_code_landscape_and_portrait() {
     );
     Screen::set_page(w, "youtube");
 
-    // 1. Landscape 1280x800: centered TV code footer sits cleanly at y = 762..788.
-    prepared
-        .fb_window()
-        .unwrap()
-        .set_size(slint::PhysicalSize::new(1280, 800));
-    let land = render_and_save_at_size(
-        w,
-        &out_dir,
-        "youtube-tv-code-landscape-1280x800.png",
-        (1280, 800),
-    );
-    assert_eq!(land.width(), 1280);
-    assert_eq!(land.height(), 800);
-    assert!(
-        count_bright_pixels(&land, 380, 756, 900, 794, 100) > 120,
-        "Landscape YouTube browse footer must render TV link code legibly"
-    );
-
-    // 2. Portrait 800x1280: centered TV code footer sits cleanly at y = 1242..1268.
-    prepared
-        .fb_window()
-        .unwrap()
-        .set_size(slint::PhysicalSize::new(800, 1280));
-    let port = render_and_save_at_size(
-        w,
-        &out_dir,
-        "youtube-tv-code-portrait-800x1280.png",
-        (800, 1280),
-    );
-    assert_eq!(port.width(), 800);
-    assert_eq!(port.height(), 1280);
-    assert!(
-        count_bright_pixels(&port, 160, 1236, 640, 1274, 100) > 120,
-        "Portrait YouTube browse footer must render TV link code legibly"
-    );
+    let hidden = || {
+        let (tree, _) = w.qa_ui_tree();
+        assert!(!tree["elements"].as_array().unwrap().iter().any(|el| {
+            matches!(el["label"].as_str(), Some("412" | "839" | "017" | "564" | "412 839 017 564"))
+        }), "a private TV code leaked outside the pairing sheet");
+    };
+    for (width, height, orientation) in [(1280, 800, "landscape"), (800, 1280, "portrait")] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(width, height));
+        hidden();
+        let (x, y) = accessible_center(w, "Cast", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        let shot = render_and_save_at_size(w, &out_dir,
+            &format!("youtube-tv-code-{orientation}-{width}x{height}.png"), (width, height));
+        let mut last_x = 0;
+        for digits in ["412", "839", "017", "564"] {
+            let (x, y) = accessible_center(w, digits, "Text");
+            let (x, y) = (x as usize, y as usize);
+            assert!(x > last_x + 120, "the four code groups should read left to right");
+            assert!(count_bright_pixels(&shot, x - 66, y - 36, x + 66, y + 36, 180) > 500);
+            last_x = x;
+        }
+        let (x, y) = accessible_center(w, "Done", "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+        hidden();
+    }
 }
 
 #[test]
@@ -6739,7 +7456,7 @@ fn render_mirror_loading_stage_landscape_and_portrait() {
     Screen::set_mirror_freeze(w, 1.0);
     Screen::set_page(w, "mirror");
 
-    // 1. Landscape 1280x800: full-bleed black loading stage with centered QuackLoadingStage,
+    // 1. Landscape 1280x800: full-bleed black loading stage with centered waiting state,
     // zero 368px Theme.bg strip, zero portrait right sidebar, zero bottom transport pill.
     prepared
         .fb_window()
@@ -6766,10 +7483,10 @@ fn render_mirror_loading_stage_landscape_and_portrait() {
     );
     assert!(
         count_bright_pixels(&land, 420, 260, 860, 540, 100) > 500,
-        "Landscape AirPlay loading stage must render centered QuackLoadingStage"
+        "Landscape AirPlay loading stage must render centered waiting state"
     );
 
-    // 2. Portrait 800x1280: full-bleed black loading stage with centered QuackLoadingStage.
+    // 2. Portrait 800x1280: full-bleed black loading stage with centered waiting state.
     prepared
         .fb_window()
         .unwrap()
@@ -6790,9 +7507,54 @@ fn render_mirror_loading_stage_landscape_and_portrait() {
     );
     assert!(
         count_bright_pixels(&port, 160, 480, 640, 800, 100) > 500,
-        "Portrait AirPlay loading stage must render centered QuackLoadingStage"
+        "Portrait AirPlay loading stage must render centered waiting state"
     );
 
+    let stops = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = stops.clone();
+    Screen::on_mirror_stop(w, move || count.set(count.get() + 1));
+    let tap = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        for (kind, width, height) in [("wide", 320, 180), ("phone", 180, 320)] {
+            let mut bars = SharedPixelBuffer::new(width, height);
+            for (i, px) in bars.make_mut_slice().iter_mut().enumerate() {
+                let x = i % width as usize;
+                let colors = [[206,191,103], [81,175,180], [73,154,97], [209,82,142], [117,97,167]];
+                let [r, g, b] = colors[5 * x / width as usize];
+                *px = Rgba8Pixel { r, g, b, a: 255 };
+            }
+            Screen::set_mirror(w, true, "Tablet", width, height);
+            Screen::set_mirror_frame(w, Image::from_rgba8(bars));
+            Screen::set_mirror_transport(w, None);
+            Screen::set_mirror_chrome(w, true);
+            Screen::set_page(w, "mirror");
+            let image = render_and_save_at_size(w, &out_dir, &format!("mirror-{orientation}-{kind}.png"), size);
+            let row = image.as_slice().chunks_exact(size.0 as usize).nth(size.1 as usize / 2).unwrap();
+            let shown = row.iter().filter(|p| p.g == 175 && p.b == 180).count() as f32;
+            let expected = (size.0 as f32).min(size.1 as f32 * width as f32 / height as f32) / 5.0;
+            assert!((shown - expected).abs() < 4.0, "{orientation} {kind} preserves the source aspect ratio");
+            Screen::set_mirror_transport(w, Some(quack::airplay::VideoTransport {
+                session: 42, position: 24.0, duration: 120.0, seekable: true, playing: true,
+            }));
+            render_and_save_at_size(w, &out_dir, &format!("mirror-{orientation}-{kind}-controls.png"), size);
+            for key in ["Back 10 seconds", "Pause video", "Forward 10 seconds"] {
+                accessible_center(w, key, "Button");
+            }
+            accessible_center(w, "Video position", "Slider");
+            stops.set(0);
+            tap("Home");
+            assert_eq!(Screen::get_page(w), "home");
+            assert_eq!(stops.get(), 0);
+            Screen::set_page(w, "mirror");
+            Screen::set_mirror_chrome(w, true);
+            tap("Stop AirPlay");
+            assert_eq!(stops.get(), 1);
+        }
+    }
     Screen::set_mirror_freeze(w, -1.0);
     Screen::set_mirror_chrome(w, false);
     Screen::set_mirror(w, false, "", 0, 0);
@@ -6852,10 +7614,79 @@ fn photo_wake_restores_the_same_slide_and_floating_receipt_in_both_orientations(
             Screen::set_state(w, "error");
             capture("error");
             assert!(w.get_qa_voice_error_visible());
-            assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+            assert_eq!(w.get_qa_voice_bar_height(), 0.0, "retry is a modal over the same slide");
+            accessible_center(w, "Try again", "Button");
             Screen::set_state(w, "home");
             Screen::set_screensaver_active(w, false);
             slint::platform::update_timers_and_animations();
+        }
+    }
+}
+
+#[test]
+fn voice_exit_keeps_the_reply_and_only_a_direct_follow_up_says_still_listening() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let tick = |ms| i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+    let phase = |state: &str, label: &str| {
+        Screen::set_state(w, state);
+        tick(0);
+        tick(720);
+        accessible_center(w, label, "Text");
+    };
+    w.set_still(false);
+    Screen::set_page(w, "home");
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(width, height));
+        phase("speaking", "Speaking");
+        let reply = w.window().take_snapshot().unwrap();
+        let sample = (width * (height / 2) + 12) as usize;
+        Screen::set_state(w, "home");
+        tick(0);
+        tick(32);
+        let outgoing = w.window().take_snapshot().unwrap();
+        // The clean left margin is still part of the moving wave at this point.
+        assert_eq!(outgoing.as_slice()[sample], reply.as_slice()[sample]);
+        accessible_center(w, "Speaking", "Text");
+        tick(400);
+        phase("listening", "Listening");
+        phase("speaking", "Speaking");
+        phase("listening", "Still listening");
+        let out = qa_output_dir(&repo_root());
+        std::fs::create_dir_all(&out).unwrap();
+        render_and_save_at_size(w, &out, &format!("voice-follow-{width}x{height}.png"), (width, height));
+        Screen::set_state(w, "home");
+        tick(0);
+        tick(400);
+    }
+}
+
+#[test]
+fn muted_mic_remains_visible_beside_a_timer_even_without_the_date() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    w.set_still(true);
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+    Screen::set_mic_off(w, true, "Microphone off");
+    Screen::set_date(w, "Wednesday 30 September");
+    Screen::set_quack_timer_rows(w, &[quack::ui::TimerLineView {
+        id: "tea".into(), name: "Tea".into(), left: "03:00".into(),
+        detail: String::new(), remaining: 0.5, paused: false,
+    }]);
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(width, height));
+        for show_date in [false, true] {
+            w.set_clock_show_date(show_date);
+            slint::platform::update_timers_and_animations();
+            let (x, y) = accessible_center(w, "Microphone off", "Text");
+            assert!(x < accessible_center(w, "Tea", "Text").0 && y < 146.0);
+            if show_date {
+                assert!(y > accessible_center(w, "Wednesday 30 September", "Text").1 + 30.0);
+                let out = qa_output_dir(&repo_root());
+                std::fs::create_dir_all(&out).unwrap();
+                render_and_save_at_size(w, &out, &format!("mic-off-{width}x{height}.png"), (width, height));
+            }
         }
     }
 }
@@ -6882,9 +7713,15 @@ fn home_activity_exits_hold_content_and_keep_clock_fixed_in_both_orientations() 
         let capture = |name: &str| render_and_save_at_size(
             w, &out, &format!("tiles-{width}x{height}-{name}.png"), (width, height),
         );
-        // The header may animate but all clock and dock pixels must stay stationary.
+        // Timer changes never move the clock. Portrait alone reserves a transport row
+        // above the dock, released only as the last media metadata fades out.
         let body = |frame: &SharedPixelBuffer<Rgba8Pixel>| {
-            frame.as_bytes()[(width * 126 * 4) as usize..].to_vec()
+            // In portrait the equalizer animates independently above the dock.
+            let end = if width < height { height - 284 } else { height };
+            frame.as_bytes()[(width * 146 * 4) as usize..(width * end * 4) as usize].to_vec()
+        };
+        let dock = |frame: &SharedPixelBuffer<Rgba8Pixel>| {
+            frame.as_bytes()[(width * (height - 176) * 4) as usize..].to_vec()
         };
         w.set_still(true);
         Screen::set_ha_configured(w, true);
@@ -6919,7 +7756,12 @@ fn home_activity_exits_hold_content_and_keep_clock_fixed_in_both_orientations() 
         assert!(has_label("Morning song"));
         tick(240);
         let solo = capture("timer-solo");
-        assert!(body(&paired) == body(&leaving) && body(&leaving) == body(&solo));
+        if width < height {
+            assert!(body(&paired) != body(&solo), "portrait should reclaim the player row");
+            assert!(dock(&paired) == dock(&leaving) && dock(&leaving) == dock(&solo));
+        } else {
+            assert!(body(&paired) == body(&leaving) && body(&leaving) == body(&solo));
+        }
         assert!(!has_label("Open media player"));
         Screen::set_ha_configured(w, false);
         assert!(w.get_qa_transitions_settled());
@@ -6974,7 +7816,7 @@ fn app_push_and_back_pop_reveal_a_stationary_home_dock_in_both_orientations() {
         let start = w.get_qa_subscreen_x();
         assert!((start - (width as f32 * 0.28).min(280.0)).abs() < 0.5);
         let opening = capture("push");
-        assert_rgb(&opening, 45, dock_y, [255, 218, 135]);
+        assert_rgb(&opening, if width == 800 { 48 } else { 124 }, dock_y, [45, 41, 37]);
         assert_eq!(apps(), dock);
         let incoming = back();
         settle();
@@ -6992,8 +7834,10 @@ fn app_push_and_back_pop_reveal_a_stationary_home_dock_in_both_orientations() {
         let closing = capture("pop");
         assert!((back().0 - x - offset).abs() < 1.0, "outgoing header detached");
         assert_eq!(apps(), dock);
-        let dimmed = pixel_at(&closing, 45, dock_y);
-        assert!(dimmed.r > 150 && dimmed.r < 255 && dimmed.r > dimmed.g);
+        // Sample the exposed Home background. The dock is centered and inset.
+        let dimmed = pixel_at(&closing, 8, dock_y);
+        let resting = pixel_at(&home, 8, dock_y);
+        assert!(dimmed.r > 14 && dimmed.r < resting.r && dimmed.r > dimmed.g);
         settle();
         assert_eq!(w.get_qa_back_dismiss_page().as_str(), "");
         assert_eq!(w.get_qa_subscreen_x(), 0.0);
@@ -7008,5 +7852,1092 @@ fn app_push_and_back_pop_reveal_a_stationary_home_dock_in_both_orientations() {
             assert_eq!(w.get_qa_back_dismiss_page().as_str(), "");
             assert!(w.get_qa_transitions_settled());
         }
+    }
+}
+
+#[test]
+fn clock_editor_compares_all_faces_and_commits_only_the_selected_settings() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::set_still(w, true);
+    Screen::set_clock(w, "19:41");
+    let tap = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        w.set_clock_face("flip".into());
+        w.set_clock_show_date(true);
+        w.set_clock_24h(true);
+        w.set_clock_editor_open(true);
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("clock-{orientation}-{name}.png"), size,
+        );
+        capture("faces");
+        let [flip, minimal, analog, night] =
+            ["Flip", "Minimal", "Analog", "Night"].map(|name| accessible_center(w, name, "Button"));
+        assert!(flip.0 < minimal.0 && analog.0 < night.0);
+        assert_eq!(flip.1, minimal.1);
+        assert_eq!(analog.1, night.1);
+        assert!(flip.1 < analog.1);
+        for (label, value) in [("Minimal", "minimal"), ("Analog", "analog"), ("Night", "night"), ("Flip", "flip")] {
+            tap(label);
+            assert_eq!(w.get_clock_face().as_str(), value);
+        }
+        tap("24-hour time");
+        tap("Date on");
+        assert!(!w.get_clock_24h() && !w.get_clock_show_date());
+        capture("formats");
+        tap("Done");
+        assert!(!w.get_clock_editor_open());
+    }
+}
+
+#[test]
+fn timers_alarms_and_reminders_use_the_visible_actions_in_both_orientations() {
+    use quack::ui::{AlarmLineView, TimerLineView};
+    use std::{cell::Cell, rc::Rc};
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::set_still(w, true);
+    Screen::set_clock(w, "07:24");
+    let duration = Rc::new(Cell::new(0));
+    let saved = Rc::new(Cell::new((0, 0, 0)));
+    let events = Rc::new(Cell::new(""));
+    let minutes = duration.clone();
+    Screen::on_timer_start(w, move |m| minutes.set(m));
+    let alarm = saved.clone();
+    Screen::on_alarm_save(w, move |h, m, d| alarm.set((h, m, d)));
+    let action = events.clone();
+    Screen::on_snooze(w, move || action.set("extend"));
+    let action = events.clone();
+    Screen::on_stop_clicked(w, move |_| action.set("stop"));
+    let action = events.clone();
+    Screen::on_notice_ok(w, move || action.set("done"));
+    let action = events.clone();
+    Screen::on_notice_snooze(w, move || action.set("later"));
+    let action = events.clone();
+    Screen::on_undo_clicked(w, move || action.set("undo"));
+    let modifications = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let calls = modifications.clone();
+    Screen::on_quack_timer_modified(w, move |id, action| calls.borrow_mut().push((id, action)));
+    let tap = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    let active = TimerLineView {
+        id: "tea".into(), name: "Tea".into(), left: "05:00".into(), remaining: 0.64,
+        detail: "Ends at 07:29".into(), paused: false,
+    };
+    let alarm = AlarmLineView { id: 1, time: "07:30".into(), days: "Monday – Friday".into(), on: true };
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("timer-{orientation}-{name}.png"), size,
+        );
+        Screen::set_page(w, "timers");
+        Screen::set_state(w, "home");
+        Screen::set_timer_rows(w, &[]);
+        Screen::set_alarm_rows(w, &[]);
+        capture("empty");
+        for m in [3, 5, 10] {
+            tap(&format!("{m} min"));
+            assert_eq!(duration.get(), m);
+        }
+        tap("New timer");
+        tap("15 min");
+        capture("custom");
+        let tree = w.qa_ui_tree().0;
+        assert!(tree["elements"].as_array().unwrap().iter().any(|el| el["label"] == "Start 15 min"));
+        tap("Start");
+        assert_eq!(duration.get(), 15);
+        tap("New alarm");
+        capture("alarm");
+        tap("Tue");
+        tap("Thu");
+        capture("custom-days");
+        tap("Save");
+        assert_eq!(saved.get(), (7, 0, 0b10101), "Mon/Wed/Fri must retain their bitmask");
+        Screen::set_undo(w, "Timer removed");
+        capture("undo");
+        let (_, undo) = accessible_center(w, "Undo", "Button");
+        let (_, create) = accessible_center(w, "New timer", "Button");
+        assert!(undo + 92.0 < create, "Undo must leave New timer reachable");
+        events.set("");
+        refresh_during_press(w, "Undo", "Button", || Screen::set_undo(w, "Alarm removed"));
+        assert_eq!(events.get(), "", "undoing a timer must never undo the next alarm");
+        tap("Undo");
+        assert_eq!(events.get(), "undo");
+        Screen::set_undo(w, "");
+        // Put the list in scrolling mode even on the taller display.
+        let mut stack = vec![active.clone()];
+        stack.extend((1..=10).map(|i| TimerLineView {
+            id: format!("bake-{i}"),
+            name: format!("Bake {i}"),
+            left: "10:00".into(),
+            ..active.clone()
+        }));
+        Screen::set_quack_timer_rows(w, &stack);
+        refresh_during_press(w, "Pause · Tea", "Button", || {
+            stack[0].left = "04:59".into();
+            Screen::set_quack_timer_rows(w, &stack);
+        });
+        assert_eq!(modifications.take(), [("tea".into(), "pause".into())]);
+        refresh_during_press(w, "Pause · Tea", "Button", || {
+            stack[1].left = "00:12".into();
+            Screen::set_quack_timer_rows(w, &stack);
+        });
+        assert!(modifications.borrow().is_empty(), "the next timer inherited a tap");
+        refresh_during_press(w, "Pause · Bake 1", "Button", || {
+            stack[1].id = "replacement".into();
+            Screen::set_quack_timer_rows(w, &stack);
+        });
+        assert!(modifications.borrow().is_empty(), "the replacement timer inherited a tap");
+        Screen::set_quack_timer_rows(w, &[]);
+        Screen::set_timer_rows(w, std::slice::from_ref(&active));
+        capture("active");
+        Screen::set_alarm_rows(w, std::slice::from_ref(&alarm));
+        capture("alarm-set");
+        let second = TimerLineView {
+            id: "soup".into(),
+            name: "Soup".into(),
+            left: "15:00".into(),
+            detail: "Ends at 07:39".into(),
+            ..active.clone()
+        };
+        Screen::set_timer_rows(w, &[active.clone(), second]);
+        capture("two-and-alarm");
+        let (_, alarm_y) = accessible_center(w, "07:30 · On", "Button");
+        let (_, new_y) = accessible_center(w, "New timer", "Button");
+        assert!(alarm_y + 100.0 < new_y, "the alarm must clear the pinned actions");
+        Screen::set_ui_language(w, "he");
+        capture("alarm-rtl");
+        let mid = size.0 as f32 / 2.0;
+        assert!(accessible_center(w, "השהיה · Tea", "Button").0 < mid);
+        assert!(accessible_center(w, "07:30 · פעיל", "Button").0 < mid);
+        assert!(accessible_center(w, "חזרה", "Button").0 > mid);
+        Screen::set_ui_language(w, "en");
+        Screen::set_timer_rows(w, std::slice::from_ref(&active));
+        Screen::set_ringing(w, "Pasta", "Ready for 0:05", false);
+        Screen::set_state(w, "ringing");
+        capture("ringing");
+        tap("+1 minute");
+        assert_eq!(events.get(), "extend");
+        tap("Stop");
+        assert_eq!(events.get(), "stop");
+        Screen::set_ringing(w, "07:30", "Ready for 0:08", true);
+        capture("alarm-ringing");
+        events.set("");
+        lane_b_dispatch_tap(w.window(), 220.0, 235.0);
+        assert_eq!(events.get(), "stop");
+        Screen::set_state(w, "home");
+        Screen::set_notice(w, true, "Reminder", "Water the plants", "Today at 07:30", "Later");
+        capture("reminder");
+        events.set("");
+        lane_b_dispatch_tap(w.window(), 220.0, 235.0);
+        assert_eq!(events.get(), "", "an incidental touch must not dismiss a reminder");
+        tap("Later");
+        assert_eq!(events.get(), "later");
+        tap("Done");
+        assert_eq!(events.get(), "done");
+        Screen::set_notice(w, false, "", "", "", "");
+    }
+}
+
+#[test]
+fn tray_tabs_levels_and_updates_are_consistent_in_both_orientations() {
+    use std::{cell::Cell, rc::Rc};
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::set_still(w, true);
+    Screen::set_page(w, "home");
+    Screen::set_state(w, "home");
+    let alarm = Rc::new(Cell::new(-1));
+    let level = alarm.clone();
+    Screen::on_control_alarm_volume(w, move |v| level.set(v));
+    let toggles = Rc::new(Cell::new(0));
+    let count = toggles.clone();
+    Screen::on_music_toggle(w, move || count.set(count.get() + 1));
+    let stops = Rc::new(Cell::new(0));
+    let count = stops.clone();
+    Screen::on_airplay_stop(w, move || count.set(count.get() + 1));
+    let tap = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("tray-{orientation}-{name}.png"), size,
+        );
+        Screen::set_clock(w, "09:41");
+        Screen::set_clock_face(w, "minimal");
+        Screen::set_date(w, "Tuesday 24 November");
+        w.invoke_reveal_clock_controls();
+        Screen::set_calendar_glance(w, true, "Pediatrician", "Tomorrow · 09:30");
+        capture("glance");
+        accessible_center(w, "Next event", "Button");
+        Screen::set_calendar_glance(w, false, "", "");
+        Screen::set_volume_hud(w, 65, false);
+        Screen::set_volume_shown(w, true);
+        capture("volume");
+        Screen::set_volume_hud(w, 0, true);
+        capture("muted");
+        Screen::set_volume_shown(w, false);
+
+        // The first drag can start with the dock already revealed.
+        let button = slint::platform::PointerEventButton::Left;
+        let start = slint::LogicalPosition::new(size.0 as f32 / 2.0, 16.0);
+        let end = slint::LogicalPosition::new(start.x, 312.0);
+        use slint::platform::WindowEvent;
+        w.window().dispatch_event(WindowEvent::PointerMoved { position: start });
+        w.window().dispatch_event(WindowEvent::PointerPressed { position: start, button });
+        for i in 1..=8 {
+            let position = slint::LogicalPosition::new(start.x, start.y + 37.0 * i as f32);
+            w.window().dispatch_event(WindowEvent::PointerMoved { position });
+        }
+        capture("drag");
+        assert!(w.get_control_dragging() && !w.get_control_open());
+        w.window().dispatch_event(WindowEvent::PointerReleased { position: end, button });
+        assert!(w.get_control_open());
+        Screen::set_mic_off(w, true, "Microphone off");
+        capture("mic");
+        accessible_center(w, "Mic off", "Text");
+        assert!(w.qa_ui_tree().0["elements"].as_array().unwrap().iter()
+            .any(|e| e["role"] == "Button" && e["label"] == "Mic" && e["checked"] == false));
+        Screen::set_mic_off(w, false, "");
+        w.set_alarm_volume(30);
+        capture("levels");
+        tap("Decrease alarm volume");
+        assert_eq!(alarm.get(), 30, "alarm minimum");
+        tap("Increase alarm volume");
+        assert_eq!(alarm.get(), 35, "one step must add five");
+        let controls = accessible_center(w, "Controls", "Button");
+        let updates = accessible_center(w, "Updates", "Button");
+        assert!(controls.0 < updates.0);
+        tap("Updates");
+        capture("empty");
+        assert_eq!(accessible_center(w, "Controls", "Button"), controls);
+        assert_eq!(accessible_center(w, "Updates", "Button"), updates);
+        Screen::set_calendar_glance(w, true, "Pediatrician", "Tomorrow · 09:30");
+        capture("calendar");
+        let tree = w.qa_ui_tree().0;
+        assert!(tree["elements"].as_array().unwrap().iter().any(|e| e["label"] == "Tomorrow · 09:30"));
+        Screen::set_calendar_glance(w, false, "", "");
+        let track = |title: &str| quack::ui::MusicView {
+            title: title.into(),
+            artist: "Quack".into(),
+            ..Default::default()
+        };
+        Screen::set_music_control_target(w, "");
+        Screen::set_music(w, Some(&track("Morning Walk")));
+        capture("sender");
+        accessible_center(w, "Open Now Playing", "Button");
+        let tree = w.qa_ui_tree().0;
+        assert!(!tree["elements"].as_array().unwrap().iter().any(|e|
+            e["label"] == "Pause Morning Walk" || e["label"] == "Play Morning Walk"));
+        tap("Stop Morning Walk");
+        assert_eq!(stops.take(), 1, "the tray can stop local playback without remote control");
+        refresh_during_press(w, "Stop Morning Walk", "Button", || {
+            Screen::set_music_control_target(w, "airplay");
+        });
+        assert_eq!(stops.get(), 0, "the same track on another sender needs a new press");
+        capture("music");
+        tap("Stop Morning Walk");
+        assert_eq!(stops.take(), 1, "a fresh Stop reaches the active sender");
+        refresh_during_press(w, "Pause Morning Walk", "Button", || {
+            Screen::set_music(w, Some(&track("Sunrise")));
+        });
+        assert_eq!(toggles.get(), 0, "a new track inherited the previous tap");
+        tap("Pause Sunrise");
+        assert_eq!(toggles.take(), 1);
+        Screen::set_music(w, None);
+        tap("Controls");
+        w.set_ui_lang("he".into());
+        capture("rtl");
+        assert!(accessible_center(w, "Controls", "Button").0 > accessible_center(w, "Updates", "Button").0);
+        let (x, y) = accessible_center(w, "עוצמת שעון מעורר", "Slider");
+        lane_b_dispatch_tap(w.window(), x - 100.0, y);
+        let higher = alarm.get();
+        lane_b_dispatch_tap(w.window(), x + 100.0, y);
+        assert!(higher > alarm.get(), "Hebrew increases toward the left");
+        w.set_ui_lang("en".into());
+        w.set_control_open(false);
+        let _ = w.window().take_snapshot();
+    }
+}
+
+#[test]
+fn household_prompt_preserves_the_question_and_the_reported_outcome() {
+    use std::{cell::Cell, rc::Rc};
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    w.set_still(true);
+    Screen::set_page(w, "home");
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    let answered = Rc::new(Cell::new(None));
+    let event = answered.clone();
+    Screen::on_ask_answered(w, move |answer| event.set(Some(answer)));
+    let tap = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("house-{orientation}-{name}.png"), size,
+        );
+        Screen::set_ask(w, true, "Would you like to close the blinds?", "Living room", 0.9);
+        slint::platform::update_timers_and_animations();
+        accessible_center(w, "Confirm · Would you like to close the blinds?", "Button");
+        tap("Cancel");
+        assert_eq!(answered.take(), Some(false));
+        Screen::set_ask(w, true, "Close blinds?", "Living room", 0.8);
+        capture("confirm");
+        tap("Close blinds");
+        assert_eq!(answered.take(), Some(true));
+        Screen::set_ask_working(w, true, "Living room blinds", false);
+        capture("pending");
+        assert!(!w.qa_ui_tree().0["elements"].as_array().unwrap().iter()
+            .any(|item| item["role"] == "Button" && item["label"] == "Close blinds"));
+        Screen::set_ask(w, false, "", "", -1.0);
+        Screen::set_ask_working(w, false, "", false);
+        Screen::set_done(w, true, "Living room blinds closed", true);
+        Screen::set_done_parts(w, "Living room blinds", "Closed");
+        Screen::set_done_popup(w, true, 0.82);
+        Screen::set_done_from_ask(w, true);
+        capture("confirmed");
+        accessible_center(w, "Undo", "Button");
+        Screen::set_done(w, false, "", false);
+        Screen::set_done_popup(w, false, -1.0);
+        Screen::set_done_from_ask(w, false);
+    }
+}
+
+#[test]
+fn home_room_scenes_and_presence_use_native_rows() {
+    use quack::presence::{PresenceConfig, PresenceRoster};
+    use quack::ui::{HomeSceneView, HomeTileView};
+    use std::{cell::RefCell, rc::Rc};
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::set_still(w, true);
+    Screen::set_page(w, "home-app");
+    let people = PresenceRoster::from_ha_states(&serde_json::json!([
+        {"entity_id":"person.alex","state":"home","attributes":{"friendly_name":"Alex"}},
+        {"entity_id":"person.sam","state":"not_home","attributes":{"friendly_name":"Sam"}}
+    ]), &[], &PresenceConfig::default());
+    let mut scenes = ["Good morning", "Dinner", "Movie night", "All off"].map(|name| HomeSceneView {
+        id: name.to_lowercase(), name: name.into(), ..Default::default()
+    });
+    let devices = [
+        ("Kitchen Island", "light", "80%"), ("Sofa Lamp", "light", "Warm"),
+        ("Garden Blinds", "cover", "Closed"), ("Fan", "fan", "Breeze"),
+        ("Thermostat", "climate", "22°"), ("Front Door", "lock", "Locked"),
+    ].map(|(name, kind, detail)| HomeTileView {
+        id: name.to_lowercase(), name: name.into(), kind: kind.into(), detail: detail.into(),
+        level: if name == "Kitchen Island" { 80 } else { -1 }, on: kind != "cover", available: true,
+        ..Default::default()
+    });
+    Screen::set_home_guest_available(w, true);
+    Screen::set_home_rooms(w, &["Kitchen", "Living room", "Garden", "Bedroom"].map(String::from));
+    let tap = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    let device_levels = Rc::new(RefCell::new(Vec::new()));
+    let levels = device_levels.clone();
+    Screen::on_home_level_changed(w, move |id, level| levels.borrow_mut().push((id, level)));
+    let device_commands = Rc::new(RefCell::new(Vec::new()));
+    let calls = device_commands.clone();
+    Screen::on_home_device_command(w, move |id, action, _| calls.borrow_mut().push((id, action)));
+    let scene = Rc::new(RefCell::new(String::new()));
+    let action = scene.clone();
+    Screen::on_home_scene_clicked(w, move |name| *action.borrow_mut() = name);
+    let action = scene.clone();
+    Screen::on_home_scene_undo(w, move |key| *action.borrow_mut() = key);
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("house-{orientation}-{name}.png"), size,
+        );
+        Screen::set_home_presence(w, Some(&people), "ready");
+        w.set_home_room("".into());
+        Screen::set_home_tiles(w, &devices);
+        Screen::set_home_scenes(w, &scenes);
+        slint::platform::update_timers_and_animations();
+        capture("devices");
+        // Never transfer an in-progress toggle to a different light at the same position.
+        refresh_during_press(w, "Kitchen Island", "Button", || {
+            let mut replacement = devices.clone();
+            replacement.swap(0, 1);
+            Screen::set_home_tiles(w, &replacement);
+        });
+        assert!(device_commands.borrow().is_empty(), "the replacement light received a tap");
+
+        // Updating a level on the original device must preserve an in-progress gesture.
+        Screen::set_home_tiles(w, &devices);
+        refresh_during_press(w, "Kitchen Island", "Slider", || {
+            let mut refreshed = devices.clone();
+            refreshed[0].level = 75;
+            Screen::set_home_tiles(w, &refreshed);
+        });
+        assert_eq!(device_levels.take(), [("kitchen island".into(), 50)]);
+        tap("Kitchen Island");
+        assert_eq!(device_commands.take(), [("kitchen island".into(), "off".into())]);
+        let mut failure = devices.clone();
+        failure[0].tone = "error".into();
+        Screen::set_home_tiles(w, &failure);
+        slint::platform::update_timers_and_animations();
+        capture("failed");
+        accessible_center(w, "Couldn’t update Kitchen Island", "Text");
+        accessible_center(w, "Turn off Kitchen Island", "Button");
+        tap("Dismiss error");
+        Screen::set_home_tiles(w, &devices);
+        tap("Rooms");
+        capture("rooms");
+        tap("Kitchen");
+        assert_eq!(Screen::home_room(w), "Kitchen");
+        tap("Overview");
+        tap("All devices");
+        assert_eq!(Screen::home_room(w), "__all__");
+        capture("grid");
+        accessible_center(w, "Turn off Sofa Lamp", "Button");
+        let many: Vec<_> = (1..=18)
+            .map(|i| HomeTileView {
+                id: format!("light.{i}"),
+                name: format!("Lamp {i}"),
+                ..devices[0].clone()
+            })
+            .collect();
+        Screen::set_home_tiles(w, &many);
+        capture("all-first");
+        tap("Next page");
+        capture("all-next");
+        let next = if orientation == "landscape" { "Lamp 7" } else { "Lamp 9" };
+        accessible_center(w, next, "Button");
+        tap("Previous page");
+        accessible_center(w, "Lamp 1", "Button");
+        Screen::set_home_tiles(w, &devices);
+        tap("Overview");
+        tap("Scenes");
+        capture("scenes");
+        scene.take();
+        refresh_during_press(w, "Dinner", "Button", || {
+            let mut reordered = scenes.clone();
+            reordered.swap(0, 1);
+            Screen::set_home_scenes(w, &reordered);
+        });
+        assert!(scene.borrow().is_empty(), "the replacement scene was activated");
+        Screen::set_home_scenes(w, &scenes);
+        tap("Dinner");
+        assert_eq!(scene.borrow().as_str(), "dinner");
+        scenes[1].active = true;
+        Screen::set_home_scenes(w, &scenes);
+        Screen::set_home_scene_undo_receipt(w, "test-receipt");
+        capture("applied");
+        tap("Undo");
+        assert_eq!(scene.borrow().as_str(), "test-receipt");
+        Screen::set_home_scene_undo_receipt(w, "");
+        scenes[1].active = false;
+        tap("Who's home");
+        capture("people");
+        tap("Close");
+        Screen::set_home_tiles(w, &[]);
+        capture("empty");
+        tap("Choose a room");
+        tap("All rooms");
+        assert_eq!(Screen::home_room(w), "__all__");
+        Screen::set_home_presence(w, None, "offline");
+        capture("offline");
+    }
+}
+
+#[test]
+fn home_sheets_follow_reported_capabilities() {
+    use quack::ui::HomeControlSheetView;
+    use std::{cell::RefCell, rc::Rc};
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::set_still(w, true);
+    Screen::set_home_presence(w, None, "ready");
+    Screen::set_page(w, "home-app");
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let sent = commands.clone();
+    w.on_home_device_command(move |id, command, argument| {
+        sent.borrow_mut().push((id.to_string(), command.to_string(), argument.to_string()));
+    });
+    let tap = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    let device = |id: &str, name: &str| HomeControlSheetView {
+        id: id.into(), kind: id.into(), name: name.into(), room: "Living room".into(),
+        open: true, available: true, on: true, level: 63, ..Default::default()
+    };
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("house-{orientation}-{name}.png"), size,
+        );
+        Screen::set_home_control_sheet(w, &HomeControlSheetView {
+            supports_color_temp: true, color_temp_kelvin: 3200, min_kelvin: 2200, max_kelvin: 6200,
+            supports_rgb: true, ..device("light", "Kitchen Island")
+        });
+        capture("light");
+        tap("3200 K");
+        tap("Blue");
+        let (x, y) = accessible_center(w, "Brightness", "Slider");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert_eq!(commands.take(), [
+            ("light".into(), "on_kelvin".into(), "3200".into()),
+            ("light".into(), "on_rgb".into(), "96,176,255".into()),
+            ("light".into(), "on_brightness".into(), "50".into()),
+        ]);
+        Screen::set_home_control_sheet(w, &HomeControlSheetView {
+            fan_modes: ["Normal", "Breeze", "Sleep"].map(String::from).into(),
+            fan_mode: "Breeze".into(), level: 100, percentage_step: 25, ..device("fan", "Bedroom Fan")
+        });
+        capture("fan");
+        tap("50%");
+        tap("Sleep");
+        assert_eq!(commands.take(), [
+            ("fan".into(), "set_percentage".into(), "50".into()),
+            ("fan".into(), "set_fan_mode".into(), "Sleep".into()),
+        ]);
+        let mut blind = HomeControlSheetView {
+            supports_position: true, level: 100, ..device("cover", "Window Blinds")
+        };
+        Screen::set_home_control_sheet(w, &blind);
+        capture("blinds");
+        let (x, y) = accessible_center(w, "Position", "Slider");
+        lane_b_dispatch_tap(w.window(), x, y);
+        tap("Stop");
+        assert_eq!(commands.take(), [
+            ("cover".into(), "set_position".into(), "50".into()),
+            ("cover".into(), "stop".into(), "".into())
+        ]);
+        blind.supports_position = false;
+        blind.available = false;
+        Screen::set_home_control_sheet(w, &blind);
+        capture("unavailable");
+        let tree = w.qa_ui_tree().0;
+        accessible_center(w, "Offline", "Text");
+        accessible_center(w, "Done", "Button");
+        assert!(!tree["elements"].as_array().unwrap().iter().any(|e| {
+            e["label"] == "Open" || e["label"] == "Close Window Blinds" || e["label"] == "Position"
+        }), "an offline device cannot show a stale position or actions");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert!(commands.borrow().is_empty(), "unavailable devices cannot receive changes");
+        blind.available = true;
+        blind.on = false;
+        Screen::set_home_control_sheet(w, &blind);
+        capture("reconnected");
+        accessible_center(w, "Closed", "Text");
+        accessible_center(w, "Open", "Button");
+        Screen::set_home_control_sheet(w, &HomeControlSheetView {
+            hvac_mode: "cool".into(), target_temp: 22.0, current_temp: "24.5°".into(),
+            hvac_modes: ["cool", "heat", "auto", "off"].map(String::from).into(),
+            fan_modes: ["auto", "low", "high"].map(String::from).into(),
+            ..device("climate", "Living room")
+        });
+        capture("climate");
+        tap("More controls");
+        capture("modes");
+        tap("Heat");
+        assert_eq!(commands.take(), [("climate".into(), "set_hvac_mode".into(), "heat".into())]);
+        Screen::set_home_control_sheet(w, &HomeControlSheetView::default());
+    }
+}
+
+#[test]
+fn local_camera_gallery_and_privacy_in_both_orientations() {
+    use quack::camera_ui::CameraUiState;
+    use std::{cell::Cell, rc::Rc};
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    let fixtures = repo_root().join("crates/spike-ui/fixtures");
+    let photos: Vec<_> = ["sounds/mallard-duck", "youtube/big-trucks", "youtube/airplay-cover",
+        "sounds/dump-truck", "youtube/woodshop-craft", "youtube/pond-morning"]
+        .iter().enumerate()
+        .map(|(i, name)| (load_rgba_png(&fixtures.join(format!("{name}.png"))), format!("05/12 · 07:{:02}", 24 - i)))
+        .collect();
+    let privacy = |live: bool, closed: bool, allowed: bool, message: &str| {
+        Screen::set_camera_privacy(w, &CameraUiState {
+            hardware_present: true, shutter_closed: closed, streaming_active: live,
+            allow_camera: allowed, status_label: String::new(),
+            toast_message: (!message.is_empty()).then(|| message.to_owned()),
+        });
+    };
+    let shoots = Rc::new(Cell::new(0));
+    let tapped = shoots.clone();
+    Screen::on_camera_shoot(w, move || tapped.set(tapped.get() + 1));
+    let opened = Rc::new(Cell::new(usize::MAX));
+    let tapped = opened.clone();
+    Screen::on_photo_open(w, move |i| tapped.set(i));
+    let deleted = Rc::new(Cell::new(0));
+    let tapped = deleted.clone();
+    Screen::on_photo_delete(w, move || tapped.set(tapped.get() + 1));
+    let tap = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    let no_shutter = || {
+        let (tree, _) = w.qa_ui_tree();
+        assert!(
+            !tree["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|el| el["label"] == "Take photo" && el["role"] == "Button")
+        );
+    };
+    Screen::set_still(w, true);
+    Screen::set_state(w, "home");
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("local-{orientation}-{name}.png"), size,
+        );
+        Screen::set_page(w, "home");
+        privacy(true, false, true, "");
+        capture("active");
+        let (x, _) = accessible_center(w, "Camera in use", "Text");
+        assert!((x - size.0 as f32 / 2.0).abs() < 48.0, "{orientation}: camera privacy indicator is off center");
+        privacy(false, true, true, "Camera Covered");
+        capture("closed");
+        privacy(false, false, false, "Camera Ready");
+        capture("ready");
+        assert!(!Screen::camera_allow(w));
+
+        Screen::set_page(w, "camera");
+        Screen::set_camera(w, Some(photos[0].0.clone()), "live", "");
+        privacy(false, false, false, "");
+        capture("disabled");
+        no_shutter();
+        privacy(false, true, true, "");
+        capture("covered");
+        no_shutter();
+        privacy(false, false, true, "");
+        Screen::set_camera(w, None, "starting", "");
+        capture("starting");
+        no_shutter();
+        Screen::set_camera(w, Some(photos[0].0.clone()), "live", "");
+        capture("live");
+        shoots.set(0);
+        tap("Take photo");
+        Screen::set_camera(w, None, "live", "2");
+        capture("count");
+        tap("Cancel");
+        assert_eq!(shoots.get(), 2, "same shutter cancels the countdown");
+        Screen::set_camera(w, None, "taking", "");
+        capture("taking");
+        no_shutter();
+        Screen::set_camera_caption(w, "Photo saved · 07:24");
+        Screen::set_camera(w, None, "photo", "");
+        capture("saved");
+        Screen::set_camera(w, None, "failed", "");
+        capture("failed");
+        no_shutter();
+        tap("Photos");
+        assert_eq!(Screen::get_page(w), "photos");
+        Screen::set_photo_thumbs(w, vec![], true);
+        capture("loading");
+        Screen::set_photo_thumbs(w, vec![], false);
+        capture("empty");
+        tap("Open camera");
+        assert_eq!(Screen::get_page(w), "camera");
+        Screen::set_page(w, "photos");
+        Screen::set_photo_thumbs(w, photos.clone(), false);
+        capture("gallery");
+        opened.set(usize::MAX);
+        tap("Photo 1 · 05/12 · 07:24");
+        assert_eq!(opened.get(), 0);
+        Screen::set_photo(w, photos[0].0.clone(), &photos[0].1);
+        Screen::set_page(w, "photo");
+        capture("detail");
+        deleted.set(0);
+        tap("Delete photo");
+        capture("delete");
+        assert_eq!(Screen::get_dialog(w), "photo-delete");
+        tap("Cancel");
+        assert!(Screen::get_dialog(w).is_empty());
+        assert_eq!(deleted.get(), 0);
+        tap("Delete photo");
+        // A second tap on the original action is blocked by the modal scrim.
+        let (tree, _) = w.qa_ui_tree();
+        let action = tree["elements"].as_array().unwrap().iter()
+            .filter(|el| el["label"] == "Delete photo" && el["role"] == "Button")
+            .find(|el| el["bounds"][3].as_f64() == Some(80.0)).expect("confirm photo removal");
+        lane_b_dispatch_tap(w.window(), action["center"][0].as_f64().unwrap() as f32,
+            action["center"][1].as_f64().unwrap() as f32);
+        assert_eq!(deleted.get(), 1);
+    }
+}
+
+#[test]
+fn music_lyrics_transport_transfer_and_seek_in_both_orientations() {
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::{cell::{Cell, RefCell}, rc::Rc};
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    let cover = load_rgba_png(&repo_root().join("crates/spike-ui/fixtures/youtube/airplay-cover.png"));
+    let tap = |label: &str| {
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    let seeks = Rc::new(RefCell::new(Vec::new()));
+    let events = seeks.clone();
+    Screen::on_airplay_seek(w, move |ms| events.borrow_mut().push(ms));
+    let toggles = Rc::new(Cell::new(0));
+    let events = toggles.clone();
+    Screen::on_music_toggle(w, move || events.set(events.get() + 1));
+    let room = Rc::new(RefCell::new(String::new()));
+    let events = room.clone();
+    Screen::on_airplay_transfer_room_selected(w, move |value| *events.borrow_mut() = value);
+    let stops = Rc::new(Cell::new(0));
+    let events = stops.clone();
+    Screen::on_airplay_stop(w, move || events.set(events.get() + 1));
+    Screen::set_still(w, true);
+    Screen::set_state(w, "home");
+    Screen::set_page(w, "airplay");
+    Screen::set_airplay_meta(w, "Quack Display", true);
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("player-{orientation}-{name}.png"), size,
+        );
+        Screen::set_music(w, None);
+        Screen::set_music_cover(w, None, false);
+        Screen::set_quack_settings(w, &QuackSettingsView { airplay_status: "Ready".into(), ..Default::default() });
+        capture("ready");
+        Screen::set_quack_settings(w, &QuackSettingsView { airplay_status: "Connecting".into(), ..Default::default() });
+        capture("connecting");
+        stops.set(0);
+        tap("Stop");
+        assert_eq!(stops.get(), 1);
+        Screen::set_music(
+            w,
+            Some(&MusicView {
+                title: String::new(),
+                artist: String::new(),
+                album: String::new(),
+                source: "Spotify".into(),
+            }),
+        );
+        capture("loading");
+        tap("Stop");
+        assert_eq!(stops.get(), 2);
+        Screen::set_music(w, Some(&MusicView {
+            title: "Midnight in the Greenhouse".into(), artist: "Quack Quartet".into(),
+            source: "Spotify".into(), album: "After Dark".into(),
+        }));
+        Screen::set_music_control_target(w, "provider:spotify");
+        Screen::set_music_lyrics_open(w, false);
+        Screen::set_airplay_extended(w, 32_000, 200_000, "", 0, &["Kitchen".into(), "Office".into()]);
+        capture("no-art");
+        Screen::set_music_cover(w, Some(cover.clone()), false);
+        Screen::set_volume_hud(w, 40, false);
+        Screen::set_volume_shown(w, true);
+        capture("volume");
+        Screen::set_volume_shown(w, false);
+        tap("Lyrics");
+        capture("empty");
+        accessible_center(w, "Lyrics unavailable for this track", "Text");
+        Screen::set_music_lyrics_plain(
+            w,
+            true,
+            concat!(
+                "The glass reflects a second garden.\n\n",
+                "A little rain between the leaves.\n\n",
+                "A window opens on the courtyard.\n\n",
+                "We count the lights above the trees.\n\n",
+                "The gate swings shut behind the gardener.\n\n",
+                "And quiet settles on the street.",
+            ),
+        );
+        capture("plain");
+        tap("Cover");
+        Screen::set_music_lyrics_plain(w, false, "");
+        tap("Move music");
+        capture("rooms");
+        room.borrow_mut().clear();
+        let rooms = ["Office".into(), "Kitchen".into()];
+        refresh_during_press(w, "Move music to Kitchen", "Button", || {
+            Screen::set_airplay_extended(w, 32_250, 200_000, "", 0, &rooms);
+        });
+        assert!(room.borrow().is_empty(), "room order changed under the finger");
+        refresh_during_press(w, "Move music to Kitchen", "Button", || {
+            Screen::set_airplay_extended(w, 32_500, 200_000, "", 0, &rooms);
+        });
+        assert_eq!(*room.borrow(), "Kitchen", "elapsed time cannot cancel a room selection");
+
+        toggles.set(0);
+        refresh_during_press(w, "Pause", "Button", || {
+            Screen::set_music_cover(w, Some(cover.clone()), true);
+        });
+        assert_eq!(toggles.get(), 0, "a pending Pause cannot turn into Play");
+        tap("Play");
+        assert_eq!(toggles.get(), 1);
+        Screen::set_music_cover(w, Some(cover.clone()), false);
+        refresh_during_press(w, "Stop playback", "Button", || {
+            std::thread::sleep(std::time::Duration::from_millis(130));
+            slint::platform::update_timers_and_animations();
+            Screen::set_music_control_target(w, "provider:apple_music");
+        });
+        assert_eq!(stops.get(), 2, "a held Stop belongs to the old source");
+        Screen::set_music_control_target(w, "provider:spotify");
+        let (x, y) = accessible_center(w, "Seek track position", "Slider");
+        let button = PointerEventButton::Left;
+        let position = LogicalPosition::new(x, y);
+        seeks.borrow_mut().clear();
+        // The same track can continue on a different source before another frame.
+        w.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        Screen::set_music_control_target(w, "provider:apple_music");
+        w.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert!(seeks.borrow().is_empty(), "a new source cannot inherit a seek");
+        Screen::set_music_control_target(w, "provider:spotify");
+        slint::platform::update_timers_and_animations();
+        w.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        let position = LogicalPosition::new(x - (size.0 as f32 - 136.0) * 0.04, y);
+        w.window().dispatch_event(WindowEvent::PointerMoved {position});
+        capture("seek");
+        assert!(seeks.borrow().is_empty());
+        w.window().dispatch_event(WindowEvent::PointerReleased {position, button});
+        assert_eq!(seeks.borrow().len(), 1);
+        assert!((seeks.borrow()[0] - 92_000).abs() < 500);
+        Screen::set_music_control_target(w, "");
+        capture("sender");
+        accessible_center(w, "Control playback on the sender", "Text");
+        tap("Stop playback");
+        assert_eq!(stops.get(), 3, "Stop remains local without remote transport");
+    }
+}
+
+#[test]
+fn settings_sections_pair_camera_and_schedule_in_both_orientations() {
+    use quack::camera_ui::CameraUiState;
+    use std::{cell::Cell, rc::Rc};
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        Screen::set_page(w, "home");
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        Screen::set_still(w, true);
+        Screen::set_clock(w, "07:24");
+        Screen::set_state(w, "home");
+        Screen::set_page(w, "quack-settings");
+        Screen::set_quack_voice_configured(w, true);
+        Screen::set_quack_settings(w, &QuackSettingsView {
+            clock_face: "flip".into(), wake_word_label: "No wake word".into(),
+            wake_word_subtitle: "Tap to record".into(), wake_word_switchable: true,
+            ..Default::default()
+        });
+        Screen::set_camera_privacy(w, &CameraUiState {
+            hardware_present: true, shutter_closed: false, streaming_active: false, allow_camera: false,
+            status_label: String::new(), toast_message: None,
+        });
+        let camera = Rc::new(Cell::new(None));
+        let event = camera.clone();
+        Screen::on_camera_allow_changed(w, move |b| event.set(Some(b)));
+        let pair = Rc::new(Cell::new(false));
+        let event = pair.clone();
+        Screen::on_quack_companion_open_requested(w, move || event.set(true));
+        Screen::on_shell_history(w, |page, direction, commit| {
+            if page == "screen" && direction == -1 && commit { "quack-settings".into() }
+            else { String::new() }
+        });
+        let interval = Rc::new(Cell::new(None));
+        let event = interval.clone();
+        Screen::on_night_changed(w, move |on, a, b| event.set(Some((on, a, b))));
+        let record = Rc::new(Cell::new(false));
+        let event = record.clone();
+        Screen::on_wake_record_new_clicked(w, move || event.set(true));
+        let tap = |label: &str| {
+            w.window().take_snapshot().unwrap();
+            let (x, y) = accessible_center(w, label, "Button");
+            lane_b_dispatch_tap(w.window(), x, y);
+        };
+        let capture = |key: &str| render_and_save_at_size(w, &out, &format!("settings-{orientation}-{key}.png"), size);
+        tap("Home");
+        capture("camera");
+        tap("Pair a phone");
+        assert!(pair.get());
+        let (x, y) = accessible_center(w, "Allow Camera", "Checkbox");
+        lane_b_dispatch_tap(w.window(), x - 180.0, y);
+        assert_eq!(camera.get(), None, "tapping camera status cannot grant access");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert_eq!(camera.get(), Some(true));
+        tap("Display");
+        tap("Analog");
+        capture("analog");
+        tap("Night");
+        capture("night");
+        tap("Flip");
+        w.set_night_on(true);
+        w.set_night_start(23);
+        w.set_night_end(0);
+        tap("Night schedule");
+        capture("schedule");
+        assert_eq!(w.get_page(), "screen");
+        tap("From +");
+        assert_eq!(interval.take(), Some((true, 0, 0)));
+        tap("To −");
+        assert_eq!(interval.take(), Some((true, 23, 23)));
+        w.set_night_start(22);
+        w.set_night_end(7);
+        capture("schedule-set");
+        let (x, y) = accessible_center(w, "Night mode", "Checkbox");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert_eq!(interval.take(), Some((false, 22, 7)));
+        tap("Back");
+        assert_eq!(w.get_page(), "quack-settings");
+        tap("Flip");
+        tap("Voice");
+        capture("record");
+        tap("Record a wake word");
+        assert!(record.get());
+        assert_eq!(w.get_page(), "wake-words");
+    }
+}
+
+#[test]
+fn home_assistant_setup_check_and_recovery_in_both_orientations() {
+    use quack::ui::{HaLine, HaPageView};
+    use std::{cell::Cell, rc::Rc};
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::set_still(w, true);
+    Screen::set_clock(w, "07:24");
+    Screen::set_state(w, "home");
+    Screen::set_quack_voice_configured(w, true);
+    let event = Rc::new(Cell::new(""));
+    let record = |name| {
+        let event = event.clone();
+        move || event.set(name)
+    };
+    Screen::on_ha_check(w, record("check"));
+    Screen::on_ha_ok(w, record("open"));
+    Screen::on_setup_later(w, record("later"));
+    Screen::on_ha_unlink(w, record("unlink"));
+    Screen::on_ha_dismiss(w, record("dismiss"));
+    let repair = record("repair");
+    Screen::on_ha_repair(w, move |id| {
+        assert_eq!(id, "dashboard");
+        repair();
+    });
+    let tap = |label| {
+        w.window().take_snapshot().unwrap();
+        let (x, y) = accessible_center(w, label, "Button");
+        lane_b_dispatch_tap(w.window(), x, y);
+    };
+    let hidden = |label: &str| {
+        let (tree, _) = w.qa_ui_tree();
+        assert!(!tree["elements"].as_array().unwrap().iter().any(|el| el["label"] == label),
+            "{label} must not be available here");
+    };
+    for (orientation, size) in [("landscape", (1280, 800)), ("portrait", (800, 1280))] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(size.0, size.1));
+        let capture = |key: &str| render_and_save_at_size(w, &out, &format!("ha-{key}-{orientation}.png"), size);
+        Screen::set_ha_page(w, &HaPageView::default());
+        Screen::set_page(w, "ha");
+        capture("start");
+        hidden("Unlink");
+        tap("Set up");
+        assert_eq!(event.take(), "check");
+        Screen::set_page(w, "setup");
+        Screen::set_setup(w, "Home Wi-Fi", "ha.example");
+        let qr = quack::companion_ui::encode_qr_rgba("https://ha.example/setup-demo", 320).unwrap();
+        Screen::set_setup_link(w, Some(Image::from_rgba8(qr)), "", false);
+        capture("qr");
+        tap("Later");
+        assert_eq!(event.take(), "later");
+        assert_eq!(Screen::get_page(w), "home");
+        Screen::set_page(w, "ha");
+        let mut state = HaPageView {
+            configured: true,
+            rows: vec![
+                HaLine {
+                    id: "link".into(),
+                    label: "Connection".into(),
+                    detail: "Connected".into(),
+                    ..Default::default()
+                },
+                HaLine {
+                    id: "settings".into(),
+                    label: "Device settings".into(),
+                    detail: "Ready".into(),
+                    ..Default::default()
+                },
+                HaLine {
+                    id: "dashboard".into(),
+                    label: "Dashboard".into(),
+                    detail: "Needs repair".into(),
+                    level: 2,
+                    repair: true,
+                },
+            ],
+            ..Default::default()
+        };
+        Screen::set_ha_page(w, &state);
+        capture("status");
+        tap("Repair Dashboard");
+        assert_eq!(event.take(), "repair");
+        tap("Unlink");
+        capture("unlink");
+        assert_eq!(event.get(), "");
+        tap("Cancel");
+        assert_eq!(event.get(), "");
+        tap("Check and repair");
+        assert_eq!(event.take(), "check");
+        state.busy = true;
+        state.popup = true;
+        Screen::set_ha_page(w, &state);
+        capture("working");
+        hidden("Unlink");
+        hidden("Check and repair");
+        state.busy = false;
+        state.popup = false;
+        state.status = "Can’t reach Home Assistant. Check the network and try again.".into();
+        Screen::set_ha_page(w, &state);
+        capture("error");
+        tap("Check again");
+        assert_eq!(event.take(), "check");
+        state.status.clear();
+        state.done = true;
+        state.rows.truncate(1);
+        Screen::set_ha_page(w, &state);
+        capture("done");
+        tap("Open Home");
+        assert_eq!(event.take(), "open");
+        assert_eq!(Screen::get_page(w), "home-app");
     }
 }

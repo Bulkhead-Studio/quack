@@ -47,7 +47,6 @@ impl<S: Screen> Ui<S> {
         let p = self.ha_page.borrow();
         let lines = p.rows
             .iter()
-            .filter(|r| r.id != "link" || r.level != Level::Ok)
             .map(|r| crate::ui::HaLine {
                 id: r.id.clone(),
                 label: word(&l, &format!("ha_row_{}", r.id), name),
@@ -62,7 +61,7 @@ impl<S: Screen> Ui<S> {
                 repair: r.repair,
             })
             .collect();
-        // The line is only a failure now (the pop-up says what it is doing).
+        // Keep a previous error out of the live progress view.
         let status = if p.busy {
             String::new()
         } else {
