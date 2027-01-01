@@ -11377,6 +11377,9 @@ mod wave2_bridge_tests {
             json!({ "query": "pasta" }),
         );
         assert!(play.ok, "{:?}", play.output);
+        // The catalog fixture has no media streams. Treat the launch as handled so a
+        // failed network lookup cannot reset playback during the navigation checks.
+        driver.last_youtube_launch_revision = controller.runtime.ctx.youtube.launch_revision();
         driver.poll(&prepared.screen, crate::core::Phase::Home);
         assert_eq!(controller.runtime.ctx.settings.get().active_app, "youtube");
         assert_eq!(Screen::get_page(&prepared.screen), "youtube");
